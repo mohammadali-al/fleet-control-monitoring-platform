@@ -192,6 +192,26 @@ function resourceMeterMod(pct) {
   return '';
 }
 
+function formatLoadPerCPU(resource) {
+  if (!resource || resource.load_per_cpu == null) return null;
+  const n = Number(resource.load_per_cpu);
+  return Number.isFinite(n) ? n.toFixed(2) : null;
+}
+
+function fmtMemUsage(memPct, memBytes) {
+  const total = Number(memBytes);
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const used = Math.round((clampResourcePct(memPct) / 100) * total);
+  const usedStr = fmtBytes(used);
+  const totalStr = fmtBytes(total);
+  const [uVal, uUnit] = usedStr.split(' ');
+  const [, tUnit] = totalStr.split(' ');
+  if (uUnit && uUnit === tUnit) {
+    return `${uVal} / ${totalStr}`;
+  }
+  return `${usedStr} / ${totalStr}`;
+}
+
 function ResourceMeter({ label, value, valueText, ariaLabel, compact = false }) {
   const pct = clampResourcePct(value);
   return (
@@ -228,11 +248,14 @@ function ResourceCell({ machine }) {
   }
   const cpu = clampResourcePct(res.cpu_percent);
   const mem = clampResourcePct(res.mem_percent);
-  const load = Number.isFinite(Number(res.load_per_cpu)) ? Number(res.load_per_cpu).toFixed(2) : '0.00';
+  const load = formatLoadPerCPU(res);
+  const memUsage = fmtMemUsage(mem, machine?.specs?.mem_bytes);
   const egress = Number.isFinite(Number(res.egress_mbps)) ? Number(res.egress_mbps).toFixed(1) : '0.0';
   const offline = machine.state !== 'online';
   const updated = res.at ? ` · Updated ${fmtAgo(res.at)}` : '';
-  const tooltip = `${offline ? 'Last reported while online · ' : ''}Load/CPU ${load} · Egress ${egress} Mbps${updated}`;
+  const tooltip = `${offline ? 'Last reported while online · ' : ''}Load/CPU ${load ?? '0.00'} · Egress ${egress} Mbps${updated}`;
+  const cpuPctText = `${Math.round(cpu)}%`;
+  const memPctText = `${Math.round(mem)}%`;
 
   return (
     <div
@@ -247,24 +270,28 @@ function ResourceCell({ machine }) {
       <ResourceMeter
         label="CPU"
         value={cpu}
-        valueText={`${Math.round(cpu)}%`}
-        ariaLabel={`CPU usage ${Math.round(cpu)}%`}
+        valueText={load !== null ? `${cpuPctText} · load ${load}` : cpuPctText}
+        ariaLabel={`CPU usage ${cpuPctText}${load !== null ? `, load ${load}` : ''}`}
         compact
       />
       <ResourceMeter
         label="MEM"
         value={mem}
-        valueText={`${Math.round(mem)}%`}
-        ariaLabel={`Memory usage ${Math.round(mem)}%`}
+        valueText={memUsage ? `${memPctText} · ${memUsage}` : memPctText}
+        ariaLabel={`Memory usage ${memPctText}${memUsage ? `, ${memUsage}` : ''}`}
         compact
       />
     </div>
   );
 }
 
-function DetailResourceSection({ resource, online }) {
+function DetailResourceSection({ resource, memBytes, online }) {
   const cpu = resource ? clampResourcePct(resource.cpu_percent) : 0;
   const mem = resource ? clampResourcePct(resource.mem_percent) : 0;
+  const load = formatLoadPerCPU(resource);
+  const memUsage = resource ? fmtMemUsage(mem, memBytes) : null;
+  const cpuPctText = `${cpu.toFixed(1)}%`;
+  const memPctText = `${mem.toFixed(1)}%`;
   const peak = Math.max(cpu, mem);
 
   const statusChip = !resource ? (
@@ -291,19 +318,27 @@ function DetailResourceSection({ resource, online }) {
             <ResourceMeter
               label="CPU"
               value={cpu}
-              valueText={`${cpu.toFixed(1)}%`}
-              ariaLabel={`CPU usage ${cpu.toFixed(1)}%`}
+              valueText={load !== null ? `${cpuPctText} · load ${load}` : cpuPctText}
+              ariaLabel={`CPU usage ${cpuPctText}${load !== null ? `, load ${load}` : ''}`}
             />
             <ResourceMeter
               label="Memory"
               value={mem}
-              valueText={`${mem.toFixed(1)}%`}
-              ariaLabel={`Memory usage ${mem.toFixed(1)}%`}
+              valueText={memUsage ? `${memPctText} · ${memUsage}` : memPctText}
+              ariaLabel={`Memory usage ${memPctText}${memUsage ? `, ${memUsage}` : ''}`}
             />
             <dl style={DETAIL_DL_STYLE}>
+              {memUsage && (
+                <>
+                  <dt style={DETAIL_DT_STYLE}>Memory</dt>
+                  <dd className="mono" style={DETAIL_DD_STYLE}>
+                    {memUsage}
+                  </dd>
+                </>
+              )}
               <dt style={DETAIL_DT_STYLE}>Load / CPU</dt>
               <dd className="mono" style={DETAIL_DD_STYLE}>
-                {Number(resource.load_per_cpu || 0).toFixed(2)}
+                {load ?? '0.00'}
               </dd>
               <dt style={DETAIL_DT_STYLE}>Egress</dt>
               <dd className="mono" style={DETAIL_DD_STYLE}>
@@ -911,7 +946,11 @@ function MachineDetailsDrawer({
                 </div>
               </section>
 
-              <DetailResourceSection resource={machine.resource} online={machine.state === 'online'} />
+              <DetailResourceSection
+                resource={machine.resource}
+                memBytes={machine.specs?.mem_bytes}
+                online={machine.state === 'online'}
+              />
 
               <DetailDiskSection disk={machine.disk} />
 
@@ -2051,7 +2090,7 @@ export function MachinesPage() {
                 <th scope="col">Machine</th>
                 <th scope="col">Role</th>
                 <th scope="col">State</th>
-                <th scope="col">Version</th>
+                <th scope="col" className="col-tight">Version</th>
                 <th scope="col">Connect mode</th>
                 <th scope="col">Addresses</th>
                 <th scope="col">Resources</th>
@@ -2140,7 +2179,7 @@ export function MachinesPage() {
                       </th>
                       <td><RoleChip role={m.role} /></td>
                       <td><StateChip state={m.state} /></td>
-                      <td><VersionCell machine={m} serverVersion={serverVersion} /></td>
+                      <td className="col-tight"><VersionCell machine={m} serverVersion={serverVersion} /></td>
                       <td className="mono">{m.connect_mode}</td>
                       <td>
                         {privateShown.length > 0 ? (
