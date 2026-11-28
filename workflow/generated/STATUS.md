@@ -83,6 +83,7 @@ _none_
 - **T-0077** baseline-editor-modal  `after: [T-0075]`
 - **T-0078** agent-resource-telemetry  `after: [T-0053, T-0059]`
 - **T-0079** resource-actual-values-version-col  `after: [T-0078]`
+- **T-0080** monitor-agent-per-job-selection  `after: [T-0058]`
 
 ## Blocked
 _none_

@@ -1,7 +1,7 @@
 ---
 id: T-0080
 title: monitor-agent-per-job-selection
-state: ready
+state: merged
 touches: [internal/monitor/jobs.go, internal/monitor/jobs_test.go, internal/panel/monitor.go, internal/panel/monitor_test.go,
           internal/fleet/project.go, internal/panel/project.go,
           web/src/pages/MonitorPage.jsx, web/src/hooks/useMonitor.js, web/assets/dist/, web/assets/css/components.css, web/dist/index.html]
