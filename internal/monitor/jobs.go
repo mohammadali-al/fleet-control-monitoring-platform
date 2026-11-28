@@ -21,11 +21,8 @@ import (
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/probe"
 )
 
-// Assignment limits (architecture 8.1): a monitor agent carries 2-3 targets.
-const (
-	MinTargetsPerAgent = 2
-	MaxTargetsPerAgent = 3
-)
+// Assignment limits: one monitor agent runs one job of up to 10 targets.
+const MaxTargetsPerAgent = 10
 
 // JobsFileName is the jobs file inside <DataDir>/monitor/ (D-0006).
 const JobsFileName = "jobs.json"
@@ -45,8 +42,9 @@ var (
 	ErrBadDNSServer    = errors.New("monitor: invalid dns server (want host or host:port)")
 	ErrDuplicate       = errors.New("monitor: a job for this (ip, origin) already exists")
 	ErrNotFound        = errors.New("monitor: no such job")
-	ErrNoCapacity      = errors.New("monitor: no monitor agent has room for the job's targets")
+	ErrNoCapacity      = errors.New("monitor: job exceeds the maximum of 10 targets per monitor agent")
 	ErrNoMonitorAgent  = errors.New("monitor: no monitor agents available")
+	ErrAgentBusy       = errors.New("monitor: that monitor agent already runs a job")
 )
 
 // Spec is what a caller supplies to create a job.
@@ -272,11 +270,12 @@ func OpenJobs(dataDir string) (*Jobs, error) {
 func (j *Jobs) Dir() string  { return j.dir }
 func (j *Jobs) path() string { return filepath.Join(j.dir, JobsFileName) }
 
-// Create makes a job from spec and assigns its targets to monitor agents from
-// agents (ids of the monitor agents currently registered). It fails, changing
-// nothing, if ip is missing or invalid, the origin or a path is malformed, a
-// job for the same (ip, origin) exists, or the agents lack room.
-func (j *Jobs) Create(spec Spec, agents []string) (Job, error) {
+// Create makes a job from spec and assigns all of its targets to agentID
+// (one job per monitor agent, up to MaxTargetsPerAgent targets). It fails,
+// changing nothing, if ip is missing or invalid, the origin or a path is
+// malformed, a job for the same (ip, origin) exists, agentID is empty or
+// already hosts a job, or the job requires more than MaxTargetsPerAgent targets.
+func (j *Jobs) Create(spec Spec, agentID string) (Job, error) {
 	ip := strings.TrimSpace(spec.IP)
 	if ip == "" {
 		return Job{}, ErrIPRequired
@@ -322,6 +321,10 @@ func (j *Jobs) Create(spec Spec, agents []string) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
+	agentID = strings.TrimSpace(agentID)
+	if agentID == "" {
+		return Job{}, ErrNoMonitorAgent
+	}
 
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -335,6 +338,9 @@ func (j *Jobs) Create(spec Spec, agents []string) (Job, error) {
 			return Job{}, fmt.Errorf("%w: %s (job %s)", ErrDuplicate, key, other.ID)
 		}
 	}
+	if otherID, busy := j.agentJobLocked(agentID); busy {
+		return Job{}, fmt.Errorf("%w (job %s)", ErrAgentBusy, otherID)
+	}
 	job := Job{
 		ID:         fmt.Sprintf("mj-%04d", j.seq),
 		IP:         ip,
@@ -346,17 +352,12 @@ func (j *Jobs) Create(spec Spec, agents []string) (Job, error) {
 		HistoryKey: key,
 		CreatedAt:  j.now().UTC(),
 	}
-	load := j.loadLocked()
-	for _, t := range initialTargets(job) {
-		agent, ok := pickAgent(agents, load)
-		if !ok {
-			if len(agents) == 0 {
-				return Job{}, ErrNoMonitorAgent
-			}
-			return Job{}, ErrNoCapacity
-		}
-		load[agent]++
-		job.Targets = append(job.Targets, AssignedTarget{Agent: agent, Target: t})
+	targets := initialTargets(job)
+	if len(targets) > MaxTargetsPerAgent {
+		return Job{}, fmt.Errorf("%w: job needs %d targets (max %d)", ErrNoCapacity, len(targets), MaxTargetsPerAgent)
+	}
+	for _, t := range targets {
+		job.Targets = append(job.Targets, AssignedTarget{Agent: agentID, Target: t})
 	}
 	stored := job
 	if err := j.commitLocked(func() {
@@ -370,8 +371,8 @@ func (j *Jobs) Create(spec Spec, agents []string) (Job, error) {
 }
 
 // AddPath adds another path of the job's origin (several paths of one origin
-// are allowed under the one job).
-func (j *Jobs) AddPath(id, path string, agents []string) (Job, error) {
+// are allowed under the one job) on the job's bound monitor agent.
+func (j *Jobs) AddPath(id, path string) (Job, error) {
 	path, err := normalizePath(path)
 	if err != nil {
 		return Job{}, err
@@ -388,13 +389,19 @@ func (j *Jobs) AddPath(id, path string, agents []string) (Job, error) {
 	if slices.Contains(job.Paths, path) {
 		return *cloneJob(job), nil
 	}
-	load := j.loadLocked()
-	agent, ok := pickAgent(agents, load)
-	if !ok {
-		if len(agents) == 0 {
-			return Job{}, ErrNoMonitorAgent
+	agent := ""
+	for _, at := range job.Targets {
+		if at.Agent != "" {
+			agent = at.Agent
+			break
 		}
-		return Job{}, ErrNoCapacity
+	}
+	if agent == "" {
+		return Job{}, ErrNoMonitorAgent
+	}
+	load := j.loadLocked()
+	if load[agent] >= MaxTargetsPerAgent {
+		return Job{}, fmt.Errorf("%w: agent %s already has %d targets (max %d)", ErrNoCapacity, agent, load[agent], MaxTargetsPerAgent)
 	}
 	t := httpTarget(*job, len(job.Paths), path)
 	now := j.now().UTC()
@@ -575,21 +582,16 @@ func (j *Jobs) loadLocked() map[string]int {
 	return load
 }
 
-// pickAgent chooses the agent for the next target. It packs: the most loaded
-// agent that still has room wins, so agents fill to MaxTargetsPerAgent before
-// a fresh one is started and carry 2-3 targets. Ties go to the lowest id.
-func pickAgent(agents []string, load map[string]int) (string, bool) {
-	best, bestLoad := "", -1
-	for _, a := range agents {
-		l := load[a]
-		if l >= MaxTargetsPerAgent {
-			continue
-		}
-		if l > bestLoad || (l == bestLoad && a < best) {
-			best, bestLoad = a, l
+// agentJobLocked returns the ID of the job currently assigned to agent, if any.
+func (j *Jobs) agentJobLocked(agent string) (string, bool) {
+	for id, job := range j.byID {
+		for _, at := range job.Targets {
+			if at.Agent == agent {
+				return id, true
+			}
 		}
 	}
-	return best, bestLoad >= 0
+	return "", false
 }
 
 // initialTargets derives the probe targets of a new job. When ProbeTypes is

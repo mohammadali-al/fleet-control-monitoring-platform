@@ -29,7 +29,7 @@ import (
 //	GET  /api/monitor/history               persisted samples by metric + time range (History UI data source)
 //	GET  /api/monitor/config                jobs, probe settings, monitor agents and their load
 //	POST /api/monitor/settings              global frequency and timeouts (pushed to the agents)
-//	POST /api/monitor/jobs                  create a job {url, ip, paths, interval_ms}
+//	POST /api/monitor/jobs                  create a job {url, ip, agent, paths, interval_ms}
 //	POST /api/monitor/jobs/{id}/delete      delete a job (its history is kept)
 //	POST /api/monitor/jobs/{id}/interval    per-target frequency override {target, interval_ms}
 func (s *server) routesMonitor(mux *http.ServeMux) {
@@ -47,7 +47,8 @@ func monitorStatus(err error) int {
 	switch {
 	case errors.Is(err, monitor.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, monitor.ErrDuplicate), errors.Is(err, monitor.ErrNoCapacity), errors.Is(err, monitor.ErrNoMonitorAgent):
+	case errors.Is(err, monitor.ErrDuplicate), errors.Is(err, monitor.ErrNoCapacity),
+		errors.Is(err, monitor.ErrNoMonitorAgent), errors.Is(err, monitor.ErrAgentBusy):
 		return http.StatusConflict
 	case errors.Is(err, monitor.ErrIPRequired), errors.Is(err, monitor.ErrBadIP), errors.Is(err, monitor.ErrBadOrigin),
 		errors.Is(err, monitor.ErrBadPath), errors.Is(err, monitor.ErrPathNeedsOrg),
@@ -571,16 +572,34 @@ func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o
 		jobs = []monitor.Job{}
 	}
 	load := o.Jobs.AgentLoad()
+	jobByAgent := map[string]string{}
+	for _, jb := range jobs {
+		for _, at := range jb.Targets {
+			if _, exists := jobByAgent[at.Agent]; !exists {
+				jobByAgent[at.Agent] = jb.ID
+			}
+		}
+	}
 	type agent struct {
 		ID      string `json:"id"`
 		State   string `json:"state"`
 		Targets int    `json:"targets"`
 		Max     int    `json:"max"`
+		JobID   string `json:"job_id,omitempty"`
+		Busy    bool   `json:"busy"`
 	}
 	agents := []agent{}
 	for _, m := range s.be.Machines() {
 		if m.Role == registry.RoleMonitor && !m.Removed {
-			agents = append(agents, agent{ID: m.ID, State: m.State, Targets: load[m.ID], Max: monitor.MaxTargetsPerAgent})
+			jobID := jobByAgent[m.ID]
+			agents = append(agents, agent{
+				ID:      m.ID,
+				State:   m.State,
+				Targets: load[m.ID],
+				Max:     monitor.MaxTargetsPerAgent,
+				JobID:   jobID,
+				Busy:    jobID != "",
+			})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -643,6 +662,7 @@ func (s *server) monSettings(w http.ResponseWriter, r *http.Request, ob observer
 type jobBody struct {
 	URL        string   `json:"url"`
 	IP         string   `json:"ip"`
+	Agent      string   `json:"agent"`
 	Paths      []string `json:"paths"`
 	ProbeType  string   `json:"probe_type"`
 	ProbeTypes []string `json:"probe_types"`
@@ -662,6 +682,28 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 	}
 	if b.IntervalMS != 0 && !validInterval(b.IntervalMS) {
 		writeJSON(w, http.StatusBadRequest, errBody("the frequency override is out of range"))
+		return
+	}
+	agentID := strings.TrimSpace(b.Agent)
+	if agentID == "" {
+		writeJSON(w, http.StatusBadRequest, errBody("monitor agent is required"))
+		return
+	}
+	var agentFound bool
+	var agentState string
+	for _, m := range s.be.Machines() {
+		if m.ID == agentID && m.Role == registry.RoleMonitor && !m.Removed {
+			agentFound = true
+			agentState = m.State
+			break
+		}
+	}
+	if !agentFound {
+		writeJSON(w, http.StatusBadRequest, errBody("unknown monitor agent "+strconv.Quote(agentID)))
+		return
+	}
+	if agentState != fleet.StateOnline {
+		writeJSON(w, http.StatusBadRequest, errBody("monitor agent "+agentID+" is not online ("+agentState+")"))
 		return
 	}
 	var probeTypes []probe.Type
@@ -694,13 +736,7 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 			spec.Paths = append(spec.Paths, p)
 		}
 	}
-	var agents []string
-	for _, m := range s.be.Machines() {
-		if m.Role == registry.RoleMonitor && !m.Removed {
-			agents = append(agents, m.ID)
-		}
-	}
-	job, err := o.Jobs.Create(spec, agents)
+	job, err := o.Jobs.Create(spec, agentID)
 	if err != nil {
 		writeJSON(w, monitorStatus(err), errBody(err.Error()))
 		return

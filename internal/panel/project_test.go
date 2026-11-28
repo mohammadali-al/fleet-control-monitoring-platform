@@ -57,12 +57,17 @@ func TestProjectAPICRUDPersistenceLockAndManeuverWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ra.Stop() })
+	mon, err := mt.StartMonitor("mon1", agent.MonitorConfig{Logger: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mon.Stop() })
 
 	dataDir := t.TempDir()
 	reg := registry.New()
 	for _, mc := range []registry.Machine{
 		{ID: "w1", Role: registry.RoleWorker, ConnectMode: registry.ConnectModeServerDial, PrivateIPs: []string{"127.0.0.1"}, Provisioned: true},
-		{ID: "mon1", Role: registry.RoleMonitor, ConnectMode: registry.ConnectModeServerDial, PrivateIPs: []string{"127.0.0.2"}, Provisioned: true},
+		{ID: "mon1", Role: registry.RoleMonitor, ConnectMode: registry.ConnectModeServerDial, PrivateIPs: []string{"127.0.0.1"}, Provisioned: true},
 	} {
 		if err := reg.Add(mc); err != nil {
 			t.Fatal(err)
@@ -98,10 +103,12 @@ func TestProjectAPICRUDPersistenceLockAndManeuverWiring(t *testing.T) {
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 
-	// Wait for w1 online so Maneuver sync-start handshake succeeds.
+	// Wait for w1 and mon1 online so Maneuver sync-start handshake and monitor auto-pick succeed.
 	deadline := time.Now().Add(wait)
 	for time.Now().Before(deadline) {
-		if info, ok := mgr.Machine("w1"); ok && info.State == fleet.StateOnline {
+		w1Info, ok1 := mgr.Machine("w1")
+		monInfo, ok2 := mgr.Machine("mon1")
+		if ok1 && w1Info.State == fleet.StateOnline && ok2 && monInfo.State == fleet.StateOnline {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

@@ -128,7 +128,7 @@ func TestEnableObserveWiresPersistentStoreAndPreservesLiveWindow(t *testing.T) {
 	if obs == nil || obs.Store == nil || obs.Series == nil {
 		t.Fatalf("expected Observe.Store and Observe.Series to be wired: %+v", obs)
 	}
-	job, err := obs.Jobs.Create(monitor.Spec{IP: "203.0.113.5"}, []string{"mon1"})
+	job, err := obs.Jobs.Create(monitor.Spec{IP: "203.0.113.5"}, "mon1")
 	if err != nil {
 		t.Fatal(err)
 	}

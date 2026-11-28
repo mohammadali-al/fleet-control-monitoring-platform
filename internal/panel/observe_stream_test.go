@@ -45,11 +45,11 @@ func TestMonitorLive(t *testing.T) {
 	e.waitState("mon1", fleet.StateOnline)
 
 	// Jobs: validation, creation (the agent is pushed its config), duplicate.
-	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"url": "https://shop.example.test/checkout", "ip": "not-an-ip"}, nil); code != 400 {
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"url": "https://shop.example.test/checkout", "ip": "not-an-ip", "agent": "mon1"}, nil); code != 400 {
 		t.Errorf("bad ip = %d, want 400", code)
 	}
 	var created struct{ Job monitor.Job }
-	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"url": "https://shop.example.test/checkout", "ip": "198.51.100.10", "interval_ms": 500}, &created); code != 201 {
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"url": "https://shop.example.test/checkout", "ip": "198.51.100.10", "agent": "mon1", "interval_ms": 500}, &created); code != 201 {
 		t.Fatalf("create job = %d", code)
 	}
 	job := created.Job
@@ -61,7 +61,7 @@ func TestMonitorLive(t *testing.T) {
 			t.Errorf("target = %+v", at)
 		}
 	}
-	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"url": "https://shop.example.test/checkout", "ip": "198.51.100.10"}, nil); code != 409 {
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"url": "https://shop.example.test/checkout", "ip": "198.51.100.10", "agent": "mon1"}, nil); code != 409 {
 		t.Errorf("duplicate job = %d, want 409", code)
 	}
 	eventually(t, "mon-config pushed", func() bool { return len(e.link("mon1").sentOfType(channel.TypeMonConfig)) > 0 })
