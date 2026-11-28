@@ -252,7 +252,7 @@ func TestMonitorRoundTripBothDirections(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			job, err := jobs.Create(spec, []string{"m1"})
+			job, err := jobs.Create(spec, "m1")
 			if err != nil {
 				t.Fatal(err)
 			}

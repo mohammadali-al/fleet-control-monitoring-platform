@@ -19,6 +19,7 @@ import (
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/fleet"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/monitor"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/probe"
+	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/registry"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -77,9 +78,9 @@ func TestMonitorCreateJobDNSAndProbeTypes(t *testing.T) {
 
 	// Validation errors for probe_types / missing dns name.
 	for _, bad := range []map[string]any{
-		{"ip": "198.51.100.12", "probe_types": []string{"bogus"}},
-		{"ip": "198.51.100.12", "probe_types": []string{"dns"}},
-		{"ip": "198.51.100.12", "probe_types": []string{"tcp"}},
+		{"ip": "198.51.100.12", "agent": "mon1", "probe_types": []string{"bogus"}},
+		{"ip": "198.51.100.12", "agent": "mon1", "probe_types": []string{"dns"}},
+		{"ip": "198.51.100.12", "agent": "mon1", "probe_types": []string{"tcp"}},
 	} {
 		if code, _ := e.req("POST", "/api/monitor/jobs", bad, nil); code != http.StatusBadRequest {
 			t.Errorf("POST /api/monitor/jobs %v = %d, want 400", bad, code)
@@ -91,6 +92,7 @@ func TestMonitorCreateJobDNSAndProbeTypes(t *testing.T) {
 	code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
 		"url":         "https://dns.example.test/health",
 		"ip":          "198.51.100.12",
+		"agent":       "mon1",
 		"probe_types": []string{"dns"},
 		"dns_server":  dnsAddr,
 	}, &created)
@@ -129,10 +131,14 @@ func TestMonitorCreateJobDNSAndProbeTypes(t *testing.T) {
 		t.Errorf("live dns series = %d %+v", code, live.Series)
 	}
 
-	// DNS-only job via singular probe_type + dns_name (no URL).
+	// Free mon1 so we can test DNS-only job via singular probe_type + dns_name (no URL).
+	if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID+"/delete", map[string]string{}, nil); code != http.StatusOK {
+		t.Fatalf("delete job = %d", code)
+	}
 	var createdNoURL struct{ Job monitor.Job }
 	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
 		"ip":         "198.51.100.13",
+		"agent":      "mon1",
 		"probe_type": "dns",
 		"dns_name":   "svc.example.test",
 	}, &createdNoURL); code != http.StatusCreated {
@@ -140,6 +146,112 @@ func TestMonitorCreateJobDNSAndProbeTypes(t *testing.T) {
 	}
 	if len(createdNoURL.Job.Targets) != 1 || createdNoURL.Job.Targets[0].Target.Type != probe.TypeDNS || createdNoURL.Job.Targets[0].Target.Address != "svc.example.test" {
 		t.Errorf("dns-only job targets = %+v", createdNoURL.Job.Targets)
+	}
+}
+
+func TestMonitorCreateJobAgentSelectionAndExclusivity(t *testing.T) {
+	e := newObsEnv(t, nil)
+	e.waitState("mon1", fleet.StateOnline)
+
+	// Missing, unknown, non-monitor, and offline agents all fail with 400.
+	for _, bad := range []map[string]any{
+		{"ip": "198.51.100.10"},
+		{"ip": "198.51.100.10", "agent": ""},
+		{"ip": "198.51.100.10", "agent": "does-not-exist"},
+		{"ip": "198.51.100.10", "agent": "w1"},
+	} {
+		var errResp map[string]string
+		if code, _ := e.req("POST", "/api/monitor/jobs", bad, &errResp); code != http.StatusBadRequest || errResp["error"] == "" {
+			t.Errorf("POST /api/monitor/jobs %v = %d (%v), want 400 with error", bad, code, errResp)
+		}
+	}
+
+	// Config advertises free agent with max=10 and busy=false.
+	type cfgAgent struct {
+		ID      string `json:"id"`
+		State   string `json:"state"`
+		Targets int    `json:"targets"`
+		Max     int    `json:"max"`
+		JobID   string `json:"job_id"`
+		Busy    bool   `json:"busy"`
+	}
+	var cfg struct {
+		Agents []cfgAgent `json:"agents"`
+	}
+	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || len(cfg.Agents) != 1 {
+		t.Fatalf("config = %d %+v", code, cfg)
+	}
+	if cfg.Agents[0].ID != "mon1" || cfg.Agents[0].Max != 10 || cfg.Agents[0].Busy || cfg.Agents[0].JobID != "" {
+		t.Errorf("initial config agent = %+v", cfg.Agents[0])
+	}
+
+	// Job needing > 10 targets (icmp + tcp + 9 http paths = 11) is rejected with 409.
+	var errResp map[string]string
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
+		"url":   "https://over.example.test",
+		"ip":    "198.51.100.50",
+		"agent": "mon1",
+		"paths": []string{"/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9"},
+	}, &errResp); code != http.StatusConflict || errResp["error"] == "" {
+		t.Errorf(">10 targets = %d (%v), want 409", code, errResp)
+	}
+
+	// Job with 10 targets (icmp + tcp + "/" from url + 7 extra paths) succeeds on mon1.
+	var created struct{ Job monitor.Job }
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
+		"url":   "https://ok.example.test",
+		"ip":    "198.51.100.51",
+		"agent": "mon1",
+		"paths": []string{"/1", "/2", "/3", "/4", "/5", "/6", "/7"},
+	}, &created); code != http.StatusCreated {
+		t.Fatalf("create 10-target job = %d", code)
+	}
+	if len(created.Job.Targets) != 10 {
+		t.Fatalf("targets = %d, want 10", len(created.Job.Targets))
+	}
+
+	// Config now reports mon1 as busy with job_id set.
+	cfg.Agents = nil
+	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || len(cfg.Agents) != 1 {
+		t.Fatalf("config after create = %d %+v", code, cfg)
+	}
+	if !cfg.Agents[0].Busy || cfg.Agents[0].JobID != created.Job.ID || cfg.Agents[0].Targets != 10 {
+		t.Errorf("busy config agent = %+v, want busy=true job_id=%s targets=10", cfg.Agents[0], created.Job.ID)
+	}
+
+	// Second job on already-busy mon1 is rejected with 409 ErrAgentBusy.
+	errResp = nil
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
+		"ip":    "198.51.100.52",
+		"agent": "mon1",
+	}, &errResp); code != http.StatusConflict || !strings.Contains(errResp["error"], "already runs a job") {
+		t.Errorf("busy agent create = %d (%v), want 409 ErrAgentBusy", code, errResp)
+	}
+
+	// Deleting the job frees mon1 again.
+	if code, _ := e.req("POST", "/api/monitor/jobs/"+created.Job.ID+"/delete", map[string]string{}, nil); code != http.StatusOK {
+		t.Fatalf("delete = %d", code)
+	}
+	cfg.Agents = nil
+	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || cfg.Agents[0].Busy || cfg.Agents[0].JobID != "" {
+		t.Errorf("freed config agent = %+v", cfg.Agents)
+	}
+
+	// Offline monitor agent is rejected with 400.
+	if err := e.reg.Add(registry.Machine{
+		ID:          "mon-off",
+		Role:        registry.RoleMonitor,
+		PrivateIPs:  []string{"10.0.0.99"},
+		Provisioned: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	errResp = nil
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
+		"ip":    "198.51.100.53",
+		"agent": "mon-off",
+	}, &errResp); code != http.StatusBadRequest || !strings.Contains(errResp["error"], "not online") {
+		t.Errorf("offline agent create = %d (%v), want 400 not online", code, errResp)
 	}
 }
 
@@ -311,6 +423,8 @@ func TestMonitorSPARouteInBundle(t *testing.T) {
 		"/api/monitor/settings",
 		"/ws/monitor",
 		"Probe types",
+		"Monitor agent",
+		"All monitor agents are assigned; free one or add another.",
 		"DNS query name",
 		"Packets in interval",
 		"Semantic zoom",
@@ -344,6 +458,7 @@ func TestMonitorHistoryAutoStepAndAggregateMean(t *testing.T) {
 	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
 		"url":         "https://hist.example.test/health",
 		"ip":          "198.51.100.30",
+		"agent":       "mon1",
 		"probe_types": []string{"icmp", "http"},
 	}, &created); code != http.StatusCreated {
 		t.Fatalf("create job = %d", code)

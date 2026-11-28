@@ -116,7 +116,8 @@ func (s *server) writeProjectErr(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusNotFound, errBody(err.Error()))
 	case errors.Is(err, project.ErrAlreadyExists), errors.Is(err, project.ErrActiveTestConflict),
 		errors.Is(err, project.ErrInvalidTransition), errors.Is(err, monitor.ErrNoMonitorAgent),
-		errors.Is(err, monitor.ErrNoCapacity), errors.Is(err, monitor.ErrDuplicate):
+		errors.Is(err, monitor.ErrNoCapacity), errors.Is(err, monitor.ErrAgentBusy),
+		errors.Is(err, monitor.ErrDuplicate):
 		writeJSON(w, http.StatusConflict, errBody(err.Error()))
 	case errors.As(err, &unresolved):
 		resp := map[string]any{

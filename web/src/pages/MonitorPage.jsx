@@ -303,6 +303,7 @@ export function MonitorPage() {
   const [jobForm, setJobForm] = useState({
     url: '',
     ip: '',
+    agent: '',
     paths: '',
     interval_ms: '',
     dns_name: '',
@@ -640,6 +641,10 @@ export function MonitorPage() {
 
   const handleCreateJob = async (e) => {
     e.preventDefault();
+    if (!jobForm.agent) {
+      setStatus({ kind: 'danger', msg: 'Select a monitor agent.' });
+      return;
+    }
     if (probeTypes.length === 0) {
       setStatus({ kind: 'danger', msg: 'Select at least one probe type.' });
       return;
@@ -652,6 +657,7 @@ export function MonitorPage() {
     const payload = {
       url: jobForm.url.trim(),
       ip: jobForm.ip.trim(),
+      agent: jobForm.agent,
       paths,
       probe_types: probeTypes,
       interval_ms: parseInt(jobForm.interval_ms, 10) || 0,
@@ -668,9 +674,9 @@ export function MonitorPage() {
     }
     setStatus({
       kind: 'ok',
-      msg: `Monitor job ${r.data.job.id} created with ${r.data.job.targets.length} target(s); the agents were sent their configuration.`,
+      msg: `Monitor job ${r.data.job.id} created on ${jobForm.agent} with ${r.data.job.targets.length} target(s); the agent was sent its configuration.`,
     });
-    setJobForm({ url: '', ip: '', paths: '', interval_ms: '', dns_name: '', dns_server: '' });
+    setJobForm({ url: '', ip: '', agent: '', paths: '', interval_ms: '', dns_name: '', dns_server: '' });
     setProbeTypes(['icmp']);
     setProbeTypesCustom(false);
   };
@@ -721,6 +727,18 @@ export function MonitorPage() {
   const bounds = config?.bounds || { min_interval_ms: 300, max_interval_ms: 60000 };
   const configJobs = config?.jobs || [];
   const configAgents = config?.agents || [];
+  const freeOnlineAgents = configAgents.filter(
+    (a) => a.state === 'online' && !a.busy && !a.job_id
+  );
+
+  // Clear chosen agent if config refreshes and it is no longer free and online
+  useEffect(() => {
+    if (!jobForm.agent) return;
+    const stillFree = freeOnlineAgents.some((a) => a.id === jobForm.agent);
+    if (!stillFree) {
+      setJobForm((p) => ({ ...p, agent: '' }));
+    }
+  }, [freeOnlineAgents, jobForm.agent]);
 
   // Wheel-zoom handler on the History plot (non-passive so scrolling zooms instead of scrolling page).
   useEffect(() => {
@@ -2253,7 +2271,7 @@ export function MonitorPage() {
                       <th scope="col">Paths</th>
                       <th scope="col">Probes</th>
                       <th scope="col">Frequency</th>
-                      <th scope="col">Monitor agents</th>
+                      <th scope="col">Monitor agent</th>
                       <th scope="col">
                         <span className="sr-only">Actions</span>
                       </th>
@@ -2352,10 +2370,10 @@ export function MonitorPage() {
               </div>
               <div className="card__foot" id="mon-agent-load">
                 {configAgents.length > 0 ? (
-                  `Each monitor agent is assigned 2-3 targets. Load now: ${configAgents
+                  `One job per monitor agent (up to 10 targets each). Agents now: ${configAgents
                     .map(
                       (a) =>
-                        `${a.id} ${a.targets}/${a.max}${a.state === 'online' ? '' : ` (${a.state})`}`
+                        `${a.id} ${a.targets}/${a.max}${a.busy ? ` (${a.job_id || 'busy'})` : ' (free)'}${a.state === 'online' ? '' : ` [${a.state}]`}`
                     )
                     .join(', ')}.`
                 ) : (
@@ -2415,6 +2433,43 @@ export function MonitorPage() {
                     </span>
                   </div>
                   <div className="field">
+                    <label htmlFor="j-agent">
+                      Monitor agent <span className="faint">(required)</span>
+                    </label>
+                    <select
+                      className="select input--mono"
+                      id="j-agent"
+                      name="agent"
+                      required
+                      aria-describedby="j-agent-h"
+                      disabled={noBackend || freeOnlineAgents.length === 0}
+                      value={jobForm.agent}
+                      onChange={(e) => setJobForm((p) => ({ ...p, agent: e.target.value }))}
+                    >
+                      <option value="">
+                        {freeOnlineAgents.length > 0
+                          ? 'Select a monitor agent...'
+                          : 'No free online monitor agent'}
+                      </option>
+                      {freeOnlineAgents.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.id} (0/{a.max} targets, online)
+                        </option>
+                      ))}
+                    </select>
+                    <span className="field__hint" id="j-agent-h">
+                      {configAgents.length === 0 ? (
+                        <>
+                          No monitor agent is registered. Add one on <Link to="/machines">Machines</Link>.
+                        </>
+                      ) : freeOnlineAgents.length === 0 ? (
+                        'All monitor agents are assigned; free one or add another.'
+                      ) : (
+                        'One job per monitor agent (up to 10 targets).'
+                      )}
+                    </span>
+                  </div>
+                  <div className="field">
                     <label htmlFor="j-paths">Extra paths</label>
                     <input
                       className="input input--mono"
@@ -2460,8 +2515,8 @@ export function MonitorPage() {
                     })}
                   </div>
                   <span className="field__hint">
-                    Choose which probe targets to create (ICMP, TCP, HTTP, DNS). Targets are spread over the monitor
-                    agents (2-3 each).
+                    Choose which probe targets to create (ICMP, TCP, HTTP, DNS). All targets run on the selected
+                    monitor agent (max 10 targets).
                   </span>
                 </fieldset>
 
@@ -2503,7 +2558,11 @@ export function MonitorPage() {
                 )}
 
                 <div className="row">
-                  <button className="btn btn--primary" type="submit" disabled={creatingJob || noBackend}>
+                  <button
+                    className="btn btn--primary"
+                    type="submit"
+                    disabled={creatingJob || noBackend || !jobForm.agent}
+                  >
                     <svg className="icon" aria-hidden="true">
                       <use href="#i-plus" />
                     </svg>

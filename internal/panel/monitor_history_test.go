@@ -169,7 +169,7 @@ func TestMonitorHistoryEndpoint(t *testing.T) {
 	e.waitState("mon1", fleet.StateOnline)
 
 	var created struct{ Job monitor.Job }
-	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"url": "https://api.example.test/health", "ip": "198.51.100.20"}, &created); code != http.StatusCreated {
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"url": "https://api.example.test/health", "ip": "198.51.100.20", "agent": "mon1"}, &created); code != http.StatusCreated {
 		t.Fatalf("create job = %d", code)
 	}
 	job := created.Job

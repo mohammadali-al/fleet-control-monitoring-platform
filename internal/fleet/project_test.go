@@ -12,6 +12,7 @@ import (
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/exec"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/fleet"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/maneuver"
+	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/monitor"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/project"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/registry"
 )
@@ -190,5 +191,35 @@ func TestStartProjectTestWiringMonitorAndLock(t *testing.T) {
 	}
 	if _, err := m.StopProjectTest(ctx, p2.ID, t2.ID, "op", ""); err != nil {
 		t.Fatalf("StopProjectTest t2: %v", err)
+	}
+
+	// When the only online monitor agent (mon1) already hosts a job, auto-creating
+	// a monitor job for a new target returns monitor.ErrAgentBusy.
+	mvOther, err := m.ManeuverStore().Create(maneuver.Spec{
+		ID:       "mv-other",
+		Name:     "Other target",
+		Target:   maneuver.Target{IP: "198.51.100.99", Origin: "https://other.example.test"},
+		TotalSec: 30,
+		Pattern:  maneuver.PatternConfig{Type: maneuver.PatternAllInOne},
+		Timeline: []maneuver.TimelineItem{
+			{ID: "i1", BaselineID: "http-load", StartSec: 0, DurationSec: 15, Replicas: 1},
+		},
+		Agents: []string{"w1"},
+	}, "op")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, t3, err := m.ProjectStore().CreateTest(p2.ID, project.TestSpec{Name: "Run 3", ManeuverID: mvOther.ID}, "op")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartProjectTest(ctx, fleet.StartProjectTestRequest{
+		ProjectID:     p2.ID,
+		TestID:        t3.ID,
+		CreateMonitor: true,
+		User:          "op",
+		LeadTime:      300 * time.Millisecond,
+	}); !errors.Is(err, monitor.ErrAgentBusy) {
+		t.Fatalf("StartProjectTest with all monitor agents busy = %v, want monitor.ErrAgentBusy", err)
 	}
 }
