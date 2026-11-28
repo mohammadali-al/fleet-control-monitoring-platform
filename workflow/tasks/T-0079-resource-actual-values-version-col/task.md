@@ -1,7 +1,7 @@
 ---
 id: T-0079
 title: resource-actual-values-version-col
-state: ready
+state: merged
 touches: [web/src/pages/MachinesPage.jsx, web/assets/css/components.css, web/assets/dist/, web/dist/index.html]
 tests: [server]
 after: [T-0078]
