@@ -3,6 +3,7 @@ id: T-0080
 title: monitor-agent-per-job-selection
 state: ready
 touches: [internal/monitor/jobs.go, internal/monitor/jobs_test.go, internal/panel/monitor.go, internal/panel/monitor_test.go,
+          internal/fleet/project.go, internal/panel/project.go,
           web/src/pages/MonitorPage.jsx, web/src/hooks/useMonitor.js, web/assets/dist/, web/assets/css/components.css, web/dist/index.html]
 tests: [server]
 after: [T-0058]
@@ -59,6 +60,21 @@ raises the cap and makes placement explicit.)
    `:73`) should let the UI offer only assignable agents — add a field such as `job_id string` (or
    `busy bool`) per agent (an agent is busy when some job's targets use it), alongside the existing
    `State`/`Targets`/`Max`.
+
+### Backend — project-test auto-create path (`internal/fleet/project.go`, `internal/panel/project.go`)
+
+A. `(*Manager).createTestMonitorJob` (`internal/fleet/project.go`, calls `jobs.Create(spec, monitorAgents)`)
+   is the automatic monitor-job creation when `StartProjectTest` runs with `CreateMonitor: true`. Keep this
+   flow **automatic** — do NOT add an agent field to `StartProjectTestRequest`. Instead, `createTestMonitorJob`
+   **auto-selects a single free online monitor agent** (one not already hosting a job) and passes that
+   `agentID` to the new `Create`; if no free monitor agent is available, return a clear error
+   (`ErrNoMonitorAgent`/`ErrAgentBusy`) that `StartProjectTest` surfaces. This is one-agent-per-job selection,
+   not packing.
+B. Map `ErrAgentBusy` to a clear 4xx in `internal/panel/project.go`'s error handling (beside the existing
+   `ErrNoCapacity` mapping, ~`:118-120`), so the project-test API reports it cleanly.
+C. Test callers of `jobs.Create(spec, []string{...})` in other packages (e.g. `internal/fleet/*_test.go`,
+   `internal/agent/monitor_test.go`) are test files — free to update per enforced.md R-01; fix them to the
+   new signature.
 
 ### Frontend — `web/src/pages/MonitorPage.jsx` (+ `useMonitor.js`)
 
