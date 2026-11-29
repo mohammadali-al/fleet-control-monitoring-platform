@@ -1,7 +1,7 @@
 ---
 id: T-0086
 title: monitor-job-full-edit
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/monitor/jobs.go, internal/monitor/jobs_test.go, internal/panel/monitor.go,
           internal/panel/monitor_test.go, web/src/pages/MonitorPage.jsx, web/src/hooks/useMonitor.js,
           web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
