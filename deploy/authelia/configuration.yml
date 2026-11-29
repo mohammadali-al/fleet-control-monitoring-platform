@@ -1,4 +1,5 @@
 # Authelia configuration for the Fleet panel reference deployment (T-0024).
+# Native: use the private /var/lib/fleet-proxy/redis/redis.sock host and port 0.
 # Targets Authelia 4.39 (pinned in deploy/proxy/compose.yml).
 #
 # Secrets are NOT in this file. They come from files named by *_FILE environment
@@ -54,6 +55,10 @@ session:
   name: 'fleet_session'
   expiration: '8h'
   inactivity: '1h'
+  redis:
+    host: 'redis'
+    port: 6379
+    database_index: 15
   cookies:
     - domain: 'fleet.internal'
       authelia_url: 'https://auth.fleet.internal'

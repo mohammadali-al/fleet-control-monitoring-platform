@@ -1,6 +1,6 @@
 # Fleet Control & Monitoring Platform
 
-Fleet orchestration, monitoring, and load-generation platform: a **main server** (`fleet-server`) controlling **worker** and **monitor** agents (`fleet-agent`) over an mTLS WebSocket control plane, fronted by a TLS + 2FA auth proxy (Caddy + Authelia).
+Fleet orchestration, monitoring, and load-generation platform: a **main server** (`fleet-server`) controlling **worker** and **monitor** agents (`fleet-agent`) over an mTLS WebSocket control plane, fronted by a TLS + 2FA auth proxy (Caddy + Authelia with persistent Redis sessions).
 
 ## Quickstart (Main Server Install)
 
@@ -37,7 +37,15 @@ sudo /usr/local/lib/fleet/upgrade-server.sh
 sudo deploy/install-server.sh --upgrade
 ```
 
-Upgrades query the GitHub Releases API, verify `SHA256SUMS`, stop `fleet-server`, **back up `/var/lib/fleet-server`**, swap binaries, run `fleet-server migrate`, restart, and health-check — **automatically rolling back** on failure. The internal CA (`/var/lib/fleet-server/ca/`), proxy state (`/var/lib/fleet-proxy/`), secrets, and operator-edited configs are **preserved** (templates ship as `*.example`).
+Upgrades query the GitHub Releases API, verify `SHA256SUMS`, stop `fleet-server`, **back up `/var/lib/fleet-server`**, swap binaries, run `fleet-server migrate`, restart, and health-check — **automatically rolling back** on failure. The internal CA (`/var/lib/fleet-server/ca/`), proxy state (`/var/lib/fleet-proxy/`), secrets, server config and unrelated Authelia/Compose customization are **preserved** (templates ship as `*.example`). Caddy routes continue to refresh from saved answers; prior configs are backed up.
+
+Redis sessions now persist across proxy restarts. Install/re-run and upgrade migrate
+existing session settings; migrating memory sessions requires one new login.
+Native mode uses Fleet's private Redis service/socket and leaves shared host Redis
+alone; existing Authelia systemd overrides keep their selected endpoint. Docker
+publishes no Redis port. Uninstall preserves session data unless `--purge-data` is
+explicit. See [deployment migration and rollback](deploy/README.md#redis-session-migration-and-recovery)
+for package consent, readiness, override preservation and recovery.
 
 ## Uninstalling
 
@@ -67,6 +75,7 @@ sudo deploy/uninstall-server.sh --purge-data   # or append: | sudo bash -s -- --
 | Requirement / Port | Value | Purpose |
 |---|---|---|
 | Host OS / Kernel | Linux `5.4+` (`5.15+` recommended), `amd64`/`arm64` | `systemd`, unified `cgroup v2`, `nftables`, `openssl`, `>= 2 GiB` disk |
+| Auth sessions | Private native Redis Unix socket or unpublished `redis:7.4.12-alpine` container | Persistent DB15; native OS server/client packages |
 | Proxy runtime | Native `caddy` + `authelia` binaries (`--proxy=native`, default) or Docker + Compose v2 (`--proxy=docker`) | Pinned Caddy `2.10.0` + Authelia `4.39.27` |
 | `443/tcp` | Public / LAN | Caddy HTTPS panel + Authelia login portal |
 | `6789/tcp` | `127.0.0.1` loopback | `fleet-server` panel HTTP (proxied only) |
