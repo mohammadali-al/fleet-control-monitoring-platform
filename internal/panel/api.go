@@ -29,6 +29,8 @@ type Backend interface {
 	RefreshPublicIP(ctx context.Context, machine string) error
 	UpdateAgent(ctx context.Context, machine string) (fleet.AgentUpdateOutcome, error)
 	UpdateOutdated(ctx context.Context, workersOnly bool) []fleet.AgentUpdateOutcome
+	CancelAgentUpdate(machine string) (fleet.AgentUpdateCancelOutcome, error)
+	RebootHost(ctx context.Context, machine, confirm string, force bool) (fleet.RebootOutcome, error)
 
 	Preflight(machine, command string) error
 	Submit(req fleet.SubmitRequest) (string, error)
@@ -62,6 +64,8 @@ func (s *server) routesAPI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/machines/{id}/refresh-public-ip", s.live(s.refreshPublicIP))
 	mux.HandleFunc("POST /api/machines/{id}/update", s.live(s.updateMachine))
 	mux.HandleFunc("POST /api/machines/update-outdated", s.live(s.updateOutdatedMachines))
+	mux.HandleFunc("POST /api/machines/{id}/update/cancel", s.live(s.cancelAgentUpdate))
+	mux.HandleFunc("POST /api/machines/{id}/reboot", s.live(s.rebootMachine))
 
 	mux.HandleFunc("GET /api/commands", s.live(s.listCommands))
 	mux.HandleFunc("POST /api/commands", s.live(s.submitCommands))

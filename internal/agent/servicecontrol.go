@@ -217,6 +217,8 @@ func handleServiceControl(ctx context.Context, log *slog.Logger, send exec.Sende
 			res.OK = true
 			res.State = state
 		}
+	case channel.ServiceActionReboot:
+		scheduleHostReboot(log, ctrl, &res)
 	default:
 		res.Error = fmt.Sprintf("unknown service-control action %q", req.Action)
 		log.Warn("unknown service-control action", "component", "fleet-agent", "action", req.Action)

@@ -215,6 +215,13 @@ func (offlineLink) Online() bool { return false }
 // online outdated worker "w1" that has reported linux/amd64.
 func newStallManager(t *testing.T, stall time.Duration) (*fleet.Manager, context.Context, map[string]*recLink) {
 	t.Helper()
+	m, ctx, links, _ := newStallManagerReg(t, stall)
+	return m, ctx, links
+}
+
+// newStallManagerReg is newStallManager that also returns the registry.
+func newStallManagerReg(t *testing.T, stall time.Duration) (*fleet.Manager, context.Context, map[string]*recLink, *registry.Registry) {
+	t.Helper()
 	binDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(binDir, "fleet-agent-linux-amd64"), []byte("bin"), 0o755); err != nil {
 		t.Fatal(err)
@@ -256,7 +263,7 @@ func newStallManager(t *testing.T, stall time.Duration) (*fleet.Manager, context
 		info, _ := m.Machine("w1")
 		return info.AgentVersion == "1.0.0"
 	})
-	return m, ctx, links
+	return m, ctx, links, reg
 }
 
 func sendUpdateResult(t *testing.T, ctx context.Context, l *recLink, reqID, status string) {

@@ -67,6 +67,14 @@ type AgentUpdateOutcome struct {
 	Error          string `json:"error,omitempty"`
 }
 
+// AgentUpdateCancelOutcome describes the result of resetting a machine's update state.
+type AgentUpdateCancelOutcome struct {
+	Machine        string `json:"machine"`
+	Status         string `json:"status"` // canceled | noop
+	PreviousStatus string `json:"previous_status,omitempty"`
+	RequestID      string `json:"request_id,omitempty"`
+}
+
 // ServerVersion returns the version string the manager compares agents against
 // (Config.ServerVersion if set, else internal/version.Version).
 func (m *Manager) ServerVersion() string {
@@ -149,6 +157,113 @@ func (m *Manager) sweepStalledUpdates(now time.Time) {
 	for _, id := range stalled {
 		m.log.Warn("agent self-update timed out", "component", "fleet", "machine", id, "timeout", timeout)
 		m.publishMachine(id)
+	}
+}
+
+// CancelAgentUpdate resets a machine's stored self-update state (requested,
+// downloading, applying, failed or ok) so the operator can re-push at once
+// instead of waiting for the stall sweep. It only resets the server-side state:
+// an in-flight download on the agent is not aborted. The cancelled request id
+// is remembered so late progress/failure reports from it do not resurrect the
+// state (a late ok is still accepted: the agent really is on the new version).
+// It needs no connection, so a stale entry on an offline machine can be cleared.
+func (m *Manager) CancelAgentUpdate(machine string) (AgentUpdateCancelOutcome, error) {
+	mc, ok := m.cfg.Registry.Get(machine)
+	if !ok || mc.Removed {
+		return AgentUpdateCancelOutcome{}, ErrUnknown
+	}
+	m.updMu.Lock()
+	cur := m.updates[machine]
+	if cur == nil {
+		m.updMu.Unlock()
+		return AgentUpdateCancelOutcome{Machine: machine, Status: "noop"}, nil
+	}
+	delete(m.updates, machine)
+	if cur.RequestID != "" {
+		m.updCanceled[machine] = cur.RequestID
+	}
+	m.updMu.Unlock()
+	m.log.Info("agent self-update canceled", "component", "fleet", "machine", machine, "previous_status", cur.Status)
+	m.publishMachine(machine)
+	return AgentUpdateCancelOutcome{
+		Machine:        machine,
+		Status:         "canceled",
+		PreviousStatus: cur.Status,
+		RequestID:      cur.RequestID,
+	}, nil
+}
+
+// reconcileUpdateVersion brings the stored update state in line with the
+// version an agent reports. It keys on version equality with the stored target,
+// never on "a report arrived", so a genuinely new in-progress update (different
+// target) and a real rollback failure (reports the old version) are untouched.
+// It returns whether the stored state changed; the caller publishes.
+func (m *Manager) reconcileUpdateVersion(id, ver string) bool {
+	ver = strings.TrimSpace(ver)
+	if ver == "" {
+		return false
+	}
+	server := m.ServerVersion()
+	m.updMu.Lock()
+	defer m.updMu.Unlock()
+	cur := m.updates[id]
+	if cur == nil {
+		return false
+	}
+	target := cur.TargetVersion
+	if target == "" {
+		target = server
+	}
+	now := time.Now().UTC()
+	ok := &AgentUpdateState{
+		RequestID:     cur.RequestID,
+		TargetVersion: target,
+		Status:        "ok",
+		UpdatedAt:     now,
+		progressAt:    now,
+	}
+	switch cur.Status {
+	case "failed":
+		switch {
+		case ver == target:
+			m.updates[id] = ok
+		case ver == server:
+			delete(m.updates, id)
+		default:
+			return false
+		}
+	case "requested", "downloading", "applying":
+		if ver != target {
+			return false
+		}
+		m.updates[id] = ok
+	default:
+		return false
+	}
+	m.log.Info("agent update reconciled", "component", "fleet", "machine", id, "version", ver, "from", cur.Status)
+	return true
+}
+
+// reconcileUpdates runs the version reconcile for every stored update state
+// against the registry's recorded agent version. poll() calls it just before
+// the stall sweep, so a stale entry clears within a poll tick and an
+// in-progress entry whose version already matches flips to ok before the sweep
+// could fail it.
+func (m *Manager) reconcileUpdates() {
+	m.updMu.Lock()
+	ids := make([]string, 0, len(m.updates))
+	for id := range m.updates {
+		ids = append(ids, id)
+	}
+	m.updMu.Unlock()
+	for _, id := range ids {
+		mc, ok := m.cfg.Registry.Get(id)
+		if !ok || mc.AgentVersion == "" {
+			continue
+		}
+		if m.reconcileUpdateVersion(id, mc.AgentVersion) {
+			m.publishMachine(id)
+		}
 	}
 }
 
@@ -236,6 +351,9 @@ func (m *Manager) UpdateAgent(ctx context.Context, machine string) (AgentUpdateO
 		return AgentUpdateOutcome{}, err
 	}
 
+	m.updMu.Lock()
+	delete(m.updCanceled, machine)
+	m.updMu.Unlock()
 	m.setUpdateState(machine, AgentUpdateState{
 		RequestID:     reqID,
 		TargetVersion: target,
@@ -320,6 +438,11 @@ func (m *Manager) recordAgentUpdateResult(n *node, env channel.Envelope) {
 	}
 
 	m.updMu.Lock()
+	if env.ID != "" && m.updCanceled[n.id] == env.ID && p.Status != channel.AgentUpdateOK {
+		// Late report from a request the operator cancelled.
+		m.updMu.Unlock()
+		return
+	}
 	cur := m.updates[n.id]
 	if cur != nil && cur.RequestID != "" && env.ID != "" && cur.RequestID != env.ID {
 		// Stale update report from an earlier request.
