@@ -858,6 +858,54 @@ install_native_proxy_binaries() {
   fi
 }
 
+# ---- Binary version guard + verified tarball cache (T-0084) ----
+
+# Stable cache for verified third-party tarballs so a needed (re)download happens at most once
+# per pinned version/sha256 (re-runs and rollbacks reuse it). Override with FLEET_CACHE_DIR.
+FLEET_CACHE_DIR="${FLEET_CACHE_DIR:-/var/cache/fleet}"
+
+# binary_reports_version OUTPUT VERSION: true when the `--version` OUTPUT names exactly VERSION
+# (optionally v-prefixed, not a longer number such as 11.6.10). Output is passed as a string and
+# matched with a here-string so `grep -q` cannot SIGPIPE the producer under `set -o pipefail`.
+binary_reports_version() {
+  local out="$1" want="${2//./\\.}"
+  grep -Eq "(^|[^0-9.])v?${want}([^0-9]|\$)" <<<"$out"
+}
+
+# cached_tarball_path NAME VERSION ARCH SHA256 -> path keyed by name+version+arch+sha256.
+cached_tarball_path() {
+  printf '%s/%s-%s-%s-%s.tar.gz' "$FLEET_CACHE_DIR" "$1" "$2" "$3" "$4"
+}
+
+# cache_tarball_fetch CACHED EXPECTED_SHA DEST: copy CACHED to DEST iff it still matches
+# EXPECTED_SHA (a corrupt/stale entry is removed). Returns 1 on miss.
+cache_tarball_fetch() {
+  local cached="$1" want="$2" dest="$3" got
+  [ -f "$cached" ] || return 1
+  got="$(sha256sum "$cached" 2>/dev/null | awk '{print $1}')"
+  if [ "$got" = "$want" ]; then
+    cp "$cached" "$dest"
+    return 0
+  fi
+  warn "cached tarball $cached failed SHA-256 verification; discarding"
+  rm -f "$cached"
+  return 1
+}
+
+# cache_tarball_store SRC CACHED: best-effort store of an already-verified tarball (never fatal).
+cache_tarball_store() {
+  local src="$1" cached="$2"
+  if mkdir -p "$(dirname "$cached")" 2>/dev/null \
+     && cp "$src" "$cached.tmp.$$" 2>/dev/null \
+     && chmod 0644 "$cached.tmp.$$" \
+     && mv -f "$cached.tmp.$$" "$cached"; then
+    return 0
+  fi
+  rm -f "$cached.tmp.$$" 2>/dev/null || true
+  warn "could not cache $(basename "$cached") under $(dirname "$cached") (continuing)"
+  return 0
+}
+
 install_victoriametrics_binary() {
   [ -z "$DESTDIR" ] || return 0
   make_tmp_dir
@@ -875,20 +923,32 @@ install_victoriametrics_binary() {
     *) die "unsupported arch for VictoriaMetrics: $arch" ;;
   esac
 
-  if [ ! -x /usr/local/bin/victoria-metrics ] || ! /usr/local/bin/victoria-metrics --version 2>&1 | grep -q "v${VICTORIAMETRICS_VERSION}"; then
-    say "downloading VictoriaMetrics v${VICTORIAMETRICS_VERSION} (${arch})..."
-    curl -fsSL -L "${vm_base}/${vm_tgz}" -o "$vm_dir/$vm_tgz"
-    curl -fsSL -L "${vm_base}/${vm_sums}" -o "$vm_dir/$vm_sums"
-    local actual_sha
-    actual_sha="$(sha256sum "$vm_dir/$vm_tgz" | awk '{print $1}')"
-    [ "$actual_sha" = "$expected_sha" ] || \
-      die "pinned SHA256 mismatch for $vm_tgz (got $actual_sha, want $expected_sha)"
-    (cd "$vm_dir" && sha256sum -c --ignore-missing "$vm_sums" | grep -q "^${vm_tgz}: OK$") || \
-      die "checksum verification failed for $vm_tgz"
+  local vm_have=""
+  if [ -x /usr/local/bin/victoria-metrics ]; then
+    vm_have="$(/usr/local/bin/victoria-metrics --version 2>&1 || true)"
+  fi
+  if [ -z "$vm_have" ] || ! binary_reports_version "$vm_have" "$VICTORIAMETRICS_VERSION"; then
+    local vm_cached; vm_cached="$(cached_tarball_path victoria-metrics "$VICTORIAMETRICS_VERSION" "$arch" "$expected_sha")"
+    if cache_tarball_fetch "$vm_cached" "$expected_sha" "$vm_dir/$vm_tgz"; then
+      say "using cached VictoriaMetrics v${VICTORIAMETRICS_VERSION} (${arch}) from $vm_cached (SHA-256 verified)"
+    else
+      say "downloading VictoriaMetrics v${VICTORIAMETRICS_VERSION} (${arch})..."
+      curl -fsSL -L "${vm_base}/${vm_tgz}" -o "$vm_dir/$vm_tgz"
+      curl -fsSL -L "${vm_base}/${vm_sums}" -o "$vm_dir/$vm_sums"
+      local actual_sha
+      actual_sha="$(sha256sum "$vm_dir/$vm_tgz" | awk '{print $1}')"
+      [ "$actual_sha" = "$expected_sha" ] || \
+        die "pinned SHA256 mismatch for $vm_tgz (got $actual_sha, want $expected_sha)"
+      (cd "$vm_dir" && sha256sum -c --ignore-missing "$vm_sums" | grep -q "^${vm_tgz}: OK$") || \
+        die "checksum verification failed for $vm_tgz"
+      cache_tarball_store "$vm_dir/$vm_tgz" "$vm_cached"
+    fi
     tar -xzf "$vm_dir/$vm_tgz" -C "$vm_dir" victoria-metrics-prod
     install -D -m 0755 "$vm_dir/victoria-metrics-prod" /usr/local/bin/victoria-metrics
     CHANGED=1
     say "installed /usr/local/bin/victoria-metrics v${VICTORIAMETRICS_VERSION}"
+  else
+    say "VictoriaMetrics already at v${VICTORIAMETRICS_VERSION}, skipping download"
   fi
 }
 
@@ -908,17 +968,27 @@ install_grafana_binary() {
     *) die "unsupported arch for Grafana: $arch" ;;
   esac
 
-  if [ ! -x "${FLEET_GRAFANA_HOME}/bin/grafana" ] || ! "${FLEET_GRAFANA_HOME}/bin/grafana" --version 2>&1 | grep -q "version ${GRAFANA_VERSION}"; then
-    say "downloading Grafana v${GRAFANA_VERSION} (${arch})..."
-    curl -fsSL -L "${gf_base}/${gf_tgz}" -o "$gf_dir/$gf_tgz"
-    curl -fsSL -L "${gf_base}/${gf_tgz}.sha256" -o "$gf_dir/${gf_tgz}.sha256"
-    local actual_sha remote_sha
-    actual_sha="$(sha256sum "$gf_dir/$gf_tgz" | awk '{print $1}')"
-    remote_sha="$(awk '{print $1}' "$gf_dir/${gf_tgz}.sha256")"
-    [ "$actual_sha" = "$expected_sha" ] || \
-      die "pinned SHA256 mismatch for $gf_tgz (got $actual_sha, want $expected_sha)"
-    [ "$actual_sha" = "$remote_sha" ] || \
-      die "remote .sha256 mismatch for $gf_tgz (got $actual_sha, remote $remote_sha)"
+  local gf_have=""
+  if [ -x "${FLEET_GRAFANA_HOME}/bin/grafana" ]; then
+    gf_have="$("${FLEET_GRAFANA_HOME}/bin/grafana" --version 2>&1 || true)"
+  fi
+  if [ -z "$gf_have" ] || ! binary_reports_version "$gf_have" "$GRAFANA_VERSION"; then
+    local gf_cached; gf_cached="$(cached_tarball_path grafana "$GRAFANA_VERSION" "$arch" "$expected_sha")"
+    if cache_tarball_fetch "$gf_cached" "$expected_sha" "$gf_dir/$gf_tgz"; then
+      say "using cached Grafana v${GRAFANA_VERSION} (${arch}) from $gf_cached (SHA-256 verified)"
+    else
+      say "downloading Grafana v${GRAFANA_VERSION} (${arch})..."
+      curl -fsSL -L "${gf_base}/${gf_tgz}" -o "$gf_dir/$gf_tgz"
+      curl -fsSL -L "${gf_base}/${gf_tgz}.sha256" -o "$gf_dir/${gf_tgz}.sha256"
+      local actual_sha remote_sha
+      actual_sha="$(sha256sum "$gf_dir/$gf_tgz" | awk '{print $1}')"
+      remote_sha="$(awk '{print $1}' "$gf_dir/${gf_tgz}.sha256")"
+      [ "$actual_sha" = "$expected_sha" ] || \
+        die "pinned SHA256 mismatch for $gf_tgz (got $actual_sha, want $expected_sha)"
+      [ "$actual_sha" = "$remote_sha" ] || \
+        die "remote .sha256 mismatch for $gf_tgz (got $actual_sha, remote $remote_sha)"
+      cache_tarball_store "$gf_dir/$gf_tgz" "$gf_cached"
+    fi
     mkdir -p "$gf_dir/extract"
     tar -xzf "$gf_dir/$gf_tgz" -C "$gf_dir/extract"
     local extracted="$gf_dir/extract/grafana-v${GRAFANA_VERSION}"
@@ -931,9 +1001,12 @@ install_grafana_binary() {
     ln -sf "${FLEET_GRAFANA_HOME}/bin/grafana" /usr/local/bin/grafana
     CHANGED=1
     say "installed ${FLEET_GRAFANA_HOME} (v${GRAFANA_VERSION})"
-  elif [ ! -L /usr/local/bin/grafana ] || [ "$(readlink -f /usr/local/bin/grafana 2>/dev/null || true)" != "${FLEET_GRAFANA_HOME}/bin/grafana" ]; then
-    ln -sf "${FLEET_GRAFANA_HOME}/bin/grafana" /usr/local/bin/grafana
-    CHANGED=1
+  else
+    say "Grafana already at v${GRAFANA_VERSION}, skipping download"
+    if [ ! -L /usr/local/bin/grafana ] || [ "$(readlink -f /usr/local/bin/grafana 2>/dev/null || true)" != "${FLEET_GRAFANA_HOME}/bin/grafana" ]; then
+      ln -sf "${FLEET_GRAFANA_HOME}/bin/grafana" /usr/local/bin/grafana
+      CHANGED=1
+    fi
   fi
 }
 
