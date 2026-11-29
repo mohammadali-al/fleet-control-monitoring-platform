@@ -1,7 +1,7 @@
 ---
 id: T-0081
 title: panel-button-layout-fixes
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/pages/ProjectsPage.jsx, web/src/pages/MachinesPage.jsx, web/assets/css/components.css,
           web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
