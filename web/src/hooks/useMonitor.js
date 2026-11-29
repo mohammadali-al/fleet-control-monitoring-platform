@@ -289,6 +289,14 @@ export function useMonitor() {
     return r;
   }, [loadConfig, loadLive]);
 
+  const updateJob = useCallback(async (id, payload) => {
+    const r = await api('POST', `/api/monitor/jobs/${encodeURIComponent(id)}`, payload);
+    if (r.ok) {
+      await Promise.all([loadConfig(), loadLive()]);
+    }
+    return r;
+  }, [loadConfig, loadLive]);
+
   const deleteJob = useCallback(async (id) => {
     const r = await api('POST', `/api/monitor/jobs/${encodeURIComponent(id)}/delete`, {});
     if (r.ok) {
@@ -322,6 +330,7 @@ export function useMonitor() {
     loadConfig,
     saveSettings,
     createJob,
+    updateJob,
     deleteJob,
     setTargetInterval,
   };

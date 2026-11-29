@@ -825,3 +825,181 @@ func TestConfigEnvelopeRoundTrip(t *testing.T) {
 		t.Error("wrong type decoded")
 	}
 }
+
+func TestUpdateJobInPlaceAndOverrideRemapping(t *testing.T) {
+	j, dir := openJobs(t)
+	created, err := j.Create(Spec{
+		IP:         "10.0.0.1",
+		Origin:     "https://app.example.com",
+		Paths:      []string{"/a", "/b"},
+		ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeTCP, probe.TypeHTTP},
+	}, []string{"mon-a", "mon-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := created.Origin
+	wantKey := created.HistoryKey
+
+	// Override icmp (1500ms) and /b (2500ms); leave /a and tcp at default (0).
+	if err := j.SetTargetInterval(created.ID, created.ID+"/icmp", 1500*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SetTargetInterval(created.ID, created.ID+"/http/1", 2500*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, diff, err := j.Update(created.ID, Spec{
+		IP:         "10.0.0.1",
+		Origin:     "https://app.example.com",
+		Paths:      []string{"/b", "/c"},
+		ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeHTTP, probe.TypeDNS},
+	}, []string{"mon-b", "mon-c"})
+	if err != nil {
+		t.Fatalf("Update = %v", err)
+	}
+	if updated.ID != created.ID || !updated.CreatedAt.Equal(created.CreatedAt) {
+		t.Errorf("identity changed: got (%s, %v), want (%s, %v)", updated.ID, updated.CreatedAt, created.ID, created.CreatedAt)
+	}
+	if updated.HistoryKey != wantKey || updated.IP != created.IP || updated.Origin != created.Origin ||
+		updated.DNSName != created.DNSName || updated.DNSServer != created.DNSServer {
+		t.Errorf("target identity changed: %+v, want it unchanged from %+v", updated, created)
+	}
+	if hk, ok := j.HistoryKeyFor(updated.ID + "/icmp"); !ok || hk != wantKey {
+		t.Errorf("HistoryKeyFor = (%q, %v), want (%q, true)", hk, ok, wantKey)
+	}
+	if fmt.Sprint(diff.Added) != "[mon-c]" || fmt.Sprint(diff.Kept) != "[mon-b]" || fmt.Sprint(diff.Removed) != "[mon-a]" {
+		t.Errorf("diff = %+v, want Added=[mon-c] Kept=[mon-b] Removed=[mon-a]", diff)
+	}
+
+	// ConfigFor: removed agent gets empty targets; kept and added agents get new targets.
+	if cfgA := j.ConfigFor("mon-a"); len(cfgA.Targets) != 0 {
+		t.Errorf("removed mon-a targets = %+v, want empty", cfgA.Targets)
+	}
+	for _, id := range []string{"mon-b", "mon-c"} {
+		cfg := j.ConfigFor(id)
+		if len(cfg.Targets) != 4 {
+			t.Fatalf("%s targets = %d (%+v), want 4", id, len(cfg.Targets), cfg.Targets)
+		}
+		byAddr := map[string]probe.Target{}
+		for _, tgt := range cfg.Targets {
+			byAddr[tgt.Address] = tgt
+		}
+		if byAddr["10.0.0.1"].IntervalMS != 1500 {
+			t.Errorf("%s icmp IntervalMS = %d, want 1500", id, byAddr["10.0.0.1"].IntervalMS)
+		}
+		if byAddr[origin+"/b"].IntervalMS != 2500 {
+			t.Errorf("%s /b IntervalMS = %d, want 2500 (shifted from /http/1 to /http/0)", id, byAddr[origin+"/b"].IntervalMS)
+		}
+		if byAddr[origin+"/c"].IntervalMS != 0 {
+			t.Errorf("%s /c IntervalMS = %d, want 0", id, byAddr[origin+"/c"].IntervalMS)
+		}
+		if byAddr["app.example.com"].IntervalMS != 0 || byAddr["app.example.com"].Type != probe.TypeDNS {
+			t.Errorf("%s dns target = %+v", id, byAddr["app.example.com"])
+		}
+	}
+
+	// History stays under the same key: created then updated; disk round-trip matches.
+	evs := j.History("10.0.0.1", "https://app.example.com")
+	if len(evs) != 2 || evs[0].Kind != "created" || evs[1].Kind != "updated" {
+		t.Errorf("history = %+v, want created then updated", evs)
+	}
+	re, err := OpenJobs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := re.Get(created.ID); !ok || got.HistoryKey != wantKey || len(got.Targets) != 8 {
+		t.Errorf("reloaded = %+v (ok=%v)", got, ok)
+	}
+
+	// Uniform override across all existing targets propagates to newly added targets.
+	for _, tgtID := range []string{created.ID + "/icmp", created.ID + "/http/0", created.ID + "/http/1", created.ID + "/dns"} {
+		if err := j.SetTargetInterval(created.ID, tgtID, 2000*time.Millisecond); err != nil {
+			t.Fatalf("SetTargetInterval(%s): %v", tgtID, err)
+		}
+	}
+	uniformUp, _, err := j.Update(created.ID, Spec{
+		IP:         "10.0.0.1",
+		Origin:     "https://app.example.com",
+		Paths:      []string{"/b", "/c", "/d"},
+		ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeTCP, probe.TypeHTTP},
+	}, []string{"mon-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uniformUp.HistoryKey != wantKey {
+		t.Errorf("HistoryKey after second update = %q, want %q", uniformUp.HistoryKey, wantKey)
+	}
+	for _, at := range uniformUp.Targets {
+		if at.Target.IntervalMS != 2000 {
+			t.Errorf("uniform override not inherited by %+v", at.Target)
+		}
+	}
+}
+
+func TestUpdateJobRejectsTargetChange(t *testing.T) {
+	j, _ := openJobs(t)
+	created, err := j.Create(Spec{
+		IP:         "10.0.0.1",
+		Origin:     "https://app.example.com",
+		ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeHTTP},
+	}, []string{"mon-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Spec{IP: "10.0.0.1", Origin: "https://app.example.com", ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeHTTP}}
+	for name, mutate := range map[string]func(*Spec){
+		"ip":         func(s *Spec) { s.IP = "10.0.0.2" },
+		"origin":     func(s *Spec) { s.Origin = "https://other.example.com" },
+		"dns name":   func(s *Spec) { s.DNSName = "other.example.com" },
+		"dns server": func(s *Spec) { s.DNSServer = "198.51.100.53" },
+	} {
+		spec := base
+		mutate(&spec)
+		if _, _, err := j.Update(created.ID, spec, []string{"mon-a"}); !errors.Is(err, ErrTargetImmutable) {
+			t.Errorf("%s change: err = %v, want ErrTargetImmutable", name, err)
+		}
+	}
+	after, _ := j.Get(created.ID)
+	if after.HistoryKey != created.HistoryKey || after.IP != created.IP || after.Origin != created.Origin ||
+		len(after.Targets) != len(created.Targets) {
+		t.Errorf("rejected updates mutated job: %+v", after)
+	}
+	if evs := j.History("10.0.0.1", "https://app.example.com"); len(evs) != 1 {
+		t.Errorf("rejected updates wrote history: %+v", evs)
+	}
+}
+
+func TestUpdateJobValidationAndNotFound(t *testing.T) {
+	j, _ := openJobs(t)
+	created, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://app.example.com"}, []string{"mon-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := j.Update("mj-9999", Spec{IP: "10.0.0.2"}, []string{"mon-a"}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown id: %v, want ErrNotFound", err)
+	}
+	for _, tc := range []struct {
+		spec   Spec
+		agents []string
+		want   error
+	}{
+		{Spec{IP: ""}, []string{"mon-a"}, ErrIPRequired},
+		{Spec{IP: "bad"}, []string{"mon-a"}, ErrBadIP},
+		{Spec{IP: "10.0.0.1", Origin: "ftp://bad"}, []string{"mon-a"}, ErrBadOrigin},
+		{Spec{IP: "10.0.0.1", Paths: []string{"/x"}}, []string{"mon-a"}, ErrPathNeedsOrg},
+		{Spec{IP: "10.0.0.1", Origin: "https://app.example.com", Paths: []string{"bad"}}, []string{"mon-a"}, ErrBadPath},
+		{Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{"bogus"}}, []string{"mon-a"}, ErrBadProbeType},
+		{Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{probe.TypeTCP}}, []string{"mon-a"}, ErrOriginRequired},
+		{Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{probe.TypeDNS}}, []string{"mon-a"}, ErrDNSNameRequired},
+		{Spec{IP: "10.0.0.1"}, nil, ErrNoMonitorAgent},
+	} {
+		if _, _, err := j.Update(created.ID, tc.spec, tc.agents); !errors.Is(err, tc.want) {
+			t.Errorf("Update(%+v, %v) = %v, want %v", tc.spec, tc.agents, err, tc.want)
+		}
+	}
+	after, _ := j.Get(created.ID)
+	if after.HistoryKey != created.HistoryKey || len(after.Targets) != len(created.Targets) {
+		t.Errorf("failed updates mutated job: %+v", after)
+	}
+}

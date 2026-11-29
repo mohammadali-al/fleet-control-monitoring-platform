@@ -11,11 +11,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/capture"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/channel"
+	exe "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/exec"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/fleet"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/monitor"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/probe"
@@ -570,4 +572,231 @@ func TestMonitorHistoryAutoStepAndAggregateMean(t *testing.T) {
 			t.Errorf("GET %s = %d, want 400", bad, code)
 		}
 	}
+}
+
+func TestMonitorUpdateJobInPlaceAndOrderedPush(t *testing.T) {
+	e := newObsEnv(t, func(e *obsEnv, _ *fleet.Observe) {
+		for _, mc := range []registry.Machine{
+			{ID: "mon2", Role: registry.RoleMonitor, PrivateIPs: []string{"10.0.0.4"}, Provisioned: true},
+			{ID: "mon3", Role: registry.RoleMonitor, PrivateIPs: []string{"10.0.0.5"}, Provisioned: true},
+		} {
+			if err := e.reg.Add(mc); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	e.waitState("mon1", fleet.StateOnline)
+	e.waitState("mon2", fleet.StateOnline)
+	e.waitState("mon3", fleet.StateOnline)
+	if err := e.reg.Add(registry.Machine{
+		ID: "mon-off", Role: registry.RoleMonitor, PrivateIPs: []string{"10.0.0.99"}, Provisioned: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit paths on create must not inject an unwanted "/".
+	var created struct{ Job monitor.Job }
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
+		"url":         "https://v1.example.test",
+		"ip":          "198.51.100.10",
+		"agents":      []string{"mon1", "mon2"},
+		"paths":       []string{"/health"},
+		"probe_types": []string{"icmp", "http"},
+		"interval_ms": 1500,
+	}, &created); code != http.StatusCreated {
+		t.Fatalf("create job = %d", code)
+	}
+	job := created.Job
+	if len(job.Paths) != 1 || job.Paths[0] != "/health" {
+		t.Fatalf("created paths = %v, want [/health]", job.Paths)
+	}
+
+	// Update in place: single-active-job lock is NOT triggered; agents diff mon1 (removed), mon2 (kept), mon3 (added);
+	// omitted interval_ms keeps the uniform 1500ms override across new targets.
+	var updated struct{ Job monitor.Job }
+	if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID, map[string]any{
+		"url":         "https://v1.example.test",
+		"ip":          "198.51.100.10",
+		"agents":      []string{"mon2", "mon3"},
+		"paths":       []string{"/ready", "/metrics"},
+		"probe_types": []string{"icmp", "http", "dns"},
+	}, &updated); code != http.StatusOK {
+		t.Fatalf("update job = %d", code)
+	}
+	if updated.Job.ID != job.ID || !updated.Job.CreatedAt.Equal(job.CreatedAt) {
+		t.Errorf("job identity changed: got %+v, want ID=%s CreatedAt=%v", updated.Job, job.ID, job.CreatedAt)
+	}
+	if updated.Job.HistoryKey != job.HistoryKey || updated.Job.IP != job.IP || updated.Job.Origin != job.Origin {
+		t.Errorf("target identity changed: HistoryKey = %q, want %q", updated.Job.HistoryKey, job.HistoryKey)
+	}
+	if len(updated.Job.Paths) != 2 || updated.Job.Paths[0] != "/ready" || updated.Job.Paths[1] != "/metrics" {
+		t.Errorf("updated paths = %v, want [/ready /metrics]", updated.Job.Paths)
+	}
+	if len(updated.Job.Targets) != 8 {
+		t.Fatalf("updated targets = %d, want 8 (2 agents x 4 targets)", len(updated.Job.Targets))
+	}
+	for _, at := range updated.Job.Targets {
+		if at.Target.IntervalMS != 1500 {
+			t.Errorf("target %+v lost interval override 1500", at.Target)
+		}
+	}
+
+	lastConfig := func(id string) probe.Config {
+		t.Helper()
+		cfgs := e.link(id).sentOfType(channel.TypeMonConfig)
+		if len(cfgs) == 0 {
+			t.Fatalf("%s received no mon-config", id)
+		}
+		var cfg probe.Config
+		if err := json.Unmarshal(cfgs[len(cfgs)-1].Payload, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	if cfg := lastConfig("mon1"); len(cfg.Targets) != 0 {
+		t.Errorf("removed mon1 last config targets = %+v, want empty", cfg.Targets)
+	}
+	if cfg := lastConfig("mon2"); len(cfg.Targets) != 4 {
+		t.Errorf("kept mon2 last config targets = %d, want 4", len(cfg.Targets))
+	}
+	if cfg := lastConfig("mon3"); len(cfg.Targets) != 4 {
+		t.Errorf("added mon3 last config targets = %d, want 4", len(cfg.Targets))
+	}
+
+	// Explicit interval_ms > 0 updates override; explicit 0 clears it.
+	updated = struct{ Job monitor.Job }{}
+	if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID, map[string]any{
+		"url":         "https://v1.example.test",
+		"ip":          "198.51.100.10",
+		"agents":      []string{"mon2", "mon3"},
+		"paths":       []string{"/ready"},
+		"probe_types": []string{"icmp", "http"},
+		"interval_ms": 2500,
+	}, &updated); code != http.StatusOK {
+		t.Fatalf("update with interval_ms=2500 = %d", code)
+	}
+	for _, at := range updated.Job.Targets {
+		if at.Target.IntervalMS != 2500 {
+			t.Errorf("expected IntervalMS=2500 on %+v", at.Target)
+		}
+	}
+	updated = struct{ Job monitor.Job }{}
+	if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID, map[string]any{
+		"url":         "https://v1.example.test",
+		"ip":          "198.51.100.10",
+		"agents":      []string{"mon2", "mon3"},
+		"paths":       []string{"/ready"},
+		"probe_types": []string{"icmp", "http"},
+		"interval_ms": 0,
+	}, &updated); code != http.StatusOK {
+		t.Fatalf("update with interval_ms=0 = %d", code)
+	}
+	for _, at := range updated.Job.Targets {
+		if at.Target.IntervalMS != 0 {
+			t.Errorf("expected IntervalMS=0 on %+v", at.Target)
+		}
+	}
+
+	// Validation errors and 404 leave the active job untouched.
+	if code, _ := e.req("POST", "/api/monitor/jobs/mj-9999", map[string]any{
+		"ip": "198.51.100.20", "agents": []string{"mon2"},
+	}, nil); code != http.StatusNotFound {
+		t.Errorf("update unknown job = %d, want 404", code)
+	}
+	for _, bad := range []map[string]any{
+		{"ip": "bad-ip", "agents": []string{"mon2"}},
+		{"ip": "198.51.100.10", "agents": []string{"mon-off"}},
+		{"ip": "198.51.100.10", "agents": []string{"does-not-exist"}},
+		{"ip": "198.51.100.10", "agents": []string{"w1"}},
+		{"ip": "198.51.100.10", "agents": []string{"mon2"}, "interval_ms": 100},
+		// Target identity is immutable: a different ip, origin, dns name or dns server is refused.
+		{"url": "https://v1.example.test", "ip": "198.51.100.20", "agents": []string{"mon2"}},
+		{"url": "https://v2.example.test", "ip": "198.51.100.10", "agents": []string{"mon2"}},
+		{"url": "https://v1.example.test", "ip": "198.51.100.10", "agents": []string{"mon2"}, "dns_name": "other.example.test"},
+		{"url": "https://v1.example.test", "ip": "198.51.100.10", "agents": []string{"mon2"}, "dns_server": "198.51.100.53"},
+	} {
+		if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID, bad, nil); code != http.StatusBadRequest {
+			t.Errorf("POST /api/monitor/jobs/%s %v = %d, want 400", job.ID, bad, code)
+		}
+	}
+	cur, _ := e.obs.Jobs.Get(job.ID)
+	if len(cur.Agents) != 2 || cur.Agents[0] != "mon2" || cur.Agents[1] != "mon3" {
+		t.Errorf("failed update mutated job agents: %+v", cur.Agents)
+	}
+}
+
+func TestPushMonitorConfigsOrderedSequence(t *testing.T) {
+	reg := registry.New()
+	for _, id := range []string{"mon1", "mon2", "mon3"} {
+		if err := reg.Add(registry.Machine{ID: id, Role: registry.RoleMonitor, PrivateIPs: []string{"10.0.0.1"}, Provisioned: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gate, err := exe.NewGate([]byte("test-secret"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var pushOrder []string
+	m, err := fleet.New(fleet.Config{
+		Registry:     reg,
+		Gate:         gate,
+		PollInterval: 10 * time.Millisecond,
+		NewLink: func(mc registry.Machine, _ channel.Handler) (fleet.Link, error) {
+			l := &obsLink{up: true}
+			return &orderRecordingLink{obsLink: l, id: mc.ID, mu: &mu, order: &pushOrder}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := monitor.OpenJobs(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jobs.Create(monitor.Spec{IP: "198.51.100.1"}, []string{"mon3"}); err != nil {
+		t.Fatal(err)
+	}
+	m.SetMonitor(fleet.MonitorSource{ConfigFor: jobs.ConfigFor})
+	ctx, cancel := context.WithCancel(context.Background())
+	m.Start(ctx)
+	t.Cleanup(func() { cancel(); m.Close() })
+
+	// Wait for all 3 links to become online, then clear recorded initial pushes.
+	eventually(t, "all 3 monitors online", func() bool {
+		for _, id := range []string{"mon1", "mon2", "mon3"} {
+			info, ok := m.Machine(id)
+			if !ok || info.State != fleet.StateOnline {
+				return false
+			}
+		}
+		return true
+	})
+	mu.Lock()
+	pushOrder = nil
+	mu.Unlock()
+
+	m.PushMonitorConfigsOrdered(context.Background(), []string{"mon3"}, []string{"mon2"}, []string{"mon1"})
+	mu.Lock()
+	got := append([]string(nil), pushOrder...)
+	mu.Unlock()
+	if len(got) != 3 || got[0] != "mon3" || got[1] != "mon2" || got[2] != "mon1" {
+		t.Fatalf("push order = %v, want [mon3 mon2 mon1]", got)
+	}
+}
+
+type orderRecordingLink struct {
+	*obsLink
+	id    string
+	mu    *sync.Mutex
+	order *[]string
+}
+
+func (l *orderRecordingLink) Send(ctx context.Context, env channel.Envelope) error {
+	if env.Type == channel.TypeMonConfig {
+		l.mu.Lock()
+		*l.order = append(*l.order, l.id)
+		l.mu.Unlock()
+	}
+	return l.obsLink.Send(ctx, env)
 }

@@ -26,6 +26,7 @@ type observer interface {
 	DismissBackupReminder(now time.Time)
 
 	PushMonitorConfigs(ctx context.Context)
+	PushMonitorConfigsOrdered(ctx context.Context, groups ...[]string)
 	WatchdogEvents(machine string) []fleet.WatchdogEvent
 	WatchdogStatus(machine string) (fleet.WatchdogStatus, bool)
 	PushPolicies(ctx context.Context)
