@@ -63,7 +63,45 @@ type QueueStatePayload struct {
 const (
 	TypeMonConfig = "mon-config" // server -> monitor agent: probe targets, frequency, timeouts
 	TypeMonData   = "mon-data"   // monitor agent -> server: a flushed batch of probe results
+
+	// TypeMonDataAck is the server's reply to one mon-data batch (MonDataAckPayload). The
+	// server sends it only after the batch is verified and durably persisted (or
+	// to reject it); the agent keeps the batch until a matching ack arrives.
+	// A peer that does not know this type ignores it (no worse than before).
+	TypeMonDataAck = "mon-data-ack" // server -> monitor agent: batch persisted (OK) or rejected
+	// TypeMonState reports the monitor agent's delivery health (MonStatePayload):
+	// whether it stopped probing because it could not deliver for too long.
+	TypeMonState = "mon-state" // monitor agent -> server: delivery state (stalled or healthy)
 )
+
+// MonDataAckPayload is the payload of a mon-data-ack envelope. Seq, Session and
+// Sum echo the batch it answers; the agent drops the batch only when all three
+// match what it sent and OK is true. OK=false is a NAK: the batch was NOT
+// persisted (checksum mismatch, store write failure) and must be re-sent.
+// Duplicate marks an OK ack for a batch the server had already persisted.
+type MonDataAckPayload struct {
+	Seq       uint64 `json:"seq"`
+	Session   string `json:"session,omitempty"`
+	Sum       string `json:"sum,omitempty"`
+	OK        bool   `json:"ok"`
+	Duplicate bool   `json:"duplicate,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// MonStatePayload is the payload of a mon-state envelope.
+type MonStatePayload struct {
+	// Stalled is true while the agent has stopped probing because the oldest
+	// un-acked sample is older than the delivery cap (or the buffer ceiling hit).
+	Stalled bool `json:"stalled"`
+	// Since is when the stall began; Reason says why.
+	Since  time.Time `json:"since,omitempty"`
+	Reason string    `json:"reason,omitempty"`
+	// Pending is the number of results held un-acked; OldestAt is the capture
+	// time of the oldest of them (zero when none).
+	Pending  int       `json:"pending"`
+	OldestAt time.Time `json:"oldest_at,omitempty"`
+	At       time.Time `json:"at"`
+}
 
 // Config-push envelope types. The main server owns configuration and pushes it
 // to an agent over the channel: the agent asks for it when a connection is
