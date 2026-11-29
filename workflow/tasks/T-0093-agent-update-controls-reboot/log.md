@@ -32,4 +32,4 @@ Built exactly review-1.md.
   panel machines_reboot_test.go); race run on the new fleet tests ok; ./web/build.sh rebuilt app.js
   (app.css unchanged). No real reboot is ever executed by a test (runner and probes are injected).
 
-<!-- wf: commits=PENDING left=- tests=server:pass blocked=no -->
+<!-- wf: commits=d32836a left=- tests=server:pass blocked=no -->
