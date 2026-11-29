@@ -2,12 +2,12 @@
 id: T-0084
 title: upgrade-self-update
 state: ready            # draft | ready | running | blocked | review | changes | merged | closed
-touches: [deploy/upgrade-server.sh, deploy/README.md]
+touches: [deploy/upgrade-server.sh, deploy/install-server.sh, deploy/README.md]
 tests: []
 after: []
 shares: {}
 model: {claude: "sonnet high"}
-operator_check: "Running an OLD/stale `/usr/local/lib/fleet/upgrade-server.sh` (one predating a newly-bundled component) now re-fetches the latest upgrade-server.sh and re-execs it BEFORE doing the upgrade, so the upgrade always runs the current logic (installs newly-bundled services like VictoriaMetrics/Grafana and refreshes the local scripts). Air-gapped/offline: if the re-fetch fails, it warns and continues with the local copy instead of hard-failing. No infinite re-exec loop. A fresh curl|bash run is unaffected."
+operator_check: "(1) Running an OLD/stale `/usr/local/lib/fleet/upgrade-server.sh` (one predating a newly-bundled component) now re-fetches the latest upgrade-server.sh and re-execs it BEFORE doing the upgrade, so the upgrade always runs current logic (installs newly-bundled services like VictoriaMetrics/Grafana and refreshes the local scripts). Air-gapped/offline: if the re-fetch fails, it warns and continues with the local copy instead of hard-failing; no infinite re-exec loop; a fresh curl|bash run is unaffected. (2) Re-running an upgrade when VictoriaMetrics/Grafana are ALREADY at their pinned versions does NOT re-download them — it prints a clear 'already at vX, skipping download' and only converges the unit/config; a download that IS needed is cached and reused across runs/rollback."
 ---
 
 ## Why
@@ -48,11 +48,23 @@ trap for every deployment whose last upgrade predates the feature. The fix is to
    redundantly but harmlessly, `upgrade-server.sh`).
 5. `deploy/README.md` §5 (Upgrading): one line noting the upgrader self-updates to the latest script first.
 
+**Part B — don't re-download unchanged components (`deploy/install-server.sh` binary installers).**
+
+6. **Robust version guard (no needless download).** VM and Grafana already gate the download behind a
+   `--version` match (`install_victoriametrics_binary` `:878`, `install_grafana_binary` `:911`). Verify each
+   guard actually matches the real `--version` output of the installed binary (the Grafana string match is the
+   likely-brittle one), so an already-pinned component is a true no-op. When skipping, print a clear
+   `already at vX.Y.Z, skipping download` line (today a skip is silent, which hides that it was fast).
+7. **Local tarball cache.** When a download IS needed, cache the verified tarball under a stable dir
+   (e.g. `/var/cache/fleet/`) keyed by `name + version + sha256`, and reuse it if already present — so a
+   needed (re)download happens at most once per version and a rollback/re-run does not re-fetch over the
+   network. Keep the existing SHA-256 verification; a cached file must still pass it before use.
+
 ## Out of scope
 
-- `install-server.sh`, the converge functions, proxy logic, Go code.
-- Changing what gets converged or the rollback/health-check flow.
-- Any new asset-signing scheme beyond the existing trust model.
+- Proxy logic, the converge/unit/config rendering, rollback/health-check flow, Go code.
+- Changing WHICH components are bundled or their pinned versions.
+- Any new asset-signing scheme beyond the existing SHA-256 trust model.
 
 ## Done means
 
@@ -61,7 +73,10 @@ trap for every deployment whose last upgrade predates the feature. The fix is to
 - Exactly one re-exec hop (loop guard verified); original args preserved; still runs as root.
 - Offline re-fetch failure → warn + continue on the local copy, upgrade still completes.
 - A fresh `curl | sudo bash` run behaves exactly as today (no regression).
-- `shellcheck deploy/upgrade-server.sh` clean (or no new warnings); a `--help`/dry parse still works.
+- An upgrade with VM/Grafana already at their pinned versions downloads NOTHING for them and says so; a
+  needed download is cached and a second run / rollback reuses the cache (still SHA-256 verified).
+- `shellcheck deploy/upgrade-server.sh deploy/install-server.sh` clean (or no new warnings); a `--help`/dry
+  parse still works.
 
 ## Facts this brief relies on
 
@@ -73,6 +88,10 @@ trap for every deployment whose last upgrade predates the feature. The fix is to
 - `converge_victoriametrics`/`converge_grafana` are called unconditionally at `:840-841`.
 - Installed location of the local script: `/usr/local/lib/fleet/upgrade-server.sh`; README upgrade section:
   `deploy/README.md:95-110`.
+- Existing per-binary version guards to robustify + the pins: `install_victoriametrics_binary`
+  (`deploy/install-server.sh:878`, pin `:57`), `install_grafana_binary` (`:911`, pin `GRAFANA_VERSION=11.6.1`
+  `:60`). Both download only if missing or the `--version` grep fails; the Grafana grep (`grep -q "version
+  ${GRAFANA_VERSION}"`) is the one to confirm against real output.
 
 ## Notes for the doer
 
