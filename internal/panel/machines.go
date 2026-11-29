@@ -77,6 +77,10 @@ func (s *server) machineWatchdogState(m fleet.MachineInfo) *hostState {
 
 const updateDispatchTimeout = 15 * time.Second
 
+// rebootDispatchTimeout bounds the wait for the agent reboot acknowledgement
+// (the agent acks before it reboots).
+const rebootDispatchTimeout = 15 * time.Second
+
 func (s *server) serverVersion() string {
 	type serverVersionProvider interface {
 		ServerVersion() string
@@ -111,6 +115,64 @@ func (s *server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("agent self-update triggered", "component", "panel", "operator", operatorFrom(r),
 		"machine", id, "status", out.Status, "target_version", out.TargetVersion)
+	writeJSON(w, http.StatusOK, out)
+}
+
+// cancelAgentUpdate resets a machine's stored self-update state so the
+// operator can re-push immediately. It only resets server-side state; it does
+// not abort a download in flight on the agent.
+func (s *server) cancelAgentUpdate(w http.ResponseWriter, r *http.Request) {
+	var b struct{}
+	if r.ContentLength != 0 && !decode(w, r, &b) {
+		return
+	}
+	id := r.PathValue("id")
+	out, err := s.be.CancelAgentUpdate(id)
+	if err != nil {
+		if errors.Is(err, fleet.ErrUnknown) || errors.Is(err, registry.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, errBody("unknown machine: "+id))
+			return
+		}
+		writeErr(w, err)
+		return
+	}
+	s.log.Info("agent self-update canceled", "component", "panel", "operator", operatorFrom(r),
+		"machine", id, "status", out.Status, "previous_status", out.PreviousStatus)
+	writeJSON(w, http.StatusOK, out)
+}
+
+type rebootBody struct {
+	Confirm string `json:"confirm"`
+	Force   bool   `json:"force"`
+}
+
+// rebootMachine reboots an agent's whole host. The guard (typed confirmation,
+// online, no update in progress, no running work unless force, cooldown) is
+// enforced by fleet.Manager.RebootHost; this handler only audits and maps errors.
+func (s *server) rebootMachine(w http.ResponseWriter, r *http.Request) {
+	var b rebootBody
+	if !decode(w, r, &b) {
+		return
+	}
+	id := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), rebootDispatchTimeout)
+	defer cancel()
+	out, err := s.be.RebootHost(ctx, id, b.Confirm, b.Force)
+	if err != nil {
+		s.log.Warn("host reboot refused", "component", "panel", "operator", operatorFrom(r),
+			"machine", id, "force", b.Force, "err", err)
+		switch {
+		case errors.Is(err, fleet.ErrUnknown), errors.Is(err, registry.ErrNotFound):
+			writeJSON(w, http.StatusNotFound, errBody("unknown machine: "+id))
+		case errors.Is(err, fleet.ErrOffline):
+			writeJSON(w, http.StatusConflict, errBody("agent offline: "+id+" is not connected"))
+		default:
+			writeErr(w, err)
+		}
+		return
+	}
+	s.log.Warn("host reboot triggered", "component", "panel", "operator", operatorFrom(r),
+		"machine", id, "force", b.Force)
 	writeJSON(w, http.StatusOK, out)
 }
 

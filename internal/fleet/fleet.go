@@ -175,9 +175,11 @@ type MachineInfo struct {
 	Running  int        `json:"running"`
 	Queued   int        `json:"queued"`
 	// Note explains a state the operator might not expect.
-	Note     string            `json:"note,omitempty"`
-	Update   *AgentUpdateState `json:"agent_update,omitempty"`
-	Resource *ResourceState    `json:"resource,omitempty"`
+	Note   string            `json:"note,omitempty"`
+	Update *AgentUpdateState `json:"agent_update,omitempty"`
+	// Reboot is set while a force reboot of the host is in flight (T-0093).
+	Reboot   *RebootState   `json:"reboot,omitempty"`
+	Resource *ResourceState `json:"resource,omitempty"`
 	// MonitorHealth is a monitor agent's reported delivery state (T-0090).
 	MonitorHealth *MonitorHealth `json:"monitor_health,omitempty"`
 }
@@ -291,6 +293,13 @@ type Manager struct {
 
 	updMu   sync.Mutex // guards updates
 	updates map[string]*AgentUpdateState
+	// updCanceled remembers the request id of the last operator-cancelled update
+	// per machine (guarded by updMu) so late reports from it are dropped.
+	updCanceled map[string]string
+
+	rbMu    sync.Mutex // guards reboots
+	reboots map[string]*rebootEntry
+	rbNow   func() time.Time // test clock; nil means time.Now
 
 	resMu     sync.Mutex // guards resources
 	resources map[string]*ResourceState
@@ -365,6 +374,8 @@ func New(cfg Config) (*Manager, error) {
 		wd:            map[string]*wdState{},
 		scPending:     map[string]chan channel.ServiceControlResultPayload{},
 		updates:       map[string]*AgentUpdateState{},
+		updCanceled:   map[string]string{},
+		reboots:       map[string]*rebootEntry{},
 		resources:     map[string]*ResourceState{},
 		monHealth:     map[string]*MonitorHealth{},
 		observeState:  newObserveState(),
@@ -843,7 +854,9 @@ func (f senderFunc) Send(ctx context.Context, env channel.Envelope) error { retu
 
 // poll samples every link and publishes state transitions.
 func (m *Manager) poll() {
+	m.reconcileUpdates()
 	m.sweepStalledUpdates(time.Now())
+	m.tickReboots()
 	type change struct {
 		id     string
 		online bool
@@ -865,6 +878,7 @@ func (m *Manager) poll() {
 	}
 	m.mu.Unlock()
 	for _, c := range changes {
+		m.rebootLinkChange(c.id, c.online)
 		_ = m.cfg.Registry.SetOnline(c.id, c.online)
 		if !c.online {
 			c.q.ConnectionLost() // the agent's exit can no longer arrive
@@ -915,6 +929,7 @@ func (m *Manager) info(mc registry.Machine, n *node) MachineInfo {
 	}
 	in.Machine.Online = in.State == StateOnline
 	in.Update = m.updateState(mc.ID)
+	in.Reboot = m.rebootState(mc.ID)
 	in.Resource = m.resourceState(mc.ID)
 	if mc.Role == registry.RoleMonitor {
 		in.MonitorHealth = m.monitorHealth(mc.ID)
@@ -1887,12 +1902,12 @@ func (m *Manager) appendOutput(session string, c *exec.ChunkPayload) {
 
 // --- service control ---------------------------------------------------------
 
-// ServiceControl sends a service-control action (stop, start, or status) to an
+// ServiceControl sends a service-control action (stop, start, status, or reboot) to an
 // online agent of any role (worker or monitor) over the control channel and
 // waits for the agent's result. It is independent of the command executor.
 func (m *Manager) ServiceControl(ctx context.Context, machine, action string) (channel.ServiceControlResultPayload, error) {
 	switch action {
-	case channel.ServiceActionStop, channel.ServiceActionStart, channel.ServiceActionStatus:
+	case channel.ServiceActionStop, channel.ServiceActionStart, channel.ServiceActionStatus, channel.ServiceActionReboot:
 	default:
 		return channel.ServiceControlResultPayload{}, fmt.Errorf("%w: invalid service-control action %q", ErrBadRequest, action)
 	}
@@ -2143,6 +2158,9 @@ func (m *Manager) recordAgentVersion(n *node, env channel.Envelope) {
 	if changed {
 		m.persistRegistry()
 	}
+	// The reported version is the truth: bring a stale stored update state
+	// (e.g. "failed: timed out" on an agent that did get updated) in line.
+	m.reconcileUpdateVersion(n.id, ver)
 	m.publishMachine(n.id)
 }
 

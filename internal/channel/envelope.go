@@ -170,7 +170,7 @@ const (
 // Service-control envelope types (server -> agent, handled by both worker and
 // monitor runtimes independently of the command executor).
 const (
-	TypeServiceControl       = "service-control"        // server -> agent: stop | start | status (ServiceControlPayload)
+	TypeServiceControl       = "service-control"        // server -> agent: stop | start | status | reboot (ServiceControlPayload)
 	TypeServiceControlResult = "service-control-result" // agent -> server: result of service-control (ServiceControlResultPayload)
 )
 
@@ -179,11 +179,16 @@ const (
 	ServiceActionStop   = "stop"
 	ServiceActionStart  = "start"
 	ServiceActionStatus = "status"
+	// ServiceActionReboot reboots the agent's whole HOST (not just the agent
+	// service). The agent acknowledges first (OK, State "rebooting") and runs the
+	// host command a moment later. An agent that does not know the action replies
+	// with an "unknown service-control action" error through the default branch.
+	ServiceActionReboot = "reboot"
 )
 
 // ServiceControlPayload is the payload of a service-control envelope (server -> agent).
 type ServiceControlPayload struct {
-	Action string `json:"action"` // stop | start | status
+	Action string `json:"action"` // stop | start | status | reboot
 }
 
 // ServiceControlResultPayload is the payload of a service-control-result envelope (agent -> server).

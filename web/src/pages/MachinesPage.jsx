@@ -43,6 +43,59 @@ function StateChip({ state }) {
   );
 }
 
+// RebootChip shows the force-reboot window (server-side machine.reboot):
+// rebooting -> (back online: chip disappears) | not_observed | overdue.
+// Icon + text, never colour alone.
+function RebootChip({ reboot }) {
+  if (!reboot || !reboot.status) return null;
+  if (reboot.status === 'overdue') {
+    return (
+      <span
+        className="chip chip--danger"
+        data-reboot-state="overdue"
+        title="The agent went offline for the reboot and has not reconnected within 10 minutes. Check the host."
+      >
+        <svg className="icon" aria-hidden="true"><use href="#i-alert" /></svg>
+        No reconnect after 10 min
+      </span>
+    );
+  }
+  if (reboot.status === 'not_observed') {
+    return (
+      <span
+        className="chip chip--warn"
+        data-reboot-state="not_observed"
+        title="The agent acknowledged the reboot but stayed online for 3 minutes. The host may not have rebooted."
+      >
+        <svg className="icon" aria-hidden="true"><use href="#i-alert" /></svg>
+        Reboot not observed
+      </span>
+    );
+  }
+  return (
+    <span
+      className="chip chip--warn"
+      data-reboot-state="rebooting"
+      title="Host reboot requested. The agent goes offline briefly and reconnects by itself."
+    >
+      <svg className="icon" aria-hidden="true"><use href="#i-clock" /></svg>
+      Rebooting...
+    </span>
+  );
+}
+
+// rebootBlockedReason explains why Force reboot is unavailable ('' = available).
+function rebootBlockedReason(m) {
+  if (!m || m.removed) return 'Machine is decommissioned';
+  if (m.state !== 'online') return `Agent must be online to reboot (${m.state})`;
+  const st = m.agent_update && m.agent_update.status;
+  if (st === 'requested' || st === 'downloading' || st === 'applying') {
+    return 'An agent update is in progress: cancel it first';
+  }
+  if (m.reboot && m.reboot.status === 'rebooting') return 'A reboot is already in progress';
+  return '';
+}
+
 function StatusAlert({ status }) {
   if (!status || !status.msg) return null;
   const cls = status.kind === 'info' ? 'alert' : `alert alert--${status.kind}`;
@@ -406,7 +459,66 @@ function formatUpdateStatus(upd) {
   }
 }
 
-function VersionCell({ machine, serverVersion }) {
+function isUpdateStateInProgress(upd) {
+  return Boolean(upd) && (upd.status === 'requested' || upd.status === 'downloading' || upd.status === 'applying');
+}
+
+// UpdateStateControls: Cancel update (in progress) / Retry + Dismiss (failed).
+// Cancel and Dismiss only reset the server-side update state; they do not abort
+// a download already running on the agent.
+function UpdateStateControls({ machine, serverVersion, busy, onCancelUpdate, onRetryUpdate }) {
+  const upd = machine?.agent_update;
+  if (!upd || machine?.removed) return null;
+  if (isUpdateStateInProgress(upd)) {
+    return (
+      <div className="row" style={{ gap: 'var(--sp-1)', marginTop: 'var(--sp-1)', flexWrap: 'wrap' }}>
+        <button
+          className="btn btn--sm"
+          type="button"
+          data-update-cancel={machine.id}
+          disabled={busy || !onCancelUpdate}
+          title="Reset the update state so a new update can be pushed now (does not abort a download already running on the agent)"
+          onClick={() => onCancelUpdate && onCancelUpdate(machine.id)}
+        >
+          <svg className="icon icon--sm" aria-hidden="true"><use href="#i-x" /></svg>
+          Cancel update
+        </button>
+      </div>
+    );
+  }
+  if (upd.status === 'failed') {
+    const canRetry = machine.state === 'online' && isAgentOutdated(machine, serverVersion);
+    return (
+      <div className="row" style={{ gap: 'var(--sp-1)', marginTop: 'var(--sp-1)', flexWrap: 'wrap' }}>
+        {canRetry && (
+          <button
+            className="btn btn--sm"
+            type="button"
+            data-update-retry={machine.id}
+            disabled={busy || !onRetryUpdate}
+            onClick={() => onRetryUpdate && onRetryUpdate(machine.id)}
+          >
+            <svg className="icon icon--sm" aria-hidden="true"><use href="#i-refresh" /></svg>
+            Retry
+          </button>
+        )}
+        <button
+          className="btn btn--sm btn--ghost"
+          type="button"
+          data-update-dismiss={machine.id}
+          disabled={busy || !onCancelUpdate}
+          title="Clear the failed status"
+          onClick={() => onCancelUpdate && onCancelUpdate(machine.id)}
+        >
+          Dismiss
+        </button>
+      </div>
+    );
+  }
+  return null;
+}
+
+function VersionCell({ machine, serverVersion, busy, onCancelUpdate, onRetryUpdate }) {
   const outdated = isAgentOutdated(machine, serverVersion);
   const ver = machine?.agent_version;
   const upd = machine?.agent_update;
@@ -435,6 +547,13 @@ function VersionCell({ machine, serverVersion }) {
           {updText}
         </div>
       )}
+      <UpdateStateControls
+        machine={machine}
+        serverVersion={serverVersion}
+        busy={busy}
+        onCancelUpdate={onCancelUpdate}
+        onRetryUpdate={onRetryUpdate}
+      />
     </div>
   );
 }
@@ -451,6 +570,7 @@ function MachineDetailsDrawer({
   onClose,
   onGroupsSaved,
   onUpdateAgent,
+  onCancelUpdate,
   updating,
 }) {
   const [groupDraft, setGroupDraft] = useState([]);
@@ -686,6 +806,21 @@ function MachineDetailsDrawer({
                           }}
                         >
                           {formatUpdateStatus(machine.agent_update)}
+                          <UpdateStateControls
+                            machine={machine}
+                            serverVersion={serverVersion}
+                            busy={updating}
+                            onCancelUpdate={onCancelUpdate}
+                            onRetryUpdate={onUpdateAgent}
+                          />
+                        </dd>
+                      </>
+                    )}
+                    {machine.reboot && (
+                      <>
+                        <dt style={DETAIL_DT_STYLE}>Host reboot</dt>
+                        <dd style={DETAIL_DD_STYLE}>
+                          <RebootChip reboot={machine.reboot} />
                         </dd>
                       </>
                     )}
@@ -1134,6 +1269,18 @@ export function MachinesPage() {
   const [enrollActStatus, setEnrollActStatus] = useState(null);
   const enrollActDialogRef = useRef(null);
 
+  // Force-reboot dialog (reboots the whole host; typed confirmation)
+  const [rebootId, setRebootId] = useState(null); // machine id being confirmed
+  const [rebootConfirm, setRebootConfirm] = useState('');
+  const [rebootForce, setRebootForce] = useState(false);
+  const [rebootBusy, setRebootBusy] = useState(false);
+  const [rebootStatus, setRebootStatus] = useState(null);
+  const rebootDialogRef = useRef(null);
+  const rebootMachine = useMemo(
+    () => (rebootId ? machines.find((m) => m.id === rebootId) || null : null),
+    [machines, rebootId]
+  );
+
   // Per-machine details drawer
   const [detailsId, setDetailsId] = useState(null);
   const detailsCloseBtnRef = useRef(null);
@@ -1284,18 +1431,45 @@ export function MachinesPage() {
     if (!enrollAct && dlg.open) dlg.close();
   }, [enrollAct]);
 
+  // Toast when a rebooting host comes back (the server clears machine.reboot
+  // once the agent reconnects after having been seen offline).
+  const prevRebootRef = useRef(new Map());
+  useEffect(() => {
+    const now = new Map();
+    machines.forEach((m) => {
+      if (m.reboot) now.set(m.id, m.reboot.status);
+    });
+    prevRebootRef.current.forEach((status, id) => {
+      if (now.has(id) || status === 'not_observed') return;
+      const m = machines.find((x) => x.id === id);
+      if (m && m.state === 'online') pushToast(`${id} is back online after the reboot.`);
+    });
+    prevRebootRef.current = now;
+  }, [machines, pushToast]);
+
+  useEffect(() => {
+    const dlg = rebootDialogRef.current;
+    if (!dlg) return;
+    if (rebootId && !dlg.open) {
+      dlg.showModal();
+      // Safe default: focus Cancel, not the destructive button.
+      dlg.querySelector('[data-reboot-cancel]')?.focus();
+    }
+    if (!rebootId && dlg.open) dlg.close();
+  }, [rebootId]);
+
   // Details drawer focus & Escape handling
   useEffect(() => {
     if (!detailsId) return undefined;
     detailsCloseBtnRef.current?.focus({ preventScroll: true });
     const onKeyDown = (e) => {
-      if (e.key === 'Escape' && !credAction && !enrollAct) {
+      if (e.key === 'Escape' && !credAction && !enrollAct && !rebootId) {
         setDetailsId(null);
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [detailsId, credAction, enrollAct]);
+  }, [detailsId, credAction, enrollAct, rebootId]);
 
   function openDetails(id, triggerEl) {
     detailsRestoreFocusRef.current = triggerEl || document.activeElement;
@@ -1411,6 +1585,59 @@ export function MachinesPage() {
     } else {
       pushToast(`Update to ${r.data.target_version} started for ${id}.`);
     }
+    refresh();
+    if (detailsId === id) refreshDetails();
+  }
+
+  // Cancel / Dismiss: reset the server-side update state so a new update can be
+  // pushed at once. Does not abort a download already running on the agent.
+  async function cancelUpdateOne(id) {
+    setUpdatingIds((prev) => new Set(prev).add(id));
+    const r = await api('POST', `/api/machines/${encodeURIComponent(id)}/update/cancel`, {});
+    setUpdatingIds((prev) => {
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    if (!r.ok) {
+      pushToast(r.data.error || `Could not cancel the update for ${id} (${r.status}).`);
+      return;
+    }
+    pushToast(r.data.status === 'noop' ? `Nothing to cancel for ${id}.` : `Update canceled for ${id}.`);
+    refresh();
+    if (detailsId === id) refreshDetails();
+  }
+
+  function openRebootDialog(id) {
+    setOpenMenu(null);
+    setRebootStatus(null);
+    setRebootConfirm('');
+    setRebootForce(false);
+    setRebootId(id);
+  }
+
+  function closeRebootDialog() {
+    if (rebootBusy) return;
+    setRebootId(null);
+  }
+
+  async function handleRebootSubmit(e) {
+    e.preventDefault();
+    if (!rebootId || rebootBusy) return;
+    const id = rebootId;
+    setRebootBusy(true);
+    setRebootStatus({ kind: 'info', msg: 'Sending reboot request...' });
+    const r = await api('POST', `/api/machines/${encodeURIComponent(id)}/reboot`, {
+      confirm: rebootConfirm.trim(),
+      force: rebootForce,
+    });
+    setRebootBusy(false);
+    if (!r.ok) {
+      setRebootStatus({ kind: 'danger', msg: r.data.error || `Reboot failed (${r.status}).` });
+      return;
+    }
+    setRebootId(null);
+    pushToast(`Reboot requested for ${id}. It will be offline for a minute or two.`);
     refresh();
     if (detailsId === id) refreshDetails();
   }
@@ -1595,7 +1822,7 @@ export function MachinesPage() {
     }
     const rect = btnEl.getBoundingClientRect();
     const popW = 176;
-    const popH = 120;
+    const popH = 170;
     setOpenMenu({
       id,
       top: Math.min(rect.bottom + 4, window.innerHeight - popH - 8),
@@ -2178,8 +2405,21 @@ export function MachinesPage() {
                         {m.note && <div className="cell-sub">{m.note}</div>}
                       </th>
                       <td><RoleChip role={m.role} /></td>
-                      <td><StateChip state={m.state} /></td>
-                      <td className="col-tight"><VersionCell machine={m} serverVersion={serverVersion} /></td>
+                      <td>
+                        <div className="row" style={{ gap: 'var(--sp-1)', flexWrap: 'wrap' }} aria-live="polite">
+                          <StateChip state={m.state} />
+                          <RebootChip reboot={m.reboot} />
+                        </div>
+                      </td>
+                      <td className="col-tight">
+                        <VersionCell
+                          machine={m}
+                          serverVersion={serverVersion}
+                          busy={updatingIds.has(m.id)}
+                          onCancelUpdate={cancelUpdateOne}
+                          onRetryUpdate={updateMachineOne}
+                        />
+                      </td>
                       <td className="mono">{m.connect_mode}</td>
                       <td>
                         {privateShown.length > 0 ? (
@@ -2303,6 +2543,24 @@ export function MachinesPage() {
                             )}
                           </>
                         )}
+                        {!m.removed && (
+                          <button
+                            className="icon-btn icon-btn--sm"
+                            type="button"
+                            data-reboot-btn={m.id}
+                            aria-label={`Force reboot host ${m.id}`}
+                            title={rebootBlockedReason(m) || 'Force reboot host (asks for confirmation)'}
+                            disabled={Boolean(rebootBlockedReason(m))}
+                            style={{
+                              color: 'var(--danger)',
+                              borderColor: 'var(--danger)',
+                              marginLeft: 'var(--sp-2)',
+                            }}
+                            onClick={() => openRebootDialog(m.id)}
+                          >
+                            <svg className="icon" aria-hidden="true"><use href="#i-bolt" /></svg>
+                          </button>
+                        )}
                         <div className="menu">
                           <button
                             className="icon-btn icon-btn--sm"
@@ -2381,6 +2639,18 @@ export function MachinesPage() {
           >
             Re-provision
           </button>
+          {!activeMenuMachine.removed && (
+            <button
+              className="menu__item menu__item--danger"
+              role="menuitem"
+              type="button"
+              disabled={Boolean(rebootBlockedReason(activeMenuMachine))}
+              title={rebootBlockedReason(activeMenuMachine) || 'Reboots the whole host (asks for confirmation)'}
+              onClick={() => openRebootDialog(activeMenuMachine.id)}
+            >
+              Force reboot...
+            </button>
+          )}
           {!activeMenuMachine.removed && (
             <button
               className="menu__item menu__item--danger"
@@ -2521,6 +2791,82 @@ export function MachinesPage() {
         </form>
       </dialog>
 
+      {/* Force reboot confirmation dialog (reboots the whole host) */}
+      <dialog
+        ref={rebootDialogRef}
+        className="dialog"
+        id="dlg-reboot"
+        aria-labelledby="dlg-reboot-title"
+        onClose={() => {
+          if (!rebootBusy) setRebootId(null);
+        }}
+      >
+        <form id="reboot-form" onSubmit={handleRebootSubmit}>
+          <div className="dialog__head">
+            <h2 id="dlg-reboot-title">{rebootId ? `Force reboot ${rebootId}` : 'Force reboot'}</h2>
+            <p>
+              This reboots the whole host, not just the agent. Every running command and shell session on{' '}
+              {rebootId || 'the machine'} is killed. The machine is unreachable for about 1-3 minutes; the agent
+              reconnects by itself once the host is back up. Unsaved work on that host is lost.
+            </p>
+          </div>
+          <div className="dialog__body">
+            {rebootMachine && (rebootMachine.running || 0) + (rebootMachine.queued || 0) > 0 && (
+              <>
+                <div className="alert alert--warn" role="alert">
+                  <svg className="icon" aria-hidden="true"><use href="#i-alert" /></svg>
+                  <div>
+                    {rebootMachine.running || 0} running and {rebootMachine.queued || 0} queued command(s) on{' '}
+                    {rebootMachine.id} would be killed.
+                  </div>
+                </div>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    name="force"
+                    checked={rebootForce}
+                    onChange={(e) => setRebootForce(e.target.checked)}
+                  />
+                  <span>Reboot anyway</span>
+                </label>
+              </>
+            )}
+            <div className="field">
+              <label htmlFor="reboot-confirm">
+                Type <strong>{rebootId}</strong> to confirm
+              </label>
+              <input
+                className="input input--mono"
+                id="reboot-confirm"
+                name="confirm"
+                autoComplete="off"
+                spellCheck={false}
+                value={rebootConfirm}
+                aria-invalid={rebootConfirm !== '' && rebootConfirm.trim() !== rebootId}
+                onChange={(e) => setRebootConfirm(e.target.value)}
+              />
+            </div>
+            <StatusAlert status={rebootStatus} />
+          </div>
+          <div className="dialog__foot">
+            <button className="btn" type="button" data-reboot-cancel onClick={closeRebootDialog}>
+              Cancel
+            </button>
+            <button
+              className="btn btn--danger"
+              type="submit"
+              disabled={
+                rebootBusy ||
+                rebootConfirm.trim() !== rebootId ||
+                ((rebootMachine?.running || 0) + (rebootMachine?.queued || 0) > 0 && !rebootForce)
+              }
+            >
+              Reboot host
+            </button>
+          </div>
+        </form>
+      </dialog>
+
       {/* Credentials for re-provision / remove (never stored) */}
       <dialog
         ref={credDialogRef}
@@ -2631,6 +2977,7 @@ export function MachinesPage() {
         onClose={closeDetails}
         updating={Boolean(detailsId && updatingIds.has(detailsId))}
         onUpdateAgent={(id) => updateMachineOne(id)}
+        onCancelUpdate={(id) => cancelUpdateOne(id)}
         onGroupsSaved={(groups) => {
           pushToast(
             groups.length
