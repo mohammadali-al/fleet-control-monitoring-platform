@@ -100,6 +100,8 @@ sudo /usr/local/lib/fleet/upgrade-server.sh
 sudo deploy/install-server.sh --upgrade
 ```
 
+The upgrader first **self-updates**: it re-fetches the latest `upgrade-server.sh` from the repo and re-runs that copy once (so a stale installed script never skips newly-bundled components; offline, it warns and continues with the local copy; `FLEET_UPGRADE_NO_SELF_UPDATE=1` disables it). Already-current VictoriaMetrics/Grafana binaries are not re-downloaded, and needed downloads are cached (SHA-256 verified) under `/var/cache/fleet/`.
+
 The upgrader:
 1. Queries the GitHub Releases API (pass `--token` or `GH_TOKEN` if private) and compares versions.
 2. Reuses `/etc/fleet-server/install-answers.env` without re-prompting (only asking for genuinely new keys).

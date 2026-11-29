@@ -24,6 +24,11 @@
 #   --skip-proxy         Upgrade fleet-server and bundled monitoring services only
 #   --yes, -y            Accept defaults for any genuinely new answer keys without prompting
 #   --non-interactive    Do not prompt; fail if a new required answer key has no default
+#
+# Self-update (T-0084): before doing any work this script re-fetches the latest upgrade-server.sh
+# and re-execs it once (loop guard: FLEET_UPGRADE_SELF_UPDATED=1), so a stale locally-installed
+# copy never runs its own old logic. Offline/unreachable -> warns and continues on this copy.
+# Set FLEET_UPGRADE_NO_SELF_UPDATE=1 to disable.
 set -euo pipefail
 
 DEFAULT_REPO="mohammadali-al/fleet-control-monitoring-platform"
@@ -74,6 +79,9 @@ FLEET_GRAFANA_CONF_DIR=""
 FLEET_GRAFANA_HOME=""
 FLEET_PROXY_DIR="/opt/fleet/proxy"
 FLEET_PROXY_STATE_DIR="/var/lib/fleet-proxy"
+
+# Original CLI args, preserved verbatim for the self-update re-exec (T-0084).
+ORIG_ARGS=("$@")
 
 say() { echo "upgrade-server: $*"; }
 warn() { echo "upgrade-server: WARN: $*" >&2; }
@@ -126,6 +134,16 @@ cleanup() {
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
   fi
+  # The pre-exec copy of this script cannot run its EXIT trap (exec replaces it), so the
+  # self-updated copy removes the temp dir it was fetched into (T-0084).
+  if [ -n "${FLEET_UPGRADE_SELF_UPDATED:-}" ] && [ -n "${FLEET_UPGRADE_SELF_TMP:-}" ]; then
+    case "$FLEET_UPGRADE_SELF_TMP" in
+      *..*) ;;
+      /tmp/fleet-upgrade.*) [ -d "$FLEET_UPGRADE_SELF_TMP" ] && rm -rf "$FLEET_UPGRADE_SELF_TMP" ;;
+      *) ;;
+    esac
+  fi
+  return 0
 }
 trap cleanup EXIT
 TMP_DIR="$(mktemp -d /tmp/fleet-upgrade.XXXXXX)"
@@ -220,6 +238,73 @@ resolve_upgrade_answers() {
 
 load_answers
 resolve_upgrade_answers
+
+# Self-update preamble (T-0084). A stale locally-installed upgrade-server.sh would otherwise run
+# its own old logic forever (e.g. skipping components bundled after it was installed). Re-fetch the
+# latest script from the same pinned FLEET_REPO / ref the installer-lib fetch uses and re-exec it
+# exactly once. Any fetch/validation failure warns and continues on this copy (never fatal).
+self_update() {
+  # Loop guard: the re-exec'd copy sees this marker and never fetches again (exactly one hop).
+  [ -z "${FLEET_UPGRADE_SELF_UPDATED:-}" ] || return 0
+  [ "${FLEET_UPGRADE_NO_SELF_UPDATE:-0}" != "1" ] || return 0
+  # curl|bash (script read from a pipe, no file): already fetched fresh from GitHub.
+  [ -n "$UPGRADE_SCRIPT_DIR" ] || return 0
+  # --bin-dir is an explicit local/offline upgrade; a repo checkout is a developer's working copy.
+  # Neither should be silently replaced by what is on GitHub.
+  [ -z "$BIN_DIR" ] || return 0
+  [ ! -e "$UPGRADE_SCRIPT_DIR/../.git" ] || return 0
+
+  local self_path="${BASH_SOURCE[0]}"
+  local raw_ref="main"
+  if [ "$TARGET_VERSION" != "latest" ] && [ -n "$TARGET_VERSION" ]; then
+    raw_ref="$TARGET_VERSION"
+  fi
+  local refs=("$raw_ref")
+  [ "$raw_ref" = "main" ] || refs+=("main")
+
+  local hdrs=()
+  if [ -n "$TOKEN" ]; then
+    hdrs=(-H "Authorization: Bearer $TOKEN")
+  fi
+
+  local new="$TMP_DIR/upgrade-server.sh" ref got=0
+  for ref in "${refs[@]}"; do
+    rm -f "$new"
+    if curl -fsSL -L --connect-timeout 10 --max-time 60 ${hdrs[@]+"${hdrs[@]}"} \
+         "https://raw.githubusercontent.com/${FLEET_REPO}/${ref}/deploy/upgrade-server.sh" -o "$new" 2>/dev/null \
+       && [ -s "$new" ] && [ "$(head -c 2 "$new")" = "#!" ] && bash -n "$new" 2>/dev/null; then
+      got=1
+      break
+    fi
+  done
+  if [ "$got" -ne 1 ]; then
+    rm -f "$new"
+    warn "could not fetch the latest upgrade-server.sh (offline or GitHub unreachable); continuing with this local copy"
+    return 0
+  fi
+
+  if cmp -s "$new" "$self_path"; then
+    rm -f "$new"
+    say "upgrade-server.sh is already the latest version"
+    return 0
+  fi
+
+  chmod 0755 "$new"
+  say "self-updating: re-running the latest upgrade-server.sh (${FLEET_REPO}@${ref})..."
+  export FLEET_UPGRADE_SELF_UPDATED=1
+  # The fetched copy removes this dir on exit (this process is replaced by exec, no EXIT trap).
+  export FLEET_UPGRADE_SELF_TMP="$TMP_DIR"
+  shopt -s execfail
+  exec bash "$new" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+  # Only reached if exec itself failed: undo the marker and carry on with the local copy.
+  shopt -u execfail
+  unset FLEET_UPGRADE_SELF_UPDATED FLEET_UPGRADE_SELF_TMP
+  rm -f "$new"
+  warn "could not re-exec the fetched upgrade-server.sh; continuing with this local copy"
+  return 0
+}
+
+self_update
 
 # Prompt ONLY for genuinely new keys that did not exist in older installs.
 ensure_new_keys() {
