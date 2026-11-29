@@ -278,8 +278,8 @@ export function MonitorPage() {
     loadConfig,
     saveSettings,
     createJob,
+    updateJob,
     deleteJob,
-    setTargetInterval,
   } = useMonitor();
 
   const [activeTab, setActiveTab] = useState('live'); // 'live' | 'history' | 'grafana' | 'cfg'
@@ -329,10 +329,11 @@ export function MonitorPage() {
   });
   const [savingDefs, setSavingDefs] = useState(false);
 
-  // Create job form state
+  // Create / edit job form state
   const [jobForm, setJobForm] = useState({
     url: '',
     ip: '',
+    paths: '',
     interval_ms: '',
     dns_name: '',
     dns_server: '',
@@ -340,7 +341,11 @@ export function MonitorPage() {
   const [jobAgents, setJobAgents] = useState([]); // monitor agents that will run the job
   const [probeTypes, setProbeTypes] = useState(['icmp']);
   const [probeTypesCustom, setProbeTypesCustom] = useState(false);
-  const [creatingJob, setCreatingJob] = useState(false);
+  const [editingJobId, setEditingJobId] = useState(null);
+  const [savingJob, setSavingJob] = useState(false);
+  const jobFormRef = useRef(null);
+  const urlInputRef = useRef(null);
+  const pendingEditFocusRef = useRef(false);
 
   // History starts on the active job's target (older targets stay selectable in the Target filter).
   const histKeyAutoRef = useRef(false);
@@ -693,7 +698,15 @@ export function MonitorPage() {
     });
   };
 
-  const handleCreateJob = async (e) => {
+  const resetJobForm = useCallback(() => {
+    setEditingJobId(null);
+    setJobForm({ url: '', ip: '', paths: '', interval_ms: '', dns_name: '', dns_server: '' });
+    setJobAgents([]);
+    setProbeTypes(['icmp']);
+    setProbeTypesCustom(false);
+  }, []);
+
+  const handleSubmitJob = async (e) => {
     e.preventDefault();
     if (jobAgents.length === 0) {
       setStatus({ kind: 'danger', msg: 'Select at least one monitor agent.' });
@@ -703,63 +716,119 @@ export function MonitorPage() {
       setStatus({ kind: 'danger', msg: 'Select at least one probe type.' });
       return;
     }
-    setCreatingJob(true);
+    const rawInterval = jobForm.interval_ms.trim();
+    if (rawInterval !== '' && !/^\d+$/.test(rawInterval)) {
+      setStatus({ kind: 'danger', msg: 'Frequency override must be a whole number in ms (or blank for default).' });
+      return;
+    }
+    const intervalMS = rawInterval === '' ? 0 : parseInt(rawInterval, 10);
+
+    setSavingJob(true);
     const payload = {
       url: jobForm.url.trim(),
       ip: jobForm.ip.trim(),
       agents: jobAgents,
       probe_types: probeTypes,
-      interval_ms: parseInt(jobForm.interval_ms, 10) || 0,
+      interval_ms: intervalMS,
     };
+    if (probeTypes.includes('http')) {
+      const parsedPaths = jobForm.paths
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parsedPaths.length > 0) {
+        payload.paths = parsedPaths;
+      }
+    }
     if (probeTypes.includes('dns')) {
       if (jobForm.dns_name.trim()) payload.dns_name = jobForm.dns_name.trim();
       if (jobForm.dns_server.trim()) payload.dns_server = jobForm.dns_server.trim();
     }
-    const r = await createJob(payload);
-    setCreatingJob(false);
+
+    const isEdit = Boolean(editingJobId);
+    const prevJobKey = isEdit
+      ? (config?.jobs || []).find((j) => j.id === editingJobId)?.history_key || ''
+      : '';
+    const r = isEdit ? await updateJob(editingJobId, payload) : await createJob(payload);
+    setSavingJob(false);
     if (!r.ok) {
-      setStatus({ kind: 'danger', msg: r.data.error || 'The job was not created.' });
+      setStatus({
+        kind: 'danger',
+        msg: r.data.error || (isEdit ? 'The job was not updated.' : 'The job was not created.'),
+      });
       return;
+    }
+    const job = r.data.job;
+    if (
+      isEdit &&
+      job?.history_key &&
+      prevJobKey &&
+      job.history_key !== prevJobKey &&
+      history.historyKey === prevJobKey
+    ) {
+      history.setHistoryKey(job.history_key);
     }
     setStatus({
       kind: 'ok',
-      msg: `Monitor job ${r.data.job.id} created on ${(r.data.job.agents || []).join(', ')} (${probeTypes
-        .map((t) => t.toUpperCase())
-        .join(', ')}); each agent was sent its configuration.`,
+      msg: isEdit
+        ? `Monitor job ${job.id} updated on ${(job.agents || []).join(', ')} (${probeTypes
+            .map((t) => t.toUpperCase())
+            .join(', ')}); configuration pushed without stopping monitoring.`
+        : `Monitor job ${job.id} created on ${(job.agents || []).join(', ')} (${probeTypes
+            .map((t) => t.toUpperCase())
+            .join(', ')}); each agent was sent its configuration.`,
     });
-    setJobForm({ url: '', ip: '', interval_ms: '', dns_name: '', dns_server: '' });
-    setJobAgents([]);
-    setProbeTypes(['icmp']);
-    setProbeTypesCustom(false);
+    resetJobForm();
   };
 
-  const handleEditInterval = async (j) => {
-    const curIvs = Array.from(
-      new Set((j.targets || []).map((t) => t.target?.interval_ms).filter(Boolean))
-    );
-    const v = window.prompt(
-      'Frequency override in ms for every target of this job (300 to 60000; empty or 0 clears it):',
-      curIvs[0] ? String(curIvs[0]) : ''
-    );
-    if (v === null) return;
-    const ms = parseInt(v, 10) || 0;
-    // The same target id exists once per agent and one call updates every copy.
-    const targetIds = Array.from(new Set((j.targets || []).map((t) => t.target.id)));
-    const rs = await Promise.all(targetIds.map((id) => setTargetInterval(j.id, id, ms)));
-    const bad = rs.find((r) => !r.ok);
-    if (bad) {
-      setStatus({ kind: 'danger', msg: bad.data.error || 'The frequency was not changed.' });
-    } else {
-      setStatus({ kind: 'ok', msg: 'Frequency updated and pushed.' });
-    }
-    loadConfig();
+  const startEditJob = (j) => {
+    const targetIntervals = (j.targets || []).map((t) => t.target?.interval_ms || 0);
+    const nonZeroIvs = Array.from(new Set(targetIntervals.filter((v) => v > 0)));
+    const uniformIv =
+      targetIntervals.length > 0 &&
+      nonZeroIvs.length === 1 &&
+      targetIntervals.every((v) => v === nonZeroIvs[0])
+        ? String(nonZeroIvs[0])
+        : '';
+    const rawTypes =
+      j.probe_types && j.probe_types.length > 0
+        ? j.probe_types
+        : Array.from(new Set((j.targets || []).map((t) => t.target?.type).filter(Boolean)));
+    const rawAgents =
+      j.agents && j.agents.length > 0
+        ? j.agents
+        : Array.from(new Set((j.targets || []).map((t) => t.agent).filter(Boolean)));
+
+    setJobForm({
+      url: j.origin || '',
+      ip: j.ip || '',
+      paths: (j.paths || []).join(', '),
+      interval_ms: uniformIv,
+      dns_name: j.dns_name || '',
+      dns_server: j.dns_server || '',
+    });
+    setProbeTypes(rawTypes.length > 0 ? rawTypes : ['icmp']);
+    setProbeTypesCustom(true);
+    setJobAgents(rawAgents);
+    pendingEditFocusRef.current = true;
+    setEditingJobId(j.id);
   };
+
+  useEffect(() => {
+    if (!editingJobId || !pendingEditFocusRef.current) return;
+    pendingEditFocusRef.current = false;
+    jobFormRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    urlInputRef.current?.focus?.();
+  }, [editingJobId]);
 
   const handleDeleteJob = async (j) => {
     if (!window.confirm('Delete this monitor job? Its history is kept; the agents stop probing its targets.')) {
       return;
     }
     const r = await deleteJob(j.id);
+    if (r.ok && editingJobId === j.id) {
+      resetJobForm();
+    }
     setStatus(
       r.ok
         ? { kind: 'ok', msg: 'Job deleted; the agents were sent their new configuration.' }
@@ -775,20 +844,32 @@ export function MonitorPage() {
       : liveSnapshot.agents.filter((a) => a.state === 'online').length;
   const allMonOnline = monitorsTotal > 0 && monitorsOnline === monitorsTotal;
 
+  const httpSelected = probeTypes.includes('http');
   const dnsSelected = probeTypes.includes('dns');
   const bounds = config?.bounds || { min_interval_ms: 300, max_interval_ms: 60000 };
   const configJobs = config?.jobs || [];
   const configAgents = config?.agents || [];
   const onlineAgents = configAgents.filter((a) => a.state === 'online');
   const activeJob = configJobs.find((j) => j.id === config?.active_job_id) || configJobs[0] || null;
+  const offlineSelectedAgents = editingJobId
+    ? jobAgents
+        .filter((id) => !onlineAgents.some((a) => a.id === id))
+        .map((id) => {
+          const found = configAgents.find((a) => a.id === id);
+          return { id, state: found ? found.state : 'offline' };
+        })
+    : [];
 
-  // Drop selected agents that went offline or were removed while the form was open.
+  // In create mode, drop selected agents that went offline or were removed while the form was open.
+  // In edit mode, keep assigned offline agents visible with an [offline] badge so the operator can
+  // uncheck them or bring them back online before clicking Apply.
   useEffect(() => {
+    if (editingJobId) return;
     setJobAgents((prev) => {
       const next = prev.filter((id) => onlineAgents.some((a) => a.id === id));
       return next.length === prev.length ? prev : next;
     });
-  }, [onlineAgents]);
+  }, [onlineAgents, editingJobId]);
 
   const toggleJobAgent = (id, checked) => {
     setJobAgents((prev) => (checked ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((x) => x !== id)));
@@ -2224,7 +2305,7 @@ export function MonitorPage() {
                         const originLabel =
                           j.origin || (j.dns_name ? `dns://${j.dns_name}` : '(IP only)');
                         return (
-                          <tr key={j.id}>
+                          <tr key={j.id} className={editingJobId === j.id ? 'is-editing' : undefined}>
                             <th scope="row" className="cell-primary mono">
                               {originLabel}
                             </th>
@@ -2249,9 +2330,9 @@ export function MonitorPage() {
                               <button
                                 type="button"
                                 className="icon-btn icon-btn--sm"
-                                aria-label={`Set frequency of monitor job ${j.origin || j.dns_name || j.ip}`}
-                                title="Set frequency override"
-                                onClick={() => handleEditInterval(j)}
+                                aria-label={`Edit monitor job ${j.origin || j.dns_name || j.ip}`}
+                                title="Edit job"
+                                onClick={() => startEditJob(j)}
                               >
                                 <svg className="icon" aria-hidden="true">
                                   <use href="#i-edit" />
@@ -2293,18 +2374,27 @@ export function MonitorPage() {
               </div>
             </section>
 
-            {/* Create job: origin FIRST and most prominent, ip required, probe-type selector incl. DNS (GAP-19) */}
+            {/* Create / Edit job: origin FIRST and most prominent, ip required, probe-type selector incl. DNS (GAP-19) */}
             <section className="card" aria-labelledby="new-title">
               <div className="card__head">
                 <div>
-                  <h2 id="new-title">Create monitor job</h2>
+                  <h2 id="new-title">
+                    {editingJobId ? (
+                      <>
+                        Edit monitor job <span className="chip chip--accent chip--mono">{editingJobId}</span>
+                      </>
+                    ) : (
+                      'Create monitor job'
+                    )}
+                  </h2>
                   <p>
-                    One target, run by one or more monitor agents. Enter the URL first: the origin and path are derived
-                    from it.
+                    {editingJobId
+                      ? 'Update target, paths, probe types, agents, or frequency in place without stopping monitoring.'
+                      : 'One target, run by one or more monitor agents. Enter the URL first: the origin and path are derived from it.'}
                   </p>
                 </div>
               </div>
-              {activeJob ? (
+              {activeJob && !editingJobId ? (
                 <div className="card__body stack" id="mon-job-active">
                   <p role="status">
                     A monitor job is already active:{' '}
@@ -2314,10 +2404,22 @@ export function MonitorPage() {
                   </p>
                 </div>
               ) : (
-              <form className="card__body stack" id="mon-job-form" onSubmit={handleCreateJob}>
+              <form
+                ref={jobFormRef}
+                className="card__body stack"
+                id="mon-job-form"
+                onSubmit={handleSubmitJob}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && editingJobId) {
+                    e.preventDefault();
+                    resetJobForm();
+                  }
+                }}
+              >
                 <div className="field field--prominent">
                   <label htmlFor="j-url">Origin / URL</label>
                   <input
+                    ref={urlInputRef}
                     className="input input--mono"
                     id="j-url"
                     name="url"
@@ -2371,6 +2473,22 @@ export function MonitorPage() {
                           <span className="mono">{a.id}</span>
                         </label>
                       ))}
+                      {offlineSelectedAgents.map((a) => (
+                        <label key={a.id} className="check">
+                          <input
+                            type="checkbox"
+                            name="agents"
+                            value={a.id}
+                            disabled={noBackend}
+                            checked={jobAgents.includes(a.id)}
+                            onChange={(e) => toggleJobAgent(a.id, e.target.checked)}
+                          />
+                          <span className="mono">{a.id}</span>{' '}
+                          <span className="chip chip--warn">
+                            {a.state && a.state !== 'online' ? `[${a.state}]` : '[offline]'}
+                          </span>
+                        </label>
+                      ))}
                       {onlineAgents.length > 1 && (
                         <button
                           type="button"
@@ -2386,7 +2504,7 @@ export function MonitorPage() {
                         <>
                           No monitor agent is registered. Add one on <Link to="/machines">Machines</Link>.
                         </>
-                      ) : onlineAgents.length === 0 ? (
+                      ) : onlineAgents.length === 0 && offlineSelectedAgents.length === 0 ? (
                         'No monitor agent is online.'
                       ) : (
                         'Every selected agent probes the same target with the same probe types.'
@@ -2406,6 +2524,25 @@ export function MonitorPage() {
                     />
                   </div>
                 </div>
+
+                {httpSelected && (
+                  <div className="field">
+                    <label htmlFor="j-paths">HTTP paths</label>
+                    <input
+                      className="input input--mono"
+                      id="j-paths"
+                      name="paths"
+                      placeholder="/, /health"
+                      aria-describedby="j-paths-h"
+                      value={jobForm.paths}
+                      onChange={(e) => setJobForm((p) => ({ ...p, paths: e.target.value }))}
+                    />
+                    <span className="field__hint" id="j-paths-h">
+                      Comma-separated HTTP paths on the origin. Leave blank to derive from Origin / URL or default to{' '}
+                      <code>/</code>.
+                    </span>
+                  </div>
+                )}
 
                 <fieldset className="field">
                   <legend>Probe types</legend>
@@ -2474,13 +2611,23 @@ export function MonitorPage() {
                   <button
                     className="btn btn--primary"
                     type="submit"
-                    disabled={creatingJob || noBackend || jobAgents.length === 0}
+                    disabled={savingJob || noBackend || jobAgents.length === 0}
                   >
                     <svg className="icon" aria-hidden="true">
-                      <use href="#i-plus" />
+                      <use href={editingJobId ? '#i-check' : '#i-plus'} />
                     </svg>
-                    Create monitor job
+                    {editingJobId ? 'Apply' : 'Create monitor job'}
                   </button>
+                  {editingJobId && (
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={savingJob}
+                      onClick={resetJobForm}
+                    >
+                      Cancel
+                    </button>
+                  )}
                 </div>
               </form>
               )}

@@ -31,6 +31,7 @@ import (
 //	POST /api/monitor/settings              global frequency and timeouts (pushed to the agents)
 //	POST /api/monitor/jobs                  create THE monitor job {url, ip, agents, paths, probe_types, interval_ms}
 //	                                        (one job system-wide; 409 + active_job while one exists)
+//	POST /api/monitor/jobs/{id}             update an existing job in place (re-pushes added -> kept -> removed)
 //	POST /api/monitor/jobs/{id}/delete      delete a job (its history is kept)
 //	POST /api/monitor/jobs/{id}/interval    per-target frequency override {target, interval_ms}
 func (s *server) routesMonitor(mux *http.ServeMux) {
@@ -39,6 +40,7 @@ func (s *server) routesMonitor(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/monitor/config", s.observed(s.monConfig))
 	mux.HandleFunc("POST /api/monitor/settings", s.observed(s.monSettings))
 	mux.HandleFunc("POST /api/monitor/jobs", s.observed(s.monCreateJob))
+	mux.HandleFunc("POST /api/monitor/jobs/{id}", s.observed(s.monUpdateJob))
 	mux.HandleFunc("POST /api/monitor/jobs/{id}/delete", s.observed(s.monDeleteJob))
 	mux.HandleFunc("POST /api/monitor/jobs/{id}/interval", s.observed(s.monInterval))
 }
@@ -704,21 +706,17 @@ type jobBody struct {
 	ProbeTypes []string `json:"probe_types"`
 	DNSName    string   `json:"dns_name"`
 	DNSServer  string   `json:"dns_server"`
-	IntervalMS int      `json:"interval_ms"`
+	IntervalMS *int     `json:"interval_ms"`
 }
 
-func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observer, o *fleet.Observe) {
-	if o.Jobs == nil {
-		notConfigured(w, "the monitor jobs store")
-		return
-	}
+func parseAndValidateJobBody(w http.ResponseWriter, r *http.Request, machines []fleet.MachineInfo) (monitor.Spec, []string, *int, bool) {
 	var b jobBody
 	if !decode(w, r, &b) {
-		return
+		return monitor.Spec{}, nil, nil, false
 	}
-	if b.IntervalMS != 0 && !validInterval(b.IntervalMS) {
+	if b.IntervalMS != nil && *b.IntervalMS != 0 && !validInterval(*b.IntervalMS) {
 		writeJSON(w, http.StatusBadRequest, errBody("the frequency override is out of range"))
-		return
+		return monitor.Spec{}, nil, nil, false
 	}
 	var agentIDs []string
 	for _, a := range b.Agents {
@@ -733,11 +731,10 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 	}
 	if len(agentIDs) == 0 {
 		writeJSON(w, http.StatusBadRequest, errBody("at least one monitor agent is required"))
-		return
+		return monitor.Spec{}, nil, nil, false
 	}
 	// Every selected agent must be a registered, online monitor agent; one bad
-	// id refuses the whole request (nothing is created).
-	machines := s.be.Machines()
+	// id refuses the whole request.
 	for _, agentID := range agentIDs {
 		var found bool
 		var state string
@@ -749,11 +746,11 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 		}
 		if !found {
 			writeJSON(w, http.StatusBadRequest, errBody("unknown monitor agent "+strconv.Quote(agentID)))
-			return
+			return monitor.Spec{}, nil, nil, false
 		}
 		if state != fleet.StateOnline {
 			writeJSON(w, http.StatusBadRequest, errBody("monitor agent "+agentID+" is not online ("+state+")"))
-			return
+			return monitor.Spec{}, nil, nil, false
 		}
 	}
 	var probeTypes []probe.Type
@@ -770,7 +767,7 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 		var err error
 		if spec, err = monitor.SpecFromURL(b.IP, b.URL); err != nil {
 			writeJSON(w, monitorStatus(err), errBody(err.Error()))
-			return
+			return monitor.Spec{}, nil, nil, false
 		}
 		if len(probeTypes) > 0 && !slices.Contains(probeTypes, probe.TypeHTTP) {
 			spec.Paths = nil
@@ -781,10 +778,41 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 	spec.ProbeTypes = probeTypes
 	spec.DNSName = b.DNSName
 	spec.DNSServer = b.DNSServer
+	var explicitPaths []string
 	for _, p := range b.Paths {
 		if p = strings.TrimSpace(p); p != "" {
-			spec.Paths = append(spec.Paths, p)
+			explicitPaths = append(explicitPaths, p)
 		}
+	}
+	if len(explicitPaths) > 0 {
+		spec.Paths = explicitPaths
+	}
+	return spec, agentIDs, b.IntervalMS, true
+}
+
+func applyJobInterval(log interface{ Warn(string, ...any) }, jobs *monitor.Jobs, job monitor.Job, intervalMS int) monitor.Job {
+	seen := map[string]bool{} // the same target id exists once per agent; one call updates all copies
+	for _, t := range job.Targets {
+		if seen[t.Target.ID] {
+			continue
+		}
+		seen[t.Target.ID] = true
+		if err := jobs.SetTargetInterval(job.ID, t.Target.ID, time.Duration(intervalMS)*time.Millisecond); err != nil {
+			log.Warn("monitor: frequency override", "component", "panel", "job", job.ID, "err", err)
+		}
+	}
+	updated, _ := jobs.Get(job.ID)
+	return updated
+}
+
+func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observer, o *fleet.Observe) {
+	if o.Jobs == nil {
+		notConfigured(w, "the monitor jobs store")
+		return
+	}
+	spec, agentIDs, intervalMS, ok := parseAndValidateJobBody(w, r, s.be.Machines())
+	if !ok {
+		return
 	}
 	job, err := o.Jobs.Create(spec, agentIDs)
 	if err != nil {
@@ -796,22 +824,37 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 		writeJSON(w, monitorStatus(err), errBody(err.Error()))
 		return
 	}
-	if b.IntervalMS != 0 {
-		seen := map[string]bool{} // the same target id exists once per agent; one call updates all copies
-		for _, t := range job.Targets {
-			if seen[t.Target.ID] {
-				continue
-			}
-			seen[t.Target.ID] = true
-			if err := o.Jobs.SetTargetInterval(job.ID, t.Target.ID, time.Duration(b.IntervalMS)*time.Millisecond); err != nil {
-				s.log.Warn("monitor: frequency override", "component", "panel", "job", job.ID, "err", err)
-			}
-		}
-		job, _ = o.Jobs.Get(job.ID)
+	if intervalMS != nil && *intervalMS != 0 {
+		job = applyJobInterval(s.log, o.Jobs, job, *intervalMS)
 	}
 	s.log.Info("monitor job created", "component", "panel", "operator", operatorFrom(r), "job", job.ID, "ip", job.IP, "origin", job.Origin, "agents", job.Agents)
 	ob.PushMonitorConfigs(context.WithoutCancel(r.Context()))
 	writeJSON(w, http.StatusCreated, map[string]any{"job": job})
+}
+
+func (s *server) monUpdateJob(w http.ResponseWriter, r *http.Request, ob observer, o *fleet.Observe) {
+	if o.Jobs == nil {
+		notConfigured(w, "the monitor jobs store")
+		return
+	}
+	spec, agentIDs, intervalMS, ok := parseAndValidateJobBody(w, r, s.be.Machines())
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	job, diff, err := o.Jobs.Update(id, spec, agentIDs)
+	if err != nil {
+		writeJSON(w, monitorStatus(err), errBody(err.Error()))
+		return
+	}
+	if intervalMS != nil {
+		job = applyJobInterval(s.log, o.Jobs, job, *intervalMS)
+	}
+	s.log.Info("monitor job updated", "component", "panel", "operator", operatorFrom(r),
+		"job", job.ID, "ip", job.IP, "origin", job.Origin, "agents", job.Agents,
+		"added", diff.Added, "kept", diff.Kept, "removed", diff.Removed)
+	ob.PushMonitorConfigsOrdered(context.WithoutCancel(r.Context()), diff.Added, diff.Kept, diff.Removed)
+	writeJSON(w, http.StatusOK, map[string]any{"job": job})
 }
 
 func (s *server) monDeleteJob(w http.ResponseWriter, r *http.Request, ob observer, o *fleet.Observe) {

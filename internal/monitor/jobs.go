@@ -297,45 +297,59 @@ func OpenJobs(dataDir string) (*Jobs, error) {
 func (j *Jobs) Dir() string  { return j.dir }
 func (j *Jobs) path() string { return filepath.Join(j.dir, JobsFileName) }
 
-// Create makes a job from spec and assigns its targets to every agent in
-// agentIDs: each agent independently probes the same single target. Only one
-// job may exist at a time (system-wide). It fails, changing nothing, if ip is
-// missing or invalid, the origin or a path is malformed, agentIDs is empty, or
-// a job already exists (*ActiveJobError, which unwraps to ErrMonitorActive).
-func (j *Jobs) Create(spec Spec, agentIDs []string) (Job, error) {
+// AgentDiff summarizes which monitor agents were added, kept, or removed by an
+// in-place job update.
+type AgentDiff struct {
+	Added   []string
+	Kept    []string
+	Removed []string
+}
+
+type normalizedJobSpec struct {
+	ip         string
+	origin     string
+	paths      []string
+	probeTypes []probe.Type
+	dnsName    string
+	dnsServer  string
+	historyKey string
+	agents     []string
+}
+
+func normalizeJobSpec(spec Spec, agentIDs []string) (normalizedJobSpec, error) {
 	ip := strings.TrimSpace(spec.IP)
 	if ip == "" {
-		return Job{}, ErrIPRequired
+		return normalizedJobSpec{}, ErrIPRequired
 	}
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
-		return Job{}, fmt.Errorf("%w: %q", ErrBadIP, ip)
+		return normalizedJobSpec{}, fmt.Errorf("%w: %q", ErrBadIP, ip)
 	}
 	ip = addr.Unmap().String()
 
 	origin := ""
 	if strings.TrimSpace(spec.Origin) != "" {
 		if origin, err = NormalizeOrigin(spec.Origin); err != nil {
-			return Job{}, err
+			return normalizedJobSpec{}, err
 		}
 	}
 	probeTypes, err := normalizeProbeTypes(spec.ProbeTypes)
 	if err != nil {
-		return Job{}, err
+		return normalizedJobSpec{}, err
 	}
 	wantHTTP := len(probeTypes) == 0 || slices.Contains(probeTypes, probe.TypeHTTP)
 	wantTCP := slices.Contains(probeTypes, probe.TypeTCP)
 	wantDNS := slices.Contains(probeTypes, probe.TypeDNS)
 	if (wantTCP || (len(probeTypes) > 0 && wantHTTP)) && origin == "" {
-		return Job{}, ErrOriginRequired
+		return normalizedJobSpec{}, ErrOriginRequired
 	}
 	var paths []string
 	for _, p := range spec.Paths {
 		if origin == "" {
-			return Job{}, ErrPathNeedsOrg
+			return normalizedJobSpec{}, ErrPathNeedsOrg
 		}
 		if p, err = normalizePath(p); err != nil {
-			return Job{}, err
+			return normalizedJobSpec{}, err
 		}
 		if !slices.Contains(paths, p) {
 			paths = append(paths, p)
@@ -346,7 +360,7 @@ func (j *Jobs) Create(spec Spec, agentIDs []string) (Job, error) {
 	}
 	dnsName, dnsServer, err := normalizeDNSSpec(spec.DNSName, spec.DNSServer, origin, wantDNS)
 	if err != nil {
-		return Job{}, err
+		return normalizedJobSpec{}, err
 	}
 	var agents []string
 	for _, a := range agentIDs {
@@ -355,7 +369,33 @@ func (j *Jobs) Create(spec Spec, agentIDs []string) (Job, error) {
 		}
 	}
 	if len(agents) == 0 {
-		return Job{}, ErrNoMonitorAgent
+		return normalizedJobSpec{}, ErrNoMonitorAgent
+	}
+	keyOrigin := origin
+	if keyOrigin == "" && dnsName != "" {
+		keyOrigin = "dns://" + dnsName
+	}
+	return normalizedJobSpec{
+		ip:         ip,
+		origin:     origin,
+		paths:      paths,
+		probeTypes: probeTypes,
+		dnsName:    dnsName,
+		dnsServer:  dnsServer,
+		historyKey: HistoryKey(ip, keyOrigin),
+		agents:     agents,
+	}, nil
+}
+
+// Create makes a job from spec and assigns its targets to every agent in
+// agentIDs: each agent independently probes the same single target. Only one
+// job may exist at a time (system-wide). It fails, changing nothing, if ip is
+// missing or invalid, the origin or a path is malformed, agentIDs is empty, or
+// a job already exists (*ActiveJobError, which unwraps to ErrMonitorActive).
+func (j *Jobs) Create(spec Spec, agentIDs []string) (Job, error) {
+	n, err := normalizeJobSpec(spec, agentIDs)
+	if err != nil {
+		return Job{}, err
 	}
 
 	j.mu.Lock()
@@ -363,25 +403,20 @@ func (j *Jobs) Create(spec Spec, agentIDs []string) (Job, error) {
 	if active, ok := j.activeLocked(); ok {
 		return Job{}, &ActiveJobError{Active: *cloneJob(&active)}
 	}
-	keyOrigin := origin
-	if keyOrigin == "" && dnsName != "" {
-		keyOrigin = "dns://" + dnsName
-	}
-	key := HistoryKey(ip, keyOrigin)
 	job := Job{
 		ID:         fmt.Sprintf("mj-%04d", j.seq),
-		IP:         ip,
-		Origin:     origin,
-		Paths:      paths,
-		ProbeTypes: probeTypes,
-		DNSName:    dnsName,
-		DNSServer:  dnsServer,
-		HistoryKey: key,
-		Agents:     agents,
+		IP:         n.ip,
+		Origin:     n.origin,
+		Paths:      n.paths,
+		ProbeTypes: n.probeTypes,
+		DNSName:    n.dnsName,
+		DNSServer:  n.dnsServer,
+		HistoryKey: n.historyKey,
+		Agents:     n.agents,
 		CreatedAt:  j.now().UTC(),
 	}
 	targets := initialTargets(job)
-	for _, a := range agents {
+	for _, a := range n.agents {
 		for _, t := range targets {
 			job.Targets = append(job.Targets, AssignedTarget{Agent: a, Target: t})
 		}
@@ -390,11 +425,174 @@ func (j *Jobs) Create(spec Spec, agentIDs []string) (Job, error) {
 	if err := j.commitLocked(func() {
 		j.seq++
 		j.byID[stored.ID] = &stored
-		j.histories[key] = append(j.histories[key], Event{Time: stored.CreatedAt, Kind: "created", Job: stored.ID})
+		j.histories[n.historyKey] = append(j.histories[n.historyKey], Event{Time: stored.CreatedAt, Kind: "created", Job: stored.ID})
 	}); err != nil {
 		return Job{}, err
 	}
 	return *cloneJob(&job), nil
+}
+
+// Update applies spec and agentIDs to an existing job in place, preserving its
+// ID and CreatedAt, recomputing HistoryKey and Targets, remapping per-target
+// frequency overrides, and returning the added/kept/removed agent diff.
+func (j *Jobs) Update(id string, spec Spec, agentIDs []string) (Job, AgentDiff, error) {
+	n, err := normalizeJobSpec(spec, agentIDs)
+	if err != nil {
+		return Job{}, AgentDiff{}, err
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	existing, ok := j.byID[id]
+	if !ok {
+		return Job{}, AgentDiff{}, ErrNotFound
+	}
+	for otherID, other := range j.byID {
+		if otherID != id && other.HistoryKey == n.historyKey {
+			return Job{}, AgentDiff{}, ErrDuplicate
+		}
+	}
+
+	beforeAgents := existing.Agents
+	if len(beforeAgents) == 0 {
+		beforeAgents = agentsOf(existing.Targets)
+	}
+	diff := diffAgents(beforeAgents, n.agents)
+	ivSnap := snapshotTargetIntervals(*existing)
+
+	updated := Job{
+		ID:         existing.ID,
+		IP:         n.ip,
+		Origin:     n.origin,
+		Paths:      n.paths,
+		ProbeTypes: n.probeTypes,
+		DNSName:    n.dnsName,
+		DNSServer:  n.dnsServer,
+		HistoryKey: n.historyKey,
+		Agents:     n.agents,
+		CreatedAt:  existing.CreatedAt,
+	}
+	targets := initialTargets(updated)
+	applyIntervalSnapshot(targets, updated.Origin, ivSnap)
+	for _, a := range n.agents {
+		for _, t := range targets {
+			updated.Targets = append(updated.Targets, AssignedTarget{Agent: a, Target: t})
+		}
+	}
+
+	now := j.now().UTC()
+	detail := updateEventDetail(*existing, updated, diff)
+	stored := updated
+	if err := j.commitLocked(func() {
+		j.byID[id] = &stored
+		j.histories[updated.HistoryKey] = append(j.histories[updated.HistoryKey], Event{
+			Time:   now,
+			Kind:   "updated",
+			Job:    updated.ID,
+			Detail: detail,
+		})
+	}); err != nil {
+		return Job{}, AgentDiff{}, err
+	}
+	return *cloneJob(&updated), diff, nil
+}
+
+func diffAgents(before, after []string) AgentDiff {
+	var diff AgentDiff
+	for _, a := range after {
+		if slices.Contains(before, a) {
+			diff.Kept = append(diff.Kept, a)
+		} else {
+			diff.Added = append(diff.Added, a)
+		}
+	}
+	for _, a := range before {
+		if !slices.Contains(after, a) {
+			diff.Removed = append(diff.Removed, a)
+		}
+	}
+	return diff
+}
+
+type intervalSnapshot struct {
+	byID       map[string]int
+	byHTTPPath map[string]int
+	oldPaths   map[string]bool
+	uniformMS  int
+}
+
+func snapshotTargetIntervals(existing Job) intervalSnapshot {
+	snap := intervalSnapshot{
+		byID:       map[string]int{},
+		byHTTPPath: map[string]int{},
+		oldPaths:   map[string]bool{},
+	}
+	if len(existing.Targets) == 0 {
+		return snap
+	}
+	uniform := existing.Targets[0].Target.IntervalMS
+	allSame := uniform > 0
+	for _, at := range existing.Targets {
+		t := at.Target
+		if t.IntervalMS != uniform {
+			allSame = false
+		}
+		if t.Type == probe.TypeHTTP && existing.Origin != "" {
+			if p := strings.TrimPrefix(t.Address, existing.Origin); p != t.Address {
+				snap.oldPaths[p] = true
+				if t.IntervalMS > 0 {
+					snap.byHTTPPath[p] = t.IntervalMS
+				}
+				continue
+			}
+		}
+		if t.IntervalMS > 0 {
+			snap.byID[t.ID] = t.IntervalMS
+		}
+	}
+	if allSame {
+		snap.uniformMS = uniform
+	}
+	return snap
+}
+
+func applyIntervalSnapshot(targets []probe.Target, origin string, snap intervalSnapshot) {
+	for i := range targets {
+		t := &targets[i]
+		if t.Type == probe.TypeHTTP && origin != "" {
+			p := strings.TrimPrefix(t.Address, origin)
+			if ms := snap.byHTTPPath[p]; ms > 0 {
+				t.IntervalMS = ms
+				continue
+			}
+			if !snap.oldPaths[p] && snap.uniformMS > 0 {
+				t.IntervalMS = snap.uniformMS
+			}
+			continue
+		}
+		if ms := snap.byID[t.ID]; ms > 0 {
+			t.IntervalMS = ms
+		} else if snap.uniformMS > 0 {
+			t.IntervalMS = snap.uniformMS
+		}
+	}
+}
+
+func updateEventDetail(before, after Job, diff AgentDiff) string {
+	var parts []string
+	if before.HistoryKey != after.HistoryKey {
+		parts = append(parts, fmt.Sprintf("key=%s->%s", before.HistoryKey, after.HistoryKey))
+	}
+	if len(diff.Added) > 0 {
+		parts = append(parts, "added="+strings.Join(diff.Added, ","))
+	}
+	if len(diff.Removed) > 0 {
+		parts = append(parts, "removed="+strings.Join(diff.Removed, ","))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, fmt.Sprintf("targets=%d agents=%s", len(after.Targets), strings.Join(after.Agents, ",")))
+	}
+	return strings.Join(parts, " ")
 }
 
 // AddPath adds another path of the job's origin (several paths of one origin

@@ -199,6 +199,9 @@ fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .table--sticky-first tbody tr.group th:first-child { position: static; }
 tr[aria-selected="true"] td, tr[aria-selected="true"] th { background: var(--accent-soft); }
 tr[aria-selected="true"] > :first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.table tbody tr.is-editing td, .table tbody tr.is-editing th,
+.table tbody tr.is-editing:hover td, .table tbody tr.is-editing:hover th { background: var(--accent-soft); }
+.table tbody tr.is-editing > :first-child { box-shadow: inset 3px 0 0 var(--accent); }
 .table-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--border); background: var(--surface); }
 .table-toolbar .input-affix { flex: 1 1 14rem; max-width: 22rem; }
 .empty { padding: var(--sp-6) var(--sp-4); text-align: center; color: var(--text-muted); }

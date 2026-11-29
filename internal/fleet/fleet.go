@@ -737,15 +737,46 @@ func (m *Manager) pushMonitorConfig(ctx context.Context, n *node) {
 // after the jobs, targets or probe settings changed. Agents that are offline
 // get theirs when they connect.
 func (m *Manager) PushMonitorConfigs(ctx context.Context) {
+	m.PushMonitorConfigsOrdered(ctx)
+}
+
+// PushMonitorConfigsOrdered re-sends mon-config to every connected monitor
+// agent in phase order: each group in order (deduplicated across groups), then
+// any remaining connected monitor agents sorted by id.
+func (m *Manager) PushMonitorConfigsOrdered(ctx context.Context, groups ...[]string) {
 	m.mu.Lock()
-	var nodes []*node
+	online := map[string]*node{}
 	for id, n := range m.nodes {
 		if mc, ok := m.cfg.Registry.Get(id); ok && mc.Role == registry.RoleMonitor && n.link != nil && n.link.Online() {
-			nodes = append(nodes, n)
+			online[id] = n
 		}
 	}
 	m.mu.Unlock()
-	for _, n := range nodes {
+
+	pushed := map[string]bool{}
+	var ordered []*node
+	for _, g := range groups {
+		for _, id := range g {
+			if pushed[id] {
+				continue
+			}
+			if n, ok := online[id]; ok {
+				ordered = append(ordered, n)
+				pushed[id] = true
+			}
+		}
+	}
+	var restIDs []string
+	for id := range online {
+		if !pushed[id] {
+			restIDs = append(restIDs, id)
+		}
+	}
+	sort.Strings(restIDs)
+	for _, id := range restIDs {
+		ordered = append(ordered, online[id])
+	}
+	for _, n := range ordered {
 		m.pushMonitorConfig(ctx, n)
 	}
 }
