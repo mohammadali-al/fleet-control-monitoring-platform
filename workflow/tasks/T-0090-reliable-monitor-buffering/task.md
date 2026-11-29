@@ -1,7 +1,7 @@
 ---
 id: T-0090
 title: reliable-monitor-buffering
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/channel/envelope.go, internal/monitor/ingest.go, internal/monitor/ingest_test.go,
           internal/agent/monitor.go, internal/agent/monitor_test.go, internal/fleet/fleet.go,
           internal/fleet/fleet_test.go, internal/panel/monitor.go, web/src/pages/MonitorPage.jsx,
