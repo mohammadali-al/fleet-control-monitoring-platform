@@ -5,4 +5,4 @@
 - `internal/monitor/store_test.go`: extended the existing httptest-backed `TestQueryRangeAggWrapsSelectorOverTheStep` to also capture `latency_offset` on every `query_range` request and fail unless it is `1ms` (so `0`/`0s` fails). No new scaffolding.
 - Checks: `gofmt -l .` clean, `go vet ./...`, `go build ./...` ok; `scripts/test.sh server` green on 3 of 4 runs. One run (the first) ended with a bare `FAIL` whose failing package was cut off by my `tail`; three subsequent full runs were all green (rc=0, no FAIL/panic), so it looks like a pre-existing flake in an unrelated package, not from this change (diff is 1 line + a test assertion).
 
-<!-- wf: commits=PLACEHOLDER left=- tests=server:pass blocked=no -->
+<!-- wf: commits=6489e60 left=- tests=server:pass blocked=no -->
