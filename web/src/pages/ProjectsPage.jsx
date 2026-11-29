@@ -757,44 +757,46 @@ export function ProjectsPage() {
                                 )}
                               </td>
                               <td className="actions">
-                                {t.status === 'planned' ? (
-                                  <>
-                                    <button
-                                      className="btn btn--sm btn--primary"
-                                      type="button"
-                                      disabled={lockBlocked || busyKey === `start:${t.id}`}
-                                      title={
-                                        lockBlocked
-                                          ? `Locked: ${active.test_name} is currently active`
-                                          : 'Attach monitor and start test'
-                                      }
-                                      onClick={() => openStartDialog(t)}
-                                    >
-                                      <svg className="icon icon--sm" aria-hidden="true">
-                                        <use href={lockBlocked ? '#i-lock' : '#i-play'} />
-                                      </svg>
-                                      {lockBlocked ? 'Locked' : 'Start'}
-                                    </button>
+                                <div className="actions__pair">
+                                  {t.status === 'planned' ? (
+                                    <>
+                                      <button
+                                        className="btn btn--sm btn--primary"
+                                        type="button"
+                                        disabled={lockBlocked || busyKey === `start:${t.id}`}
+                                        title={
+                                          lockBlocked
+                                            ? `Locked: ${active.test_name} is currently active`
+                                            : 'Attach monitor and start test'
+                                        }
+                                        onClick={() => openStartDialog(t)}
+                                      >
+                                        <svg className="icon icon--sm" aria-hidden="true">
+                                          <use href={lockBlocked ? '#i-lock' : '#i-play'} />
+                                        </svg>
+                                        {lockBlocked ? 'Locked' : 'Start'}
+                                      </button>
+                                      <button
+                                        className="btn btn--sm btn--danger"
+                                        type="button"
+                                        disabled={busyKey === `del:${t.id}`}
+                                        onClick={() => handleDeleteTest(selectedProject.id, t.id, t.name)}
+                                      >
+                                        Delete
+                                      </button>
+                                    </>
+                                  ) : (
                                     <button
                                       className="btn btn--sm btn--danger"
                                       type="button"
-                                      disabled={busyKey === `del:${t.id}`}
-                                      onClick={() => handleDeleteTest(selectedProject.id, t.id, t.name)}
+                                      disabled={busyKey === `stop:${t.id}`}
+                                      onClick={() => handleStopTest(selectedProject.id, t.id, t.name)}
                                     >
-                                      Delete
+                                      <svg className="icon icon--sm" aria-hidden="true"><use href="#i-stop" /></svg>
+                                      {busyKey === `stop:${t.id}` ? 'Stopping...' : 'Stop'}
                                     </button>
-                                  </>
-                                ) : (
-                                  <button
-                                    className="btn btn--sm btn--danger"
-                                    type="button"
-                                    disabled={busyKey === `stop:${t.id}`}
-                                    onClick={() => handleStopTest(selectedProject.id, t.id, t.name)}
-                                  >
-                                    <svg className="icon icon--sm" aria-hidden="true"><use href="#i-stop" /></svg>
-                                    {busyKey === `stop:${t.id}` ? 'Stopping...' : 'Stop'}
-                                  </button>
-                                )}
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           );

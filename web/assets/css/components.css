@@ -177,6 +177,12 @@ fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .table tbody tr:last-child td, .table tbody tr:last-child th { border-bottom: 0; }
 .table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .table .actions { text-align: right; white-space: nowrap; }
+.table .actions > * + * { margin-left: var(--sp-1); }
+.table .actions > .btn + .btn { margin-left: var(--sp-2); }
+.table .actions__pair {
+  display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+  gap: var(--sp-2); vertical-align: middle;
+}
 .table .col-tight { width: 1%; white-space: nowrap; }
 .table .cell-primary { font-weight: 700; color: var(--text); }
 .table .cell-sub { font-size: var(--fs-xs); color: var(--text-muted); white-space: nowrap; font-weight: 400; }

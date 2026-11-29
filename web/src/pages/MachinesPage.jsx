@@ -2445,25 +2445,27 @@ export function MachinesPage() {
                     )}
                   </td>
                   <td className="muted">{specText(m.specs)}</td>
-                  <td>
-                    <button
-                      className="btn btn--sm"
-                      type="button"
-                      data-enroll-act="stop"
-                      data-machine={m.id}
-                      onClick={() => openEnrollActDialog('stop', m.id)}
-                    >
-                      Stop
-                    </button>{' '}
-                    <button
-                      className="btn btn--sm btn--danger"
-                      type="button"
-                      data-enroll-act="detach"
-                      data-machine={m.id}
-                      onClick={() => openEnrollActDialog('detach', m.id)}
-                    >
-                      Detach
-                    </button>
+                  <td className="actions">
+                    <div className="actions__pair">
+                      <button
+                        className="btn btn--sm"
+                        type="button"
+                        data-enroll-act="stop"
+                        data-machine={m.id}
+                        onClick={() => openEnrollActDialog('stop', m.id)}
+                      >
+                        Stop
+                      </button>
+                      <button
+                        className="btn btn--sm btn--danger"
+                        type="button"
+                        data-enroll-act="detach"
+                        data-machine={m.id}
+                        onClick={() => openEnrollActDialog('detach', m.id)}
+                      >
+                        Detach
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
