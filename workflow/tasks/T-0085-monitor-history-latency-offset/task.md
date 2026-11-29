@@ -1,7 +1,7 @@
 ---
 id: T-0085
 title: monitor-history-latency-offset
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/monitor/store.go, internal/monitor/store_test.go]
 tests: [server]
 after: []
