@@ -43,3 +43,13 @@ The `wf` command and `.githooks/` are **freshly written for this project and sti
 copied-and-matured from a prior repo. What is enforced today vs. planned is listed in
 `workflow/rules/enforced.md`. Hardening them is an early follow-up task. Until then the supervisor
 reviews by hand against `workflow/rules/review.md`.
+
+## Agent entry points and deployment work
+
+`AGENTS.md` and `workflow/rules/` apply to every agent. `.agents/README.md` and
+`.claude/agents/doer.md` refer here; they must not define competing workflows. An explicit request
+to write a task, implement, review, merge and push authorizes those steps without a second prompt.
+
+Deployment tasks cover fresh install, upgrade, rollback, reference configs and uninstall together.
+Preserve operator overrides and secrets; test with staging or isolated fixtures, never a live host.
+Record confirmed incident evidence separately from suspected causes (see D-0013 and T-0091).
