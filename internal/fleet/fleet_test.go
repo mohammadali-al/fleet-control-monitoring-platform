@@ -615,12 +615,14 @@ func TestDiskStateDispatch(t *testing.T) {
 		return ok && info.State == fleet.StateOnline
 	})
 
+	at := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
 	sub := m.Bus().Subscribe(func(ev fleet.Event) bool {
-		return ev.Kind == fleet.EventMachine && ev.Machine == "w1"
+		// A pending online snapshot can arrive before the injected disk-state event.
+		return ev.Kind == fleet.EventMachine && ev.Machine == "w1" &&
+			ev.Info != nil && ev.Info.Disk.UpdatedAt != nil && ev.Info.Disk.UpdatedAt.Equal(at)
 	})
 	defer sub.Close()
 
-	at := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
 	ctx := context.Background()
 	links["w1"].h(ctx, envOf(t, channel.TypeDiskState, channel.DiskStatePayload{
 		Status:     "warn",
@@ -638,8 +640,8 @@ func TestDiskStateDispatch(t *testing.T) {
 	})
 	select {
 	case ev := <-sub.C:
-		if ev.Info == nil || ev.Info.Disk.Status != "warn" {
-			t.Fatalf("bus event = %+v, want Disk.Status warn", ev.Info)
+		if ev.Info == nil || ev.Info.Disk.Status != "warn" || ev.Info.Disk.TotalBytes != 1000 || ev.Info.Disk.FreeBytes != 150 || ev.Info.Disk.UpdatedAt == nil || !ev.Info.Disk.UpdatedAt.Equal(at) {
+			t.Fatalf("bus event = %+v, want disk warn, total 1000, free 150, updated at %s", ev.Info, at)
 		}
 	case <-time.After(wait):
 		t.Fatal("timed out waiting for EventMachine after TypeDiskState")
@@ -648,7 +650,7 @@ func TestDiskStateDispatch(t *testing.T) {
 	// Invalid status or free > total are ignored without corrupting stored disk state.
 	links["w1"].h(ctx, envOf(t, channel.TypeDiskState, channel.DiskStatePayload{Status: "bogus", TotalBytes: 1000, FreeBytes: 500, At: at}))
 	links["w1"].h(ctx, envOf(t, channel.TypeDiskState, channel.DiskStatePayload{Status: "ok", TotalBytes: 100, FreeBytes: 200, At: at}))
-	if info, _ := m.Machine("w1"); info.Disk.Status != "warn" || info.Disk.FreeBytes != 150 {
+	if info, _ := m.Machine("w1"); info.Disk.Status != "warn" || info.Disk.TotalBytes != 1000 || info.Disk.FreeBytes != 150 || info.Disk.UpdatedAt == nil || !info.Disk.UpdatedAt.Equal(at) {
 		t.Errorf("Disk changed on invalid payload: %+v", info.Disk)
 	}
 }
