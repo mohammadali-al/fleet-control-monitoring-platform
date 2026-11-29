@@ -22,14 +22,15 @@
 #   --force              Re-apply even if already on target version
 #   --check              Compare versions and check prerequisites without changing anything
 #   --skip-proxy         Upgrade fleet-server and bundled monitoring services only
-#   --yes, -y            Accept defaults for any genuinely new answer keys without prompting
+#   --yes, -y            Accept new defaults and installing missing OS dependencies
+#   --no-install         Refuse installing missing OS dependencies
 #   --non-interactive    Do not prompt; fail if a new required answer key has no default
 #
 # Self-update (T-0084): before doing any work this script re-fetches the latest upgrade-server.sh
 # and re-execs it once (loop guard: FLEET_UPGRADE_SELF_UPDATED=1), so a stale locally-installed
 # copy never runs its own old logic. Offline/unreachable -> warns and continues on this copy.
 # Set FLEET_UPGRADE_NO_SELF_UPDATE=1 to disable.
-set -euo pipefail
+set -Eeuo pipefail
 
 DEFAULT_REPO="mohammadali-al/fleet-control-monitoring-platform"
 
@@ -54,6 +55,7 @@ FORCE=0
 CHECK_ONLY=0
 SKIP_PROXY=0
 YES=0
+NO_INSTALL=0
 NON_INTERACTIVE=0
 
 # Saved answer defaults (populated from install-answers.env).
@@ -98,7 +100,8 @@ Usage: sudo deploy/upgrade-server.sh [OPTIONS]
   --force              Re-apply even if already on target version
   --check              Compare versions and check prerequisites without changing anything
   --skip-proxy         Upgrade fleet-server and bundled monitoring services only
-  --yes, -y            Accept defaults for any genuinely new answer keys without prompting
+  --yes, -y            Accept new defaults and installing missing OS dependencies
+  --no-install         Refuse installing missing OS dependencies
   --non-interactive    Do not prompt; fail if a new required answer key has no default
 EOF
 }
@@ -117,6 +120,7 @@ while [ "$#" -gt 0 ]; do
     --check) CHECK_ONLY=1; shift ;;
     --skip-proxy) SKIP_PROXY=1; shift ;;
     -y|--yes) YES=1; shift ;;
+    --no-install) NO_INSTALL=1; shift ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -537,12 +541,23 @@ source_installer_lib() {
     die "could not locate install-server.sh for shared provisioning logic"
   fi
 
+  # Sourced installer assignments must not reset the caller's parsed flags,
+  # answer path, staging directory or EXIT cleanup (including self-update cleanup).
+  # Local shadows also protect upgrades that import an older installer helper.
+  local BIN_DIR="$BIN_DIR" TOKEN="$TOKEN" NON_INTERACTIVE="$NON_INTERACTIVE"
+  local ANSWERS_FILE="$ANSWERS_FILE" TMP_DIR="$TMP_DIR" NO_INSTALL="$NO_INSTALL"
+  # Local shadows intentionally catch assignments in the sourced installer.
+  # shellcheck disable=SC2034
+  local MODE_CHECK MODE_UPGRADE START ADMIN_PASSWORD ADMIN_PASSWORD_FILE UPGRADE_ARGS
+  local saved_cleanup
+  saved_cleanup="$(declare -f cleanup)"
   export FLEET_INSTALL_LIB_ONLY=1
   export FLEET_AGENT_PORT
   export DESTDIR=""
   # shellcheck disable=SC1090
   . "$INSTALLER_LIB"
   unset FLEET_INSTALL_LIB_ONLY
+  eval "$saved_cleanup"
   say() { echo "upgrade-server: $*"; }
   warn() { echo "upgrade-server: WARN: $*" >&2; }
   die() { echo "upgrade-server: ERROR: $*" >&2; exit 1; }
@@ -554,7 +569,26 @@ source_installer_lib() {
 }
 
 source_installer_lib
+# Read by installer package-consent helpers after library import.
+# shellcheck disable=SC2034
+YES_INSTALL="$YES"
 ensure_new_keys
+# Consent/refusal happens before stopping or changing any installed service.
+if [ "$SKIP_PROXY" -eq 0 ]; then
+  ensure_redis_packages
+fi
+REDIS_CONVERGENCE_STARTED=0
+# Read by sourced remove_managed_redis_container after successful migration.
+# shellcheck disable=SC2034
+REDIS_DOCKER_TOUCHED=0
+REDIS_WAS_ACTIVE=0
+# Read/written by sourced backup_proxy_redis / restore_proxy_redis.
+# shellcheck disable=SC2034
+REDIS_WAS_ENABLED=0
+# shellcheck disable=SC2034
+REDIS_UNIT_EXISTED=0
+# shellcheck disable=SC2034
+REDIS_CONF_EXISTED=0
 
 # Verify free disk space for data dir backup before stopping anything.
 if [ -d "$FLEET_DATA_DIR" ]; then
@@ -605,7 +639,22 @@ fi
 
 rollback() {
   local reason="$1"
+  trap - ERR
+  local recovery_incomplete=0
   warn "upgrade failed ($reason); rolling back..."
+  if [ "$REDIS_CONVERGENCE_STARTED" -eq 1 ]; then
+    systemctl stop fleet-proxy.service >/dev/null 2>&1 || true
+    if [ "$FLEET_PROXY_MODE" = native ]; then
+      systemctl stop fleet-authelia.service fleet-caddy.service fleet-redis.service >/dev/null 2>&1 || true
+    else
+      docker compose -f "$FLEET_PROXY_DIR/compose.yml" stop >/dev/null 2>&1 || true
+      remove_managed_redis_container >/dev/null 2>&1 || warn "could not remove Fleet-managed Redis container during rollback"
+    fi
+    if ! restore_proxy_redis; then
+      warn "Redis unit/config restore failed; continuing independent recovery; inspect $BACKUP_DIR before starting the proxy"
+      recovery_incomplete=1
+    fi
+  fi
   systemctl stop fleet-server.service || true
   install -D -m 0755 "$BACKUP_DIR/bin/fleet-server" "$SERVER_BIN"
   [ -f "$BACKUP_DIR/bin/fleet-agent" ] && install -D -m 0755 "$BACKUP_DIR/bin/fleet-agent" "$AGENT_BIN"
@@ -633,10 +682,10 @@ rollback() {
   if [ -d "$BACKUP_DIR/grafana" ] && [ -n "$(ls -A "$BACKUP_DIR/grafana" 2>/dev/null)" ]; then
     cp -a "$BACKUP_DIR/grafana/." "$FLEET_GRAFANA_CONF_DIR/" 2>/dev/null || true
   fi
-  for unit_bak in "$BACKUP_DIR/systemd"/*.service; do
-    [ -f "$unit_bak" ] || continue
-    cp -a "$unit_bak" "/etc/systemd/system/$(basename "$unit_bak")"
-  done
+  if ! restore_systemd_units; then
+    warn "some unit restores failed; continuing independent service recovery; inspect $BACKUP_DIR"
+    recovery_incomplete=1
+  fi
 
   if [ -d "$BACKUP_DIR/data" ]; then
     if [ -d "$FLEET_DATA_DIR" ]; then
@@ -656,6 +705,9 @@ rollback() {
     systemctl stop fleet-grafana.service >/dev/null 2>&1 || true
   elif [ "$GF_WAS_ACTIVE" -eq 1 ]; then
     systemctl restart fleet-grafana.service >/dev/null 2>&1 || warn "rollback restart of fleet-grafana failed"
+  fi
+  if [ "$REDIS_CONVERGENCE_STARTED" -eq 1 ] && [ "$REDIS_WAS_ACTIVE" -eq 1 ]; then
+    systemctl start fleet-redis.service >/dev/null 2>&1 || warn "rollback restart of fleet-redis failed"
   fi
   if [ "$PROXY_WAS_ACTIVE" -eq 1 ]; then
     if [ "$FLEET_PROXY_MODE" = "docker" ] && [ -f "$FLEET_PROXY_DIR/compose.yml" ]; then
@@ -681,8 +733,14 @@ rollback() {
       warn "rollback start of fleet-server failed; inspect journalctl -u fleet-server"
     fi
   fi
+  if [ "$recovery_incomplete" -eq 1 ]; then
+    die "upgrade failed; rollback incomplete ($reason). Independent recovery attempted; backup retained at $BACKUP_DIR"
+  fi
   die "upgrade failed and was rolled back ($reason). Backup retained at $BACKUP_DIR"
 }
+
+# Catch unexpected render/write/helper failures as well as explicit health failures.
+trap 'rollback "command failed at line $LINENO"' ERR
 
 # Swap binaries (never clobbering live config.json or CA).
 say "swapping fleet-server and fleet-agent binaries..."
@@ -933,6 +991,10 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
   proxy_unit_changed=0
   proxy_bin_changed=0
 
+  REDIS_CONVERGENCE_STARTED=1
+  backup_proxy_redis || rollback "Redis backup failed"
+  prepare_redis_state || rollback "Redis state preparation failed"
+
   # Back up existing proxy configs before re-rendering.
   [ -f "$FLEET_PROXY_DIR/Caddyfile" ] && cp -a "$FLEET_PROXY_DIR/Caddyfile" "$BACKUP_DIR/proxy/Caddyfile"
   [ -f "$FLEET_PROXY_DIR/authelia/configuration.yml" ] && cp -a "$FLEET_PROXY_DIR/authelia/configuration.yml" "$BACKUP_DIR/proxy/authelia/configuration.yml"
@@ -950,11 +1012,19 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
     put_file 0644 "$TMP_DIR/compose.yml" "$FLEET_PROXY_DIR/compose.yml.example"
 
     CHANGED=0
+    # Retain the existing route-convergence contract (including /grafana).
     put_file 0644 "$TMP_DIR/Caddyfile" "$FLEET_PROXY_DIR/Caddyfile"
-    put_file 0644 "$TMP_DIR/configuration.yml" "$FLEET_PROXY_DIR/authelia/configuration.yml"
+    if [ ! -f "$FLEET_PROXY_DIR/authelia/configuration.yml" ]; then
+      put_file 0644 "$TMP_DIR/configuration.yml" "$FLEET_PROXY_DIR/authelia/configuration.yml"
+    fi
+    if [ "$FLEET_PROXY_MODE" = docker ] && [ ! -f "$FLEET_PROXY_DIR/compose.yml" ]; then
+      put_file 0644 "$TMP_DIR/compose.yml" "$FLEET_PROXY_DIR/compose.yml"
+    fi
+    migrate_proxy_redis || rollback "Redis configuration migration failed"
     proxy_cfg_changed="$CHANGED"
   else
-    warn "FLEET_PANEL_DOMAIN could not be determined; preserving existing Caddyfile and Authelia configuration.yml"
+    warn "FLEET_PANEL_DOMAIN could not be determined; preserving existing proxy settings"
+    migrate_proxy_redis || rollback "Redis configuration migration failed"
   fi
 
   mkdir -p "$TMP_DIR/proxy-units/etc/systemd/system"
@@ -971,8 +1041,11 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
   proxy_active_check=1
   if [ "$FLEET_PROXY_MODE" = "docker" ]; then
     if [ -f "$FLEET_PROXY_DIR/compose.yml" ]; then
+      # shellcheck disable=SC2034
+      REDIS_DOCKER_TOUCHED=1
       say "upgrading Docker proxy in $FLEET_PROXY_DIR (state in $FLEET_PROXY_STATE_DIR preserved)..."
       docker compose -f "$FLEET_PROXY_DIR/compose.yml" pull || rollback "docker compose pull failed"
+      start_proxy_redis || rollback "Docker Redis unavailable"
       docker compose -f "$FLEET_PROXY_DIR/compose.yml" up -d --remove-orphans || rollback "docker compose up failed"
       if [ "$proxy_cfg_changed" -eq 1 ]; then
         docker compose -f "$FLEET_PROXY_DIR/compose.yml" restart || rollback "docker compose restart failed after config refresh"
@@ -999,6 +1072,8 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
     install_native_proxy_binaries || rollback "native proxy binary upgrade failed"
     proxy_bin_changed="$CHANGED"
 
+    systemctl daemon-reload
+    start_proxy_redis || rollback "Fleet Redis unavailable on private socket"
     systemctl is-enabled --quiet fleet-proxy.service >/dev/null 2>&1 || systemctl enable fleet-proxy.service >/dev/null 2>&1 || true
     systemctl is-enabled --quiet fleet-authelia.service >/dev/null 2>&1 || systemctl enable fleet-authelia.service >/dev/null 2>&1 || true
     systemctl is-enabled --quiet fleet-caddy.service >/dev/null 2>&1 || systemctl enable fleet-caddy.service >/dev/null 2>&1 || true
@@ -1011,6 +1086,7 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
   fi
 
   if [ "$proxy_active_check" -eq 1 ]; then
+    check_proxy_redis && check_authelia_redis || rollback "Redis readiness failed after proxy convergence"
     auth_health_path="/api/health"
     [ "$FLEET_DOMAIN_MODE" = "single" ] && auth_health_path="/authelia/api/health"
     proxy_ok=0
@@ -1018,6 +1094,7 @@ if [ "$SKIP_PROXY" -eq 0 ]; then
       units_ok=1
       systemctl is-active --quiet fleet-proxy.service || units_ok=0
       if [ "$FLEET_PROXY_MODE" = "native" ]; then
+        systemctl is-active --quiet fleet-redis.service || units_ok=0
         systemctl is-active --quiet fleet-authelia.service || units_ok=0
         systemctl is-active --quiet fleet-caddy.service || units_ok=0
       fi

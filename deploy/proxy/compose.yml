@@ -14,8 +14,23 @@
 name: fleet-proxy
 
 services:
+  redis: # Fleet-managed session Redis (T-0091)
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--save", "60", "1"]
+    volumes:
+      - ${FLEET_PROXY_STATE_DIR:-/var/lib/fleet-proxy}/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-n", "15", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
   authelia:
     image: authelia/authelia:4.39.27
+    depends_on:
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     ports:
       - "127.0.0.1:${FLEET_AUTH_PORT:-9091}:9091"

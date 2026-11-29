@@ -16,6 +16,7 @@
 | Fetch / Verify tools | `curl`, `tar`, `sha256sum`, `ss` | `command -v` | Yes (`curl`, `tar`, `coreutils`, `iproute2`) |
 | Monitor time-series store | Standalone `victoria-metrics` static binary (`v1.157.0`, no Docker) | Installed & verified by installer | Downloaded with SHA-256 verification |
 | Monitor dashboards | Standalone `grafana` static binary (`v11.6.1`, no Docker) | Installed & verified by installer | Downloaded with SHA-256 verification |
+| Session store (`--proxy=native`) | OS `redis-server` + `redis-cli` | Both commands required before service changes | Yes (`redis-server` + `redis-tools` on apt; `redis` on other supported managers) |
 | Proxy runtime (`--proxy=native`, default) | Standalone `caddy` + `authelia` binaries (no Docker) | Installed & verified by installer | Downloaded with checksum verification |
 | Proxy runtime (`--proxy=docker`) | Docker Engine + Compose v2 (`docker compose`) | `docker info` + `docker compose version` | Yes (`docker.io` / `docker-ce` + compose plugin) |
 | DNS / domain names | **1 DNS name** by default (`<panel-domain>`; interactive install asks and defaults to single-domain, or pass `--single-domain`), or 2 DNS names with `--two-domain` (`<panel-domain>` + `<auth-domain>`) | Validated by installer (rejects raw IPs) | No |
@@ -45,6 +46,7 @@ Both `--proxy=docker` and `--proxy=native` pin identical Caddy and Authelia vers
 |---|---|---|---|
 | Caddy | `2.10.0` | `caddy:2.10.0` | `https://github.com/caddyserver/caddy/releases/download/v2.10.0/caddy_2.10.0_linux_<arch>.tar.gz` (`caddy_2.10.0_checksums.txt`, SHA-512) |
 | Authelia | `4.39.27` | `authelia/authelia:4.39.27` | `https://github.com/authelia/authelia/releases/download/v4.39.27/authelia-v4.39.27-linux-<arch>.tar.gz` (`checksums.sha256`, SHA-256) |
+| Redis sessions | Docker `7.4.12-alpine`; native OS package version | `redis:7.4.12-alpine` ([official manifest](https://github.com/docker-library/official-images/blob/master/library/redis), verified 2026-11-29) | Host Redis packages; dedicated `fleet-redis.service`, TCP disabled |
 | VictoriaMetrics | `1.157.0` | — (native systemd unit `fleet-victoriametrics.service`) | `https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v1.157.0/victoria-metrics-linux-<arch>-v1.157.0.tar.gz` (`victoria-metrics-linux-<arch>-v1.157.0_checksums.txt` + pinned SHA-256: `amd64=7b31192da6cf805b8b9244a904b022948e8022a067a822c30cb9f94600d0c387`, `arm64=e5368dec72d212dcb2b994345ab872245299000d37197f723123e63a50e573b5`) |
 | Grafana | `11.6.1` | — (native systemd unit `fleet-grafana.service`) | `https://dl.grafana.com/oss/release/grafana-11.6.1.linux-<arch>.tar.gz` (`.sha256` sidecar + pinned SHA-256: `amd64=35a5efca8c535ce961217765faf8d6895c6d1c1587eaeec50d606a5cb218603b`, `arm64=6b45fc6c2e534aee02220c1e8ed792bf4bb44ceac2da5ba0cd66e9579496f73e`) |
 
@@ -58,4 +60,27 @@ Both `--proxy=docker` and `--proxy=native` pin identical Caddy and Authelia vers
 
 If the host uses an unsupported package manager, or lacks `systemd` / `cgroup v2` / minimum kernel, preflight exits with a clear error before modifying the system.
 
-> **Uninstall note:** OS packages auto-installed by `install-server.sh` (`nftables`, `openssl`, `curl`, `tar`, `coreutils`, `iproute2`, `docker.io` / `docker-compose-plugin`) are treated as shared host dependencies and are **not** removed by `deploy/uninstall-server.sh`. Only Fleet-owned units, binaries, configs, and (only when `--purge-data` is passed) data directories are removed.
+> **Uninstall note:** OS packages auto-installed by `install-server.sh` (`nftables`, `openssl`, `curl`, `tar`, `coreutils`, `iproute2`, `docker.io` / `docker-compose-plugin`, Redis server/client packages) are treated as shared host dependencies and are **not** removed by `deploy/uninstall-server.sh`. Only Fleet-owned units, binaries, configs, and (only when `--purge-data` is passed) data directories are removed.
+
+Native Redis runs as `fleet-proxy` on a mode-0700 Unix socket at
+`${FLEET_PROXY_STATE_DIR}/redis/redis.sock`; it does not bind TCP 6379. Docker Redis
+has no published port and is reachable by Authelia on the Compose network only.
+Both use database 15 with persistent AOF (`appendfsync everysec`) plus RDB snapshots.
+A sudden host/storage failure can lose the last second of session writes; graceful
+service/container restarts flush the AOF. Allow disk space for Redis state and the
+stopped-state upgrade backup under `/var/backups/fleet-server/`.
+
+Package installation uses the normal consent (`--yes` / interactive approval) and
+refusal (`--no-install`) rules in both install and upgrade. Only missing commands
+request packages: on apt a missing client alone installs `redis-tools`, not an
+already installed server. OS package maintainer scripts normally may enable/start the vendor Redis
+service. During Redis package installation Fleet temporarily blocks Redis actions
+through `policy-rc.d`, sets `SYSTEMD_OFFLINE=1` for systemd-aware package hooks,
+and restores the exact prior Redis enablement/alias/mask symlinks afterward.
+An existing policy (including a symlink) is restored with its original permissions;
+unrelated policy requests are delegated. The guard also restores state on package
+failure. Fleet never starts/stops/enables/disables the vendor service, nor claims
+its TCP port or data; an existing active instance stays active. Supported package
+hooks must honor these service-manager policies. Fixtures simulate maintainer
+start/preset calls; actual OS package transactions are not run during doer tests.
+Existing host Redis services and Authelia endpoint overrides remain operator-owned. `DESTDIR` staging never installs packages or starts services.

@@ -26,7 +26,8 @@ fleet-server --SSH, onboarding only-----------> new machine :22
 | Grafana binary, unit, config & data | `/usr/local/share/grafana` (`/usr/local/bin/grafana`), `/etc/systemd/system/fleet-grafana.service`, `/etc/fleet-grafana/`, `/var/lib/fleet-grafana` | Loopback `127.0.0.1:3000` (`fleet-grafana` user); provisioned VictoriaMetrics datasource + default `fleet_probe_*` dashboards; embedded in **Monitor data → Grafana** with shared Authelia SSO (`Remote-User`) |
 | Proxy home | `/opt/fleet/proxy/` | `compose.yml`, `Caddyfile`, `authelia/configuration.yml` (+ `*.example`) |
 | Proxy mutable state | `/var/lib/fleet-proxy/` | `certs/`, `secrets/`, `authelia/` (`users.yml`, `db.sqlite3`), `caddy/` |
-| Proxy systemd unit(s) | `/etc/systemd/system/fleet-proxy.service` | Native `fleet-caddy` + `fleet-authelia` (`--proxy=native`, default) or Docker Compose (`--proxy=docker`) |
+| Redis sessions | `/opt/fleet/proxy/redis.conf`, `fleet-redis.service` (native); `${FLEET_PROXY_STATE_DIR}/redis/` (both modes) | Private socket (native) or unpublished Compose service; persistent database 15 |
+| Proxy systemd unit(s) | `/etc/systemd/system/fleet-proxy.service` | Native `fleet-redis` + `fleet-caddy` + `fleet-authelia` (`--proxy=native`, default) or Docker Compose (`--proxy=docker`) |
 | Upgrade & install helpers | `/usr/local/lib/fleet/upgrade-server.sh`, `install-server.sh` | Invoked by `install-server.sh --upgrade` or directly; `upgrade-server.sh` sources `install-server.sh` so pinned versions and component/proxy renderers stay in lockstep |
 
 ## Prerequisites
@@ -109,9 +110,78 @@ The upgrader:
 4. Swaps binaries, updates `*.example` templates without clobbering live `config.json` or `grafana.ini`, and runs `fleet-server migrate`.
 5. Restarts `fleet-server` and verifies health (`http://127.0.0.1:6789/` + CA intact); **automatically rolls back** binary + config + data backup on any failure.
 6. Converges newly-bundled native services (`fleet-victoriametrics` on `:8428` and `fleet-grafana` on `:3000` with provisioned VictoriaMetrics datasource + default dashboards) and `fleet-server.service` (`FLEET_MONITOR_STORE_ADDR`) idempotently using the pinned versions and SHA-256 checksums shared from `install-server.sh`.
-7. Re-renders `/opt/fleet/proxy/Caddyfile` and `/opt/fleet/proxy/authelia/configuration.yml` (plus proxy systemd units) from saved `/etc/fleet-server/install-answers.env` after backing up existing configs, upgrades native Caddy/Authelia binaries or Docker Compose images, reloads/restarts `fleet-proxy`, and runs a health check with automatic rollback on failure — while preserving `/var/lib/fleet-proxy/` (secrets, TLS certs, `users.yml`, `db.sqlite3`), `/var/lib/fleet-server/ca/`, `/var/lib/fleet-victoriametrics/`, and `/var/lib/fleet-grafana/`.
+7. Refreshes `/opt/fleet/proxy/Caddyfile` routes from saved `/etc/fleet-server/install-answers.env` (including `/grafana`), updates proxy systemd units, and migrates only the Redis session portion of existing Authelia/Compose YAML after backing up existing configs, upgrades native Caddy/Authelia binaries or Docker Compose images, reloads/restarts `fleet-proxy`, and runs a health check with automatic rollback on failure — while preserving `/var/lib/fleet-proxy/` (secrets, TLS certs, `users.yml`, `db.sqlite3`), `/var/lib/fleet-server/ca/`, `/var/lib/fleet-victoriametrics/`, and `/var/lib/fleet-grafana/`.
 
-> **Note on switching domain modes:** `upgrade-server.sh` re-renders `/opt/fleet/proxy/Caddyfile` and `/opt/fleet/proxy/authelia/configuration.yml` using the saved `FLEET_DOMAIN_MODE` in `/etc/fleet-server/install-answers.env` (preserving your existing single- or two-domain layout) and does not migrate an existing two-subdomain host to `--single-domain` (or vice versa). To switch layouts on an existing host, update `FLEET_DOMAIN_MODE` (and `FLEET_AUTH_DOMAIN`) in `install-answers.env` and re-run `install-server.sh --single-domain` / `--two-domain` (removing the old internal TLS cert if regenerating SANs for `--tls-mode internal`).
+> **Note on switching domain modes:** `upgrade-server.sh` renders new proxy templates and refreshes Caddy routes using the saved `FLEET_DOMAIN_MODE` in `/etc/fleet-server/install-answers.env` (preserving your existing single- or two-domain layout) and does not migrate an existing two-subdomain host to `--single-domain` (or vice versa). To switch layouts on an existing host, update `FLEET_DOMAIN_MODE` (and `FLEET_AUTH_DOMAIN`) in `install-answers.env`, review/copy the newly rendered Caddy and Authelia `*.example` files into the live configs, and restart the proxy. Reissue the TLS certificate if its SANs change.
+
+
+### Redis session migration and recovery
+
+Fresh installs and repeat installs use Redis database 15 for Authelia sessions in
+both domain modes. Native installs provision OS Redis server/client packages with
+normal package consent, then run a dedicated `fleet-redis.service` as `fleet-proxy`
+using `${FLEET_PROXY_STATE_DIR}/redis/redis.sock`, mode 0700 and TCP port 0. They
+never configure or stop shared host Redis. Package maintainer service actions are guarded while installing Redis, and prior
+vendor enablement/mask/alias links and any original `policy-rc.d` are restored
+on success or failure; see [requirements](REQUIREMENTS.md).
+Docker uses the pinned `redis:7.4.12-alpine` image, with no published Redis port.
+The official image entrypoint owns the Redis data bind as its container user;
+Fleet does not recursively chown Docker state to the native `fleet-proxy` user.
+The proxy state parent remains traversable to sibling container services while
+the Redis directory itself is private.
+
+Session state lives in `${FLEET_PROXY_STATE_DIR}/redis/`, using AOF with an fsync
+every second and RDB snapshots. Graceful proxy/Redis restarts preserve sessions;
+a sudden crash can lose the latest second of writes. Redis starts and answers
+`PING` before Authelia starts (systemd dependency plus startup probe, or Compose
+health dependency). A failed managed or effective native override endpoint check
+aborts install, or triggers upgrade rollback, with a Redis error. There is no
+memory fallback. Moving from memory sessions requires one new login; users, TOTP,
+cookie lifetimes, secrets and certificates stay intact.
+
+Re-running the installer or upgrading migrates the **live** Authelia and Docker
+Compose YAML, retaining other settings and sibling services. Migration supports
+the generated block-mapping YAML style (two-space session children) and simple dependency lists/maps; ambiguous
+flow-style session/dependency mappings, a `session.redis` block differing from
+the exact managed default (including custom endpoint/password/TLS/Sentinel), or
+an operator-owned Compose `redis` service
+fail with an actionable error before replacing either YAML file. Inspect the
+updated `*.example` files when adapting such customization. Re-runs are idempotent.
+Upgrade continues its established Caddy route convergence, so custom Caddy routes
+must be carried into the saved answers/template or reapplied from the backup.
+
+Operator systemd drop-ins, especially
+`/etc/systemd/system/fleet-authelia.service.d/90-session-redis.conf`, are preserved
+byte for byte. An existing `AUTHELIA_SESSION_REDIS_HOST=127.0.0.1`, `PORT=6379`,
+`DATABASE_INDEX=15` override continues taking precedence over generated socket YAML.
+Readiness also probes that effective endpoint; Fleet never snapshots, flushes,
+restores or redirects the shared localhost Redis selected by this override.
+The working override may be removed only by the operator when intentionally
+switching to Fleet's socket store (expect another login after switching stores).
+
+Upgrade honors `--skip-proxy`, package refusal via `--no-install`, and `--force`
+for an already-current version. It preserves parsed upgrade flags, temporary
+staging paths, answers path and self-update cleanup when importing installer
+helpers. Before changing the proxy, it gracefully stops Fleet's proxy/Redis and
+copies Fleet Redis state, config, units and Authelia drop-ins to the private upgrade
+backup. A failure restores prior proxy configs/units and prior running services;
+new Fleet Redis units/config and Docker Redis containers are removed.
+A Redis config/unit restoration error is reported as incomplete rollback while
+independent binary/proxy recovery continues. Live Redis
+data is retained even after rollback; a consistent stopped-state copy remains in
+the backup for operator recovery. Shared Redis and operator drop-ins are untouched.
+Uninstall removes Fleet's Redis unit/config, keeps state by default, and deletes
+it only with `--purge-data`. Shared packages/services and operator drop-ins survive
+both ordinary uninstall and purge.
+
+Run `scripts/test-redis-auth.sh` for isolated staging/command fixtures covering
+install, migration, re-run, backup/rollback, readiness, consent and uninstall.
+These do not prove OS package maintainer behavior or a live systemd upgrade;
+review additionally runs isolated Redis/Caddy/Authelia authentication and restart
+persistence checks. The helper/order fixtures do not execute the top-level
+absolute-path upgrader or prove full rollback integration on a systemd host. The confirmed incident evidence is that Redis DB15 stopped
+repeated logout; the original upstream mechanism and triggering commit remain
+unproven (D-0013).
 
 ## 6. Uninstalling
 

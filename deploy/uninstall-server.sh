@@ -58,6 +58,7 @@ FLEET_SERVICE_UNITS=(
   "fleet-proxy.service"
   "fleet-caddy.service"
   "fleet-authelia.service"
+  "fleet-redis.service"
   "fleet-server.service"
 )
 
@@ -73,7 +74,7 @@ Safety defaults:
   - Always previews a removal summary and requires confirmation (--yes or interactive prompt).
   - Persistent data (/var/lib/fleet-server including ca/ CA private key, /var/lib/fleet-proxy,
     and /var/backups/fleet-server) is KEPT by default unless --purge-data is passed.
-  - Shared OS packages (docker, openssl, nftables, curl, ...) are NEVER uninstalled.
+  - Shared OS packages (redis server/client, docker, openssl, nftables, curl, ...) are NEVER uninstalled.
 
 Options:
   --dry-run                Print every action that would run; delete nothing (recommended first run)
@@ -485,7 +486,7 @@ print_plan_summary() {
   fi
   echo ""
   echo "4. Explicitly untouched:"
-  echo "   - Shared OS packages (docker, openssl, nftables, curl, tar, coreutils, iproute2)"
+  echo "   - Shared OS packages (redis server/client, docker, openssl, nftables, curl, tar, coreutils, iproute2)"
   echo "   - Remote machines running fleet-agent (detach from panel or run fleet-agent on each)"
   echo "========================================================================"
   echo ""
@@ -711,7 +712,7 @@ main() {
   if [ "$DRY_RUN" -eq 1 ]; then
     say "dry-run complete; nothing was modified."
   else
-    say "uninstall complete. Shared OS packages (docker, openssl, nftables, ...) were left untouched."
+    say "uninstall complete. Shared OS packages (redis server/client, docker, openssl, nftables, ...) were left untouched."
   fi
 }
 

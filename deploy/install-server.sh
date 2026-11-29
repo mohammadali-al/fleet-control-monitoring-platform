@@ -54,6 +54,7 @@ set -euo pipefail
 DEFAULT_REPO="mohammadali-al/fleet-control-monitoring-platform"
 CADDY_VERSION="2.10.0"
 AUTHELIA_VERSION="4.39.27"
+REDIS_IMAGE="redis:7.4.12-alpine"
 VICTORIAMETRICS_VERSION="1.157.0"
 VICTORIAMETRICS_SHA256_AMD64="7b31192da6cf805b8b9244a904b022948e8022a067a822c30cb9f94600d0c387"
 VICTORIAMETRICS_SHA256_ARM64="e5368dec72d212dcb2b994345ab872245299000d37197f723123e63a50e573b5"
@@ -177,7 +178,7 @@ while [ "$#" -gt 0 ]; do
     --proxy) need_val "$@"; FLEET_PROXY_MODE="$2"; shift 2 ;;
     --proxy=*) FLEET_PROXY_MODE="${1#--proxy=}"; shift ;;
     -y|--yes) YES_INSTALL=1; UPGRADE_ARGS+=("--yes"); shift ;;
-    --no-install) NO_INSTALL=1; shift ;;
+    --no-install) NO_INSTALL=1; UPGRADE_ARGS+=("--no-install"); shift ;;
     --answers) need_val "$@"; ANSWERS_FILE="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE=1; UPGRADE_ARGS+=("--non-interactive"); shift ;;
     --bin-dir) need_val "$@"; BIN_DIR="$2"; UPGRADE_ARGS+=("--bin-dir" "$2"); shift 2 ;;
@@ -470,16 +471,113 @@ check_port_state() {
   return 1
 }
 
+# Guard package maintainer service actions without stopping/configuring shared
+# Redis. The root argument exists for command fixtures; production always uses /.
+with_redis_package_guard() (
+  local root="$1"
+  shift
+  local policy="$root/usr/sbin/policy-rc.d" units="$root/etc/systemd/system"
+  local guard_dir path relative had_policy=0 ready=0 result=0
+  guard_dir="$(mktemp -d /tmp/fleet-redis-packages.XXXXXX)" || exit 1
+  restore_package_policy() {
+    local exit_status=$?
+    trap - EXIT INT TERM
+    if [ "$ready" -eq 1 ]; then
+      # Remove package-created enablement/aliases, then restore the exact prior
+      # symlinks (including masks). No systemctl start/stop/enable/disable calls.
+      while IFS= read -r -d '' path; do rm -f "$path" || result=1; done < <(find "$units" -type l -name 'redis*.service' -print0)
+      while IFS= read -r -d '' path; do
+        relative="${path#"$guard_dir/links"/}"
+        mkdir -p "$units/$(dirname "$relative")" || result=1
+        cp -a "$path" "$units/$relative" || result=1
+      done < <(find "$guard_dir/links" -type l -name 'redis*.service' -print0)
+    fi
+    if [ "$had_policy" -eq 1 ]; then
+      rm -f "$policy" || result=1
+      mv "$guard_dir/policy-original" "$policy" || result=1
+    elif [ "$ready" -eq 1 ]; then
+      rm -f "$policy" || result=1
+    fi
+    if [ "$result" -eq 0 ]; then
+      rm -rf "$guard_dir"
+    else
+      warn "package policy/Redis enablement recovery incomplete; preserved recovery files at $guard_dir"
+    fi
+    [ "$result" -eq 0 ] || exit 1
+    exit "$exit_status"
+  }
+  trap restore_package_policy EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  mkdir -p "$guard_dir/links" "$(dirname "$policy")" "$units" || exit 1
+  # Record only symlinks; never copy/change distribution or operator unit bodies.
+  while IFS= read -r -d '' path; do
+    relative="${path#"$units"/}"
+    mkdir -p "$guard_dir/links/$(dirname "$relative")" || exit 1
+    cp -a "$path" "$guard_dir/links/$relative" || exit 1
+  done < <(find "$units" -type l -name 'redis*.service' -print0)
+  if [ -e "$policy" ] || [ -L "$policy" ]; then
+    # Preserve even relative symlinks by copying their resolved executable for
+    # delegation, while retaining the original link itself for restoration.
+    cp -L "$policy" "$guard_dir/policy-delegate" || exit 1
+    mv "$policy" "$guard_dir/policy-original" || exit 1
+    had_policy=1
+  fi
+  ready=1
+  cat > "$policy" <<EOF || exit 1
+#!/bin/sh
+for service in "\$@"; do
+  case "\$service" in -*) continue ;; redis*|*/redis*) exit 101 ;; *) break ;; esac
+done
+if [ -x "$guard_dir/policy-delegate" ]; then exec "$guard_dir/policy-delegate" "\$@"; fi
+exit 0
+EOF
+  chmod 0755 "$policy" || exit 1
+  # systemd-aware RPM/Arch hooks also honor offline mode. Debian's SysV/systemd
+  # helpers additionally consult policy-rc.d above. Existing running Redis stays.
+  SYSTEMD_OFFLINE=1 "$@"
+)
+
+run_os_package_install() {
+  local mgr="$1" need_docker="$2"
+  shift 2
+  local pkgs=("$@")
+  case "$mgr" in
+    apt)
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}" || return 1
+      if [ "$need_docker" -eq 1 ] && ! docker compose version >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-v2 2>/dev/null || \
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-plugin 2>/dev/null || \
+          die "Docker Compose v2 plugin could not be installed via apt-get; install docker-compose-plugin/docker-compose-v2 or use --proxy=native"
+      fi
+      ;;
+    dnf) dnf install -y -q "${pkgs[@]}" ;;
+    yum) yum install -y -q "${pkgs[@]}" ;;
+    zypper) zypper --non-interactive install "${pkgs[@]}" ;;
+    pacman) pacman -Sy --noconfirm "${pkgs[@]}" ;;
+  esac
+}
+
 install_os_packages() {
   local need_docker="$1"
   shift
   local missing_cmds=("$@")
-  local mgr pkgs=()
+  local mgr pkgs=() need_redis=0
   mgr="$(detect_pkg_mgr)"
   [ "$mgr" != "unknown" ] || die "cannot auto-install missing dependencies (${missing_cmds[*]}): unsupported package manager"
 
   for c in "${missing_cmds[@]}"; do
     case "$c" in
+      redis-server|redis-cli)
+        need_redis=1
+        case "$mgr" in
+          apt)
+            if [ "$c" = redis-server ]; then pkgs+=("redis-server"); else pkgs+=("redis-tools"); fi
+            ;;
+          *) pkgs+=("redis") ;;
+        esac
+        ;;
       openssl) pkgs+=("openssl") ;;
       nft) pkgs+=("nftables") ;;
       curl) pkgs+=("curl") ;;
@@ -524,21 +622,11 @@ install_os_packages() {
   fi
 
   say "installing OS packages via $mgr: ${pkgs[*]}"
-  case "$mgr" in
-    apt)
-      DEBIAN_FRONTEND=noninteractive apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkgs[@]}"
-      if [ "$need_docker" -eq 1 ] && ! docker compose version >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-v2 2>/dev/null || \
-          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-plugin 2>/dev/null || \
-          die "Docker Compose v2 plugin could not be installed via apt-get; install docker-compose-plugin/docker-compose-v2 or use --proxy=native"
-      fi
-      ;;
-    dnf) dnf install -y -q "${pkgs[@]}" ;;
-    yum) yum install -y -q "${pkgs[@]}" ;;
-    zypper) zypper --non-interactive install "${pkgs[@]}" ;;
-    pacman) pacman -Sy --noconfirm "${pkgs[@]}" ;;
-  esac
+  if [ "$need_redis" -eq 1 ]; then
+    with_redis_package_guard "" run_os_package_install "$mgr" "$need_docker" "${pkgs[@]}" || return 1
+  else
+    run_os_package_install "$mgr" "$need_docker" "${pkgs[@]}" || return 1
+  fi
 
   if [ "$need_docker" -eq 1 ]; then
     systemctl enable --now docker >/dev/null 2>&1 || systemctl start docker
@@ -602,6 +690,12 @@ run_preflight() {
     fi
   done
 
+  if [ "$FLEET_PROXY_MODE" = "native" ]; then
+    for cmd in redis-server redis-cli; do
+      command -v "$cmd" >/dev/null 2>&1 || missing_cmds+=("$cmd")
+    done
+  fi
+
   if [ "$FLEET_PROXY_MODE" = "docker" ]; then
     if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
       need_docker=1
@@ -629,7 +723,9 @@ run_preflight() {
     die "preflight failed due to unrecoverable host requirements"
   fi
 
-  if [ "${#missing_cmds[@]}" -gt 0 ] || [ "$need_docker" -eq 1 ]; then
+  if [ -n "$DESTDIR" ]; then
+    say "staging: skipping host package installation (missing: ${missing_cmds[*]})"
+  elif [ "${#missing_cmds[@]}" -gt 0 ] || [ "$need_docker" -eq 1 ]; then
     if [ "$MODE_CHECK" -eq 1 ] && [ "$YES_INSTALL" -ne 1 ]; then
       echo "preflight: missing OS tools: ${missing_cmds[*]} (docker_needed=$need_docker)" >&2
       die "preflight --check found missing dependencies (re-run without --check or with --yes to install)"
@@ -1256,6 +1352,324 @@ ${FLEET_PANEL_DOMAIN}${port_suffix} {
 EOF
 }
 
+render_session_redis() {
+  local host="redis" port=6379
+  if [ "$FLEET_PROXY_MODE" = "native" ]; then
+    host="${FLEET_PROXY_STATE_DIR}/redis/redis.sock"
+    port=0
+  fi
+  cat <<EOF
+  redis:
+    host: '${host}'
+    port: ${port}
+    database_index: 15
+EOF
+}
+
+render_redis_config() {
+  cat <<EOF
+# Fleet-owned session store; never uses the distribution Redis configuration.
+port 0
+unixsocket "${FLEET_PROXY_STATE_DIR}/redis/redis.sock"
+unixsocketperm 700
+dir "${FLEET_PROXY_STATE_DIR}/redis"
+databases 16
+appendonly yes
+appendfsync everysec
+save 60 1
+daemonize no
+logfile ""
+EOF
+}
+
+render_redis_service() {
+  cat <<EOF
+[Unit]
+Description=Fleet private Redis authentication sessions
+After=local-fs.target
+
+[Service]
+Type=exec
+User=${PROXY_USER}
+Group=${PROXY_USER}
+ExecStart=/usr/bin/env redis-server ${FLEET_PROXY_DIR}/redis.conf
+ExecStartPost=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do [ "\$(timeout 1 redis-cli -s ${FLEET_PROXY_STATE_DIR}/redis/redis.sock -n 15 ping 2>/dev/null)" = PONG ] && exit 0; sleep 1; done; exit 1'
+TimeoutStartSec=15
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=${FLEET_PROXY_STATE_DIR}/redis
+ReadOnlyPaths=${FLEET_PROXY_DIR}/redis.conf
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+render_compose_redis() {
+  cat <<EOF
+  redis: # Fleet-managed session Redis (T-0091)
+    image: ${REDIS_IMAGE}
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--save", "60", "1"]
+    volumes:
+      - ${FLEET_PROXY_STATE_DIR}/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-n", "15", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+EOF
+}
+
+ensure_redis_packages() {
+  [ "$FLEET_PROXY_MODE" = native ] && [ -z "$DESTDIR" ] || return 0
+  local missing=() cmd
+  for cmd in redis-server redis-cli; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    install_os_packages 0 "${missing[@]}" || return 1
+  fi
+  for cmd in redis-server redis-cli; do
+    command -v "$cmd" >/dev/null 2>&1 || { warn "required Redis command unavailable: $cmd"; return 1; }
+  done
+}
+
+prepare_redis_state() {
+  install -d -m 0750 "$DESTDIR$FLEET_PROXY_STATE_DIR" || return 1
+  install -d -m 0700 "$DESTDIR$FLEET_PROXY_STATE_DIR/redis" || return 1
+  if [ "$FLEET_PROXY_MODE" = native ]; then
+    make_tmp_dir
+    render_redis_config > "$TMP_DIR/redis.conf" || return 1
+    put_file 0644 "$TMP_DIR/redis.conf" "$FLEET_PROXY_DIR/redis.conf" || return 1
+    if [ -z "$DESTDIR" ]; then
+      if ! id -u "$PROXY_USER" >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir "$FLEET_PROXY_STATE_DIR" --no-create-home --shell /usr/sbin/nologin "$PROXY_USER" || return 1
+      fi
+      chown "$PROXY_USER:$PROXY_USER" "$FLEET_PROXY_STATE_DIR" || return 1
+      chown -R "$PROXY_USER:$PROXY_USER" "$FLEET_PROXY_STATE_DIR/redis" || return 1
+    fi
+  fi
+  # Docker's official entrypoint owns /data as its redis user. Do not recursively
+  # chown Docker state to fleet-proxy (container and host UIDs differ).
+  return 0
+}
+
+check_proxy_redis() {
+  local reply
+  if [ "$FLEET_PROXY_MODE" = native ]; then
+    reply="$(timeout 5 redis-cli -s "$FLEET_PROXY_STATE_DIR/redis/redis.sock" -n 15 ping 2>/dev/null)" || return 1
+  else
+    reply="$(timeout 5 docker compose -f "$FLEET_PROXY_DIR/compose.yml" exec -T redis redis-cli -n 15 ping 2>/dev/null)" || return 1
+  fi
+  [ "$reply" = PONG ]
+}
+
+check_authelia_redis() {
+  [ "$FLEET_PROXY_MODE" = native ] || return 0
+  local environment item host="${FLEET_PROXY_STATE_DIR}/redis/redis.sock" port=0 database=15
+  local values=()
+  environment="$(systemctl show fleet-authelia.service --property=Environment --value)" || return 1
+  # Read only the endpoint keys, never evaluate shell text or print the environment.
+  read -r -a values <<< "$environment"
+  for item in "${values[@]}"; do
+    item="${item#\"}"; item="${item%\"}"
+    case "$item" in
+      AUTHELIA_SESSION_REDIS_HOST=*) host="${item#*=}" ;;
+      AUTHELIA_SESSION_REDIS_PORT=*) port="${item#*=}" ;;
+      AUTHELIA_SESSION_REDIS_DATABASE_INDEX=*) database="${item#*=}" ;;
+    esac
+  done
+  if [[ "$host" = /* ]]; then
+    [ "$(timeout 5 redis-cli -s "$host" -n "$database" ping 2>/dev/null)" = PONG ]
+  else
+    [ "$port" != 0 ] || port=6379
+    [ "$(timeout 5 redis-cli -h "$host" -p "$port" -n "$database" ping 2>/dev/null)" = PONG ]
+  fi
+}
+
+start_proxy_redis() {
+  if [ "$FLEET_PROXY_MODE" = native ]; then
+    systemctl start fleet-redis.service || return 1
+  else
+    docker compose -f "$FLEET_PROXY_DIR/compose.yml" up -d --wait redis || return 1
+  fi
+  check_proxy_redis && check_authelia_redis
+}
+
+remove_managed_redis_container() {
+  [ "$FLEET_PROXY_MODE" = docker ] && [ "${REDIS_DOCKER_TOUCHED:-0}" -eq 1 ] || return 0
+  local compose="$DESTDIR$FLEET_PROXY_DIR/compose.yml"
+  grep -q '^  redis: # Fleet-managed session Redis (T-0091)$' "$compose" || return 0
+  docker compose -f "$compose" rm -sf redis
+}
+
+# These helpers also accept DESTDIR for isolated backup/rollback fixtures. Only
+# Fleet's own store is copied; a manual localhost Redis override is never touched.
+backup_proxy_redis() {
+  local state="$DESTDIR$FLEET_PROXY_STATE_DIR/redis" unit="$DESTDIR/etc/systemd/system/fleet-redis.service"
+  REDIS_UNIT_EXISTED=0
+  # Consumed by upgrade-server.sh after this shared helper returns.
+  # shellcheck disable=SC2034
+  REDIS_WAS_ACTIVE=0; REDIS_WAS_ENABLED=0
+  REDIS_CONF_EXISTED=0
+  [ ! -f "$unit" ] || REDIS_UNIT_EXISTED=1
+  [ ! -f "$DESTDIR$FLEET_PROXY_DIR/redis.conf" ] || REDIS_CONF_EXISTED=1
+  install -d -m 0700 "$BACKUP_DIR/proxy" "$BACKUP_DIR/systemd" || return 1
+  if [ "$REDIS_UNIT_EXISTED" -eq 1 ]; then
+    cp -a "$unit" "$BACKUP_DIR/systemd/fleet-redis.service" || return 1
+  fi
+  if [ "$REDIS_CONF_EXISTED" -eq 1 ]; then
+    cp -a "$DESTDIR$FLEET_PROXY_DIR/redis.conf" "$BACKUP_DIR/proxy/redis.conf" || return 1
+  fi
+  local dropin="$DESTDIR/etc/systemd/system/fleet-authelia.service.d"
+  [ ! -d "$dropin" ] || cp -a "$dropin" "$BACKUP_DIR/systemd/" || return 1
+  if [ -z "$DESTDIR" ]; then
+    systemctl is-active --quiet fleet-redis.service && REDIS_WAS_ACTIVE=1
+    systemctl is-enabled --quiet fleet-redis.service && REDIS_WAS_ENABLED=1
+    printf 'unit_existed=%s\nactive=%s\nenabled=%s\n' "$REDIS_UNIT_EXISTED" "$REDIS_WAS_ACTIVE" "$REDIS_WAS_ENABLED" > "$BACKUP_DIR/proxy/redis-lifecycle.env" || return 1
+    systemctl stop fleet-proxy.service || return 1
+    if [ "$FLEET_PROXY_MODE" = native ]; then
+      if [ "$REDIS_UNIT_EXISTED" -eq 1 ]; then systemctl stop fleet-redis.service || return 1; fi
+    elif [ -f "$FLEET_PROXY_DIR/compose.yml" ]; then
+      # Old stacks need not contain redis yet.
+      docker compose -f "$FLEET_PROXY_DIR/compose.yml" stop || return 1
+    fi
+  fi
+  # Graceful stop flushes AOF; keep a recovery copy without ever restoring shared Redis.
+  [ ! -d "$state" ] || cp -a "$state" "$BACKUP_DIR/proxy/redis-state" || return 1
+}
+
+restore_proxy_redis() {
+  local unit="$DESTDIR/etc/systemd/system/fleet-redis.service"
+  local failed=0
+  if [ "$REDIS_UNIT_EXISTED" -eq 1 ]; then
+    [ ! -f "$BACKUP_DIR/systemd/fleet-redis.service" ] || cp -a "$BACKUP_DIR/systemd/fleet-redis.service" "$unit" || failed=1
+  else
+    rm -f "$unit" || failed=1
+  fi
+  if [ "$REDIS_CONF_EXISTED" -eq 1 ]; then
+    [ ! -f "$BACKUP_DIR/proxy/redis.conf" ] || cp -a "$BACKUP_DIR/proxy/redis.conf" "$DESTDIR$FLEET_PROXY_DIR/redis.conf" || failed=1
+  else
+    rm -f "$DESTDIR$FLEET_PROXY_DIR/redis.conf" || failed=1
+  fi
+  # Keep the live Redis directory, including any sessions written during a failed
+  # attempt. Reverting YAML/units does not require reverting Redis data format.
+  # The stopped, consistent backup remains available for operator recovery.
+  return "$failed"
+}
+
+restore_systemd_units() {
+  local unit_bak unit_name failed=0
+  for unit_bak in "$BACKUP_DIR/systemd"/*.service; do
+    [ -f "$unit_bak" ] || continue
+    unit_name="$(basename "$unit_bak")"
+    # Redis recovery already ran independently; never retry its failed copy in
+    # the common loop and prevent other unit/service recovery from continuing.
+    [ "$unit_name" != fleet-redis.service ] || continue
+    cp -a "$unit_bak" "$DESTDIR/etc/systemd/system/$unit_name" || failed=1
+  done
+  return "$failed"
+}
+
+# Only migrate the session provider, keeping cookie policy and unrelated custom
+# configuration byte-for-byte. Unsupported YAML fails before replacing live files.
+migrate_proxy_redis() {
+  make_tmp_dir
+  local config="$DESTDIR$FLEET_PROXY_DIR/authelia/configuration.yml"
+  local compose="$DESTDIR$FLEET_PROXY_DIR/compose.yml"
+  render_session_redis > "$TMP_DIR/session-redis.yml" || return 1
+  if [ -f "$config" ]; then
+    # The generated YAML uses two-space session children. Reject other valid
+    # indentation before inserting a sibling: four-space keys would otherwise
+    # become children of the newly inserted redis mapping.
+    awk '
+      /^session:[[:space:]]*(#.*)?$/ { session=1; child=0; next }
+      session && /^[^[:space:]#]/ { session=0 }
+      session && /\t/ { exit 1 }
+      session && /^[[:space:]]*[^[:space:]#]/ && !child {
+        match($0, /^ */); if (RLENGTH != 2) exit 1; child=1
+      }
+    ' "$config" || { warn "unsupported session indentation in $config; use two-space block mapping"; return 1; }
+    # A previous managed default is safe to converge. Other Redis YAML may carry
+    # passwords, TLS or an operator endpoint: refuse rather than silently erase it.
+    awk '
+      /^session:[[:space:]]*(#.*)?$/ { session=1; next }
+      session && /^[^[:space:]#]/ { session=0; redis=0 }
+      session && /^  redis:/ { redis=1 }
+      redis && /^  [^[:space:]#]/ && !/^  redis:/ { redis=0 }
+      redis && !/^[[:space:]]*(#.*)?$/ { print }
+    ' "$config" > "$TMP_DIR/existing-session-redis.yml" || return 1
+    if [ -s "$TMP_DIR/existing-session-redis.yml" ] && ! cmp -s "$TMP_DIR/existing-session-redis.yml" "$TMP_DIR/session-redis.yml"; then
+      warn "custom session.redis configuration in $config; preserving live YAML. Review the managed .example and migrate your custom store explicitly before retrying"
+      return 1
+    fi
+    cp -p "$config" "$TMP_DIR/authelia-redis.yml" || return 1
+    awk -v block="$TMP_DIR/session-redis.yml" '
+      function redis( line) { while ((getline line < block) > 0) print line; close(block) }
+      /^session:[[:space:]]*(#.*)?$/ { if (seen++) exit 1; session=1; print; redis(); next }
+      /^session:/ { exit 1 }
+      session && /^[^[:space:]#]/ { session=0; skip=0 }
+      session && /^  redis:/ { skip=1; next }
+      skip && /^  [^[:space:]#]/ { skip=0 }
+      !skip { print }
+      END { if (!seen) exit 1 }
+    ' "$config" > "$TMP_DIR/authelia-redis.yml" || { warn "cannot migrate session YAML in $config; use block-style session mapping"; return 1; }
+  fi
+  if [ "$FLEET_PROXY_MODE" = docker ] && [ -f "$compose" ]; then
+    render_compose_redis > "$TMP_DIR/compose-redis-service.yml" || return 1
+    cp -p "$compose" "$TMP_DIR/compose-redis.yml" || return 1
+    awk -v block="$TMP_DIR/compose-redis-service.yml" '
+      function redis( line) { while ((getline line < block) > 0) print line; close(block) }
+      function dependency() { print "      redis:"; print "        condition: service_healthy" }
+      function endauth() { if (auth && !deps) { print "    depends_on:"; dependency() } }
+      /^services:[[:space:]]*(#.*)?$/ { if (services++) exit 1; print; redis(); next }
+      services && !firstservice && /^[[:space:]]*[^[:space:]#]/ {
+        match($0, /^ */); if (RLENGTH != 2) exit 1; firstservice=1
+      }
+      /^  redis:/ { if ($0 !~ /# Fleet-managed session Redis/) exit 1; skip=1; next }
+      skip && /^(  [^[:space:]#]|[^[:space:]#])/ { skip=0 }
+      skip { next }
+      /^(  [^[:space:]#]|[^[:space:]#])/ { endauth(); auth=0; indeps=0; inredis=0 }
+      auth && !authchild && /^[[:space:]]*[^[:space:]#]/ {
+        match($0, /^ */); if (RLENGTH != 4) exit 1; authchild=1
+      }
+      /^  authelia:[[:space:]]*(#.*)?$/ { auth=1; found++; deps=0; authchild=0 }
+      auth && /^    depends_on:[[:space:]]*(#.*)?$/ { deps=1; indeps=1; depchild=0; print; dependency(); next }
+      auth && /^    depends_on:/ { exit 1 }
+      indeps && /^    [^[:space:]#]/ { indeps=0; inredis=0 }
+      indeps && !depchild && /^[[:space:]]*[^[:space:]#]/ {
+        match($0, /^ */); if (RLENGTH != 6) exit 1; depchild=1
+      }
+      indeps && /^      redis:/ { inredis=1; next }
+      indeps && /^      [^[:space:]#]/ { inredis=0 }
+      indeps && /^      - [a-zA-Z0-9_-]+[[:space:]]*$/ {
+        if ($2 != "redis") { print "      " $2 ":"; print "        condition: service_started" }; next
+      }
+      indeps && /^      [a-zA-Z0-9_-]+:/ { print; next }
+      indeps && /-/ { exit 1 }
+      inredis { next }
+      { print }
+      END { endauth(); if (services != 1 || found != 1) exit 1 }
+    ' "$compose" > "$TMP_DIR/compose-redis.yml" || { warn "cannot migrate Compose YAML in $compose; use block mappings and reserve redis for Fleet"; return 1; }
+  fi
+  # Commit both candidates only after both transformations succeeded.
+  if [ -f "$config" ] && ! cmp -s "$config" "$TMP_DIR/authelia-redis.yml"; then
+    cp -p "$TMP_DIR/authelia-redis.yml" "$config" || return 1
+    CHANGED=1
+  fi
+  if [ "$FLEET_PROXY_MODE" = docker ] && [ -f "$compose" ] && ! cmp -s "$compose" "$TMP_DIR/compose-redis.yml"; then
+    cp -p "$TMP_DIR/compose-redis.yml" "$compose" || return 1
+    CHANGED=1
+  fi
+}
+
 render_authelia_config() {
   local data_prefix="/data"
   local bind_host=""
@@ -1308,6 +1722,7 @@ session:
   name: 'fleet_session'
   expiration: '8h'
   inactivity: '1h'
+$(render_session_redis)
   cookies:
     - domain: '${FLEET_PANEL_DOMAIN}'
       authelia_url: '${authelia_url}'
@@ -1338,8 +1753,12 @@ render_compose_yml() {
 name: fleet-proxy
 
 services:
+$(render_compose_redis)
   authelia:
     image: authelia/authelia:${AUTHELIA_VERSION}
+    depends_on:
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     ports:
       - "127.0.0.1:${FLEET_AUTH_PORT}:${FLEET_AUTH_PORT}"
@@ -1638,11 +2057,14 @@ WantedBy=multi-user.target
 EOF
     chmod 0644 "$DESTDIR/etc/systemd/system/fleet-proxy.service"
   else
+    render_redis_service > "$DESTDIR/etc/systemd/system/fleet-redis.service"
+    chmod 0644 "$DESTDIR/etc/systemd/system/fleet-redis.service"
     cat >"$DESTDIR/etc/systemd/system/fleet-authelia.service" <<EOF
 [Unit]
 Description=Authelia forward-auth portal for Fleet
 PartOf=fleet-proxy.service
-After=network-online.target
+Requires=fleet-redis.service
+After=network-online.target fleet-redis.service
 Wants=network-online.target
 
 [Service]
@@ -1658,7 +2080,7 @@ RestartSec=3
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${FLEET_PROXY_STATE_DIR}/authelia
+ReadWritePaths=${FLEET_PROXY_STATE_DIR}/authelia ${FLEET_PROXY_STATE_DIR}/redis
 ReadOnlyPaths=${FLEET_PROXY_DIR} ${FLEET_PROXY_STATE_DIR}/secrets
 
 [Install]
@@ -1697,8 +2119,8 @@ EOF
     cat >"$DESTDIR/etc/systemd/system/fleet-proxy.service" <<EOF
 [Unit]
 Description=Fleet Auth Proxy (native Caddy + Authelia)
-Requires=fleet-authelia.service fleet-caddy.service
-After=fleet-authelia.service fleet-caddy.service fleet-server.service fleet-grafana.service
+Requires=fleet-redis.service fleet-authelia.service fleet-caddy.service
+After=fleet-redis.service fleet-authelia.service fleet-caddy.service fleet-server.service fleet-grafana.service
 
 [Service]
 Type=oneshot
@@ -1987,6 +2409,8 @@ if [ "$FLEET_PROXY_MODE" = "docker" ]; then
   fi
 fi
 
+migrate_proxy_redis || die "Redis configuration migration failed; live YAML was preserved"
+prepare_redis_state
 generate_proxy_secrets_and_certs
 generate_authelia_users
 render_proxy_systemd_units
@@ -2086,7 +2510,9 @@ systemctl enable fleet-proxy.service >/dev/null 2>&1
 if [ "$FLEET_PROXY_MODE" = "native" ]; then
   systemctl enable fleet-authelia.service fleet-caddy.service >/dev/null 2>&1
 fi
+start_proxy_redis || die "Fleet Redis unavailable; check journalctl -u fleet-redis (or docker compose logs redis)"
 systemctl restart fleet-proxy.service
+check_proxy_redis && check_authelia_redis || die "Fleet Redis readiness check failed after proxy restart"
 
 port_hint=""
 if [ "$FLEET_PANEL_PORT" != "443" ]; then
