@@ -89,10 +89,13 @@ func TestHTTPSProbeTLSInfo(t *testing.T) {
 		t.Errorf("TLS info = %+v", res.TLS)
 	}
 
-	// Untrusted cert (default roots): a failed result, not a success.
-	bad := NewHTTP().Probe(context.Background(), Target{Type: TypeHTTP, Address: srv.URL}, 2*time.Second)
-	if bad.OK {
-		t.Errorf("untrusted certificate probe should fail: %+v", bad)
+	// Untrusted cert (default roots): availability probe still succeeds and captures TLS info.
+	untrusted := NewHTTP().Probe(context.Background(), Target{Type: TypeHTTP, Address: srv.URL}, 2*time.Second)
+	if !untrusted.OK || untrusted.Status != 200 || untrusted.Error != "" {
+		t.Errorf("untrusted certificate probe should succeed: %+v", untrusted)
+	}
+	if untrusted.TLS == nil || untrusted.TLS.Subject == "" {
+		t.Errorf("untrusted certificate probe missing TLS info: %+v", untrusted.TLS)
 	}
 }
 

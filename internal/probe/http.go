@@ -15,7 +15,9 @@ import (
 // OK when the server answered with a status below 400. Redirects are not
 // followed: the monitor reports what the target itself answers.
 type HTTP struct {
-	// TLSConfig, if set, is used for HTTPS (tests use it to trust a test CA).
+	// TLSConfig, if set, provides base TLS settings for HTTPS probes;
+	// certificate verification is always skipped so availability probes
+	// succeed against self-signed, unknown-CA, or expired certificates.
 	TLSConfig *tls.Config
 }
 
@@ -36,8 +38,13 @@ func (p *HTTP) Probe(ctx context.Context, t Target, timeout time.Duration) Resul
 		res.Error = "invalid http target address " + t.Address
 		return res
 	}
+	tlsCfg := p.TLSConfig.Clone()
+	if tlsCfg == nil {
+		tlsCfg = &tls.Config{}
+	}
+	tlsCfg.InsecureSkipVerify = true
 	tr := &http.Transport{
-		TLSClientConfig:   p.TLSConfig.Clone(),
+		TLSClientConfig:   tlsCfg,
 		DisableKeepAlives: true,
 		Proxy:             nil,
 	}
