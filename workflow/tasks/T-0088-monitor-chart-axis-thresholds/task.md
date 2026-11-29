@@ -1,7 +1,7 @@
 ---
 id: T-0088
 title: monitor-chart-axis-thresholds
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/lib/monitorChart.js, web/src/components/MonitorChart.jsx, web/src/pages/MonitorPage.jsx,
           web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
