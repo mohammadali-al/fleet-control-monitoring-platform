@@ -11,7 +11,7 @@ import {
   formatStepLabel,
   useMonitorHistory,
 } from '../hooks/useMonitorHistory';
-import { PLOT_INSET_L, PLOT_INSET_R, agentIndexMap, buildDatasets } from '../lib/monitorChart';
+import { PLOT_INSET_L, PLOT_INSET_R, agentIndexMap, buildDatasets, liveYSuggestedMax } from '../lib/monitorChart';
 import { useTheme } from '../lib/theme';
 import { usePageTitle } from '../lib/title';
 
@@ -450,7 +450,7 @@ export function MonitorPage() {
       target: x.s.target,
       points: x.pts.map((p) => ({ x: p.t, y: p.ms, ok: p.ok, status: p.status, error: p.error })),
     }));
-    const built = buildDatasets(chartSeries, { hiddenAgents, hiddenProbes, agentIdx, palette });
+    const built = buildDatasets(chartSeries, { hiddenAgents, hiddenProbes, agentIdx, palette, thresholds: true });
     const rawMaxMs = mss.reduce((m, v) => Math.max(m, v), 10);
     const legendAgents = Object.keys(agentIdx)
       .sort()
@@ -604,7 +604,7 @@ export function MonitorPage() {
         built.lineCount === 1 ? '' : 's'
       }`,
       datasets: built.datasets,
-      ySuggestedMax: Math.max(10, rawMaxMs * 1.15),
+      ySuggestedMax: liveYSuggestedMax(rawMaxMs),
       xMin: from,
       xMax: now,
       legendAgents,
@@ -990,7 +990,13 @@ export function MonitorPage() {
       ...((liveSnapshot.job && liveSnapshot.job.agents) || []),
       ...history.series.map((x) => x.agent),
     ]);
-    const histBuilt = buildDatasets(chartSeries, { hiddenAgents, hiddenProbes, agentIdx: histAgentIdx, palette });
+    const histBuilt = buildDatasets(chartSeries, {
+      hiddenAgents,
+      hiddenProbes,
+      agentIdx: histAgentIdx,
+      palette,
+      thresholds: history.metric === 'latency_ms',
+    });
     const legendAgents = Object.keys(histAgentIdx)
       .sort()
       .map((id) => ({ id, idx: histAgentIdx[id], hasData: chartSeries.some((x) => x.agent === id) }));
@@ -1079,6 +1085,7 @@ export function MonitorPage() {
       yUnit,
       ySuggestedMax: history.metric === 'ok' || history.metric === 'loss' ? 100 : Math.max(10, rawMax * 1.15),
       yMax: history.metric === 'ok' || history.metric === 'loss' ? 102 : null,
+      thresholds: history.metric === 'latency_ms',
       legendAgents,
       legendProbes,
       segments,
@@ -1392,6 +1399,7 @@ export function MonitorPage() {
                   </span>
                 </div>
                 <ChartLegend
+                  thresholds
                   agents={liveView.legendAgents}
                   probes={liveView.legendProbes}
                   hiddenAgents={hiddenAgents}
@@ -1412,6 +1420,7 @@ export function MonitorPage() {
                   yTitle="Response time (ms)"
                   yFormat={fmtYMs}
                   ySuggestedMax={liveView.ySuggestedMax}
+                  thresholds
                   fmt={liveFmt}
                   onTip={onChartTip}
                   label="Response time chart: one line per monitor agent and probe type"
@@ -1858,6 +1867,7 @@ export function MonitorPage() {
                   </span>
                 </div>
                 <ChartLegend
+                  thresholds={historyView.thresholds}
                   agents={historyView.legendAgents}
                   probes={historyView.legendProbes}
                   hiddenAgents={hiddenAgents}
@@ -1892,6 +1902,7 @@ export function MonitorPage() {
                   yFormat={histYFormat}
                   ySuggestedMax={historyView.ySuggestedMax}
                   yMax={historyView.yMax}
+                  thresholds={historyView.thresholds}
                   fmt={histFmt}
                   onTip={onChartTip}
                   label="Historical monitor chart: one line per monitor agent and probe type"

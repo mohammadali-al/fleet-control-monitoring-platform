@@ -561,10 +561,16 @@ details[open] > summary > .icon { transform: rotate(180deg); }
 :root {
   --agent-1: #22d3ee; --agent-2: #34d399; --agent-3: #60a5fa; --agent-4: #a78bfa;
   --agent-5: #f472b6; --agent-6: #a3e635; --agent-7: #2dd4bf; --agent-8: #f4f4f0;
+  /* Response-time thresholds (<=1 s, 1-2 s, 2-3 s, >3 s): dot fill, background zones, legend key.
+     Deliberately NOT aliases of --warn / --danger (reserved for the non-2xx and failed markers). */
+  --rt-1: #3fb950; --rt-2: #f3d34f; --rt-3: #ef8b3c; --rt-4: #d6453d;
+  --rt-zone-alpha: 0.10;
 }
 :root[data-theme="light"] {
   --agent-1: #0e7490; --agent-2: #047857; --agent-3: #1d4ed8; --agent-4: #6d28d9;
   --agent-5: #be185d; --agent-6: #4d7c0f; --agent-7: #0f766e; --agent-8: #292524;
+  --rt-1: #1a7f37; --rt-2: #b8860b; --rt-3: #c2570c; --rt-4: #a3231f;
+  --rt-zone-alpha: 0.12;
 }
 .mchart-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--sp-2) var(--sp-4); margin-bottom: var(--sp-2); }
 .mchart-head__cap { display: flex; flex-direction: column; gap: 0.15rem; min-width: 0; }
@@ -584,4 +590,6 @@ details[open] > summary > .icon { transform: rotate(180deg); }
 .mchart-mark b { font-size: var(--fs-sm); line-height: 1; }
 .mchart-mark--fail b { color: var(--danger); }
 .mchart-mark--warn b { color: var(--warn); }
+.mchart-rt { display: inline-flex; align-items: center; gap: 0.3rem; }
+.mchart-rt__dot { width: 0.7rem; height: 0.7rem; flex: none; border-radius: 50%; }
 .mchart-note { margin: var(--sp-1) 0 0; font-size: var(--fs-xs); color: var(--text-muted); }
