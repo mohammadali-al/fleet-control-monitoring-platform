@@ -21,9 +21,6 @@ import (
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/probe"
 )
 
-// Assignment limits: one monitor agent runs one job of up to 10 targets.
-const MaxTargetsPerAgent = 10
-
 // JobsFileName is the jobs file inside <DataDir>/monitor/ (D-0006).
 const JobsFileName = "jobs.json"
 
@@ -42,10 +39,33 @@ var (
 	ErrBadDNSServer    = errors.New("monitor: invalid dns server (want host or host:port)")
 	ErrDuplicate       = errors.New("monitor: a job for this (ip, origin) already exists")
 	ErrNotFound        = errors.New("monitor: no such job")
-	ErrNoCapacity      = errors.New("monitor: job exceeds the maximum of 10 targets per monitor agent")
 	ErrNoMonitorAgent  = errors.New("monitor: no monitor agents available")
-	ErrAgentBusy       = errors.New("monitor: that monitor agent already runs a job")
+	// ErrMonitorActive is returned by Create while any monitor job exists: only
+	// one monitor job may be active system-wide (mirrors the single active-test
+	// lock). Use errors.As with *ActiveJobError to learn which job holds it.
+	ErrMonitorActive = errors.New("monitor: a monitor job is already active")
+
+	// Deprecated: no longer returned. Kept declared because internal/panel
+	// still maps them to HTTP 409; the single-job lock replaced both.
+	ErrNoCapacity = errors.New("monitor: job exceeds the maximum number of targets")
+	ErrAgentBusy  = errors.New("monitor: that monitor agent already runs a job")
 )
+
+// ActiveJobError reports that Create was refused because another job holds the
+// system-wide single-active-job lock. It unwraps to ErrMonitorActive.
+type ActiveJobError struct {
+	Active Job
+}
+
+func (e *ActiveJobError) Error() string {
+	label := e.Active.Origin
+	if label == "" {
+		label = e.Active.IP
+	}
+	return fmt.Sprintf("%s: %s (%s); delete it before creating another", ErrMonitorActive, e.Active.ID, label)
+}
+
+func (e *ActiveJobError) Unwrap() error { return ErrMonitorActive }
 
 // Spec is what a caller supplies to create a job.
 type Spec struct {
@@ -167,9 +187,13 @@ type Job struct {
 	// DNSServer is the optional DNS resolver (host:port).
 	DNSServer string `json:"dns_server,omitempty"`
 	// HistoryKey is the unique (ip, origin) history this job feeds.
-	HistoryKey string           `json:"history_key"`
-	Targets    []AssignedTarget `json:"targets"`
-	CreatedAt  time.Time        `json:"created_at"`
+	HistoryKey string `json:"history_key"`
+	// Agents are the monitor agents that run this job, in selection order. Each
+	// probes the same single target with the same probe types.
+	Agents []string `json:"agents"`
+	// Targets is the (agent x target) expansion: every target once per agent.
+	Targets   []AssignedTarget `json:"targets"`
+	CreatedAt time.Time        `json:"created_at"`
 }
 
 // HistoryKey is the platform-wide unique history identity of (ip, origin).
@@ -254,6 +278,9 @@ func OpenJobs(dataDir string) (*Jobs, error) {
 			return nil, fmt.Errorf("monitor: %s: jobs %q and %q share (ip, origin) %q", j.path(), other, job.ID, job.HistoryKey)
 		}
 		keys[job.HistoryKey] = job.ID
+		if len(job.Agents) == 0 {
+			job.Agents = agentsOf(job.Targets)
+		}
 		j.byID[job.ID] = &job
 	}
 	j.seq = max(f.NextSeq, 1)
@@ -270,12 +297,12 @@ func OpenJobs(dataDir string) (*Jobs, error) {
 func (j *Jobs) Dir() string  { return j.dir }
 func (j *Jobs) path() string { return filepath.Join(j.dir, JobsFileName) }
 
-// Create makes a job from spec and assigns all of its targets to agentID
-// (one job per monitor agent, up to MaxTargetsPerAgent targets). It fails,
-// changing nothing, if ip is missing or invalid, the origin or a path is
-// malformed, a job for the same (ip, origin) exists, agentID is empty or
-// already hosts a job, or the job requires more than MaxTargetsPerAgent targets.
-func (j *Jobs) Create(spec Spec, agentID string) (Job, error) {
+// Create makes a job from spec and assigns its targets to every agent in
+// agentIDs: each agent independently probes the same single target. Only one
+// job may exist at a time (system-wide). It fails, changing nothing, if ip is
+// missing or invalid, the origin or a path is malformed, agentIDs is empty, or
+// a job already exists (*ActiveJobError, which unwraps to ErrMonitorActive).
+func (j *Jobs) Create(spec Spec, agentIDs []string) (Job, error) {
 	ip := strings.TrimSpace(spec.IP)
 	if ip == "" {
 		return Job{}, ErrIPRequired
@@ -321,26 +348,26 @@ func (j *Jobs) Create(spec Spec, agentID string) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
-	agentID = strings.TrimSpace(agentID)
-	if agentID == "" {
+	var agents []string
+	for _, a := range agentIDs {
+		if a = strings.TrimSpace(a); a != "" && !slices.Contains(agents, a) {
+			agents = append(agents, a)
+		}
+	}
+	if len(agents) == 0 {
 		return Job{}, ErrNoMonitorAgent
 	}
 
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if active, ok := j.activeLocked(); ok {
+		return Job{}, &ActiveJobError{Active: *cloneJob(&active)}
+	}
 	keyOrigin := origin
 	if keyOrigin == "" && dnsName != "" {
 		keyOrigin = "dns://" + dnsName
 	}
 	key := HistoryKey(ip, keyOrigin)
-	for _, other := range j.byID {
-		if other.HistoryKey == key {
-			return Job{}, fmt.Errorf("%w: %s (job %s)", ErrDuplicate, key, other.ID)
-		}
-	}
-	if otherID, busy := j.agentJobLocked(agentID); busy {
-		return Job{}, fmt.Errorf("%w (job %s)", ErrAgentBusy, otherID)
-	}
 	job := Job{
 		ID:         fmt.Sprintf("mj-%04d", j.seq),
 		IP:         ip,
@@ -350,14 +377,14 @@ func (j *Jobs) Create(spec Spec, agentID string) (Job, error) {
 		DNSName:    dnsName,
 		DNSServer:  dnsServer,
 		HistoryKey: key,
+		Agents:     agents,
 		CreatedAt:  j.now().UTC(),
 	}
 	targets := initialTargets(job)
-	if len(targets) > MaxTargetsPerAgent {
-		return Job{}, fmt.Errorf("%w: job needs %d targets (max %d)", ErrNoCapacity, len(targets), MaxTargetsPerAgent)
-	}
-	for _, t := range targets {
-		job.Targets = append(job.Targets, AssignedTarget{Agent: agentID, Target: t})
+	for _, a := range agents {
+		for _, t := range targets {
+			job.Targets = append(job.Targets, AssignedTarget{Agent: a, Target: t})
+		}
 	}
 	stored := job
 	if err := j.commitLocked(func() {
@@ -371,7 +398,7 @@ func (j *Jobs) Create(spec Spec, agentID string) (Job, error) {
 }
 
 // AddPath adds another path of the job's origin (several paths of one origin
-// are allowed under the one job) on the job's bound monitor agent.
+// are allowed under the one job) on every monitor agent of the job.
 func (j *Jobs) AddPath(id, path string) (Job, error) {
 	path, err := normalizePath(path)
 	if err != nil {
@@ -389,25 +416,20 @@ func (j *Jobs) AddPath(id, path string) (Job, error) {
 	if slices.Contains(job.Paths, path) {
 		return *cloneJob(job), nil
 	}
-	agent := ""
-	for _, at := range job.Targets {
-		if at.Agent != "" {
-			agent = at.Agent
-			break
-		}
+	agents := job.Agents
+	if len(agents) == 0 {
+		agents = agentsOf(job.Targets)
 	}
-	if agent == "" {
+	if len(agents) == 0 {
 		return Job{}, ErrNoMonitorAgent
-	}
-	load := j.loadLocked()
-	if load[agent] >= MaxTargetsPerAgent {
-		return Job{}, fmt.Errorf("%w: agent %s already has %d targets (max %d)", ErrNoCapacity, agent, load[agent], MaxTargetsPerAgent)
 	}
 	t := httpTarget(*job, len(job.Paths), path)
 	now := j.now().UTC()
 	if err := j.commitLocked(func() {
 		job.Paths = append(job.Paths, path)
-		job.Targets = append(job.Targets, AssignedTarget{Agent: agent, Target: t})
+		for _, a := range agents {
+			job.Targets = append(job.Targets, AssignedTarget{Agent: a, Target: t})
+		}
 		j.histories[job.HistoryKey] = append(j.histories[job.HistoryKey], Event{Time: now, Kind: "path-added", Job: job.ID, Detail: path})
 	}); err != nil {
 		return Job{}, err
@@ -429,6 +451,31 @@ func (j *Jobs) Delete(id string) error {
 		delete(j.byID, id)
 		j.histories[job.HistoryKey] = append(j.histories[job.HistoryKey], Event{Time: now, Kind: "deleted", Job: id})
 	})
+}
+
+// Active returns the job holding the single-active-job lock (the lowest id),
+// if any job exists.
+func (j *Jobs) Active() (Job, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	job, ok := j.activeLocked()
+	if !ok {
+		return Job{}, false
+	}
+	return *cloneJob(&job), true
+}
+
+func (j *Jobs) activeLocked() (Job, bool) {
+	var best *Job
+	for _, job := range j.byID {
+		if best == nil || job.ID < best.ID {
+			best = job
+		}
+	}
+	if best == nil {
+		return Job{}, false
+	}
+	return *best, true
 }
 
 // Get returns a copy of the job.
@@ -537,13 +584,22 @@ func (j *Jobs) SetTargetInterval(jobID, targetID string, interval time.Duration)
 	if !ok {
 		return ErrNotFound
 	}
+	var idx []int
 	for i := range job.Targets {
 		if job.Targets[i].Target.ID == targetID {
-			ms := int(interval / time.Millisecond)
-			return j.commitLocked(func() { job.Targets[i].Target.IntervalMS = ms })
+			idx = append(idx, i)
 		}
 	}
-	return ErrNotFound
+	if len(idx) == 0 {
+		return ErrNotFound
+	}
+	ms := int(interval / time.Millisecond)
+	// The same target id exists once per agent: update every copy.
+	return j.commitLocked(func() {
+		for _, i := range idx {
+			job.Targets[i].Target.IntervalMS = ms
+		}
+	})
 }
 
 // ConfigFor builds the probe.Config to push to one monitor agent: the global
@@ -582,16 +638,15 @@ func (j *Jobs) loadLocked() map[string]int {
 	return load
 }
 
-// agentJobLocked returns the ID of the job currently assigned to agent, if any.
-func (j *Jobs) agentJobLocked(agent string) (string, bool) {
-	for id, job := range j.byID {
-		for _, at := range job.Targets {
-			if at.Agent == agent {
-				return id, true
-			}
+// agentsOf lists the distinct agents of an expanded target list, in order.
+func agentsOf(ts []AssignedTarget) []string {
+	var out []string
+	for _, at := range ts {
+		if at.Agent != "" && !slices.Contains(out, at.Agent) {
+			out = append(out, at.Agent)
 		}
 	}
-	return "", false
+	return out
 }
 
 // initialTargets derives the probe targets of a new job. When ProbeTypes is
@@ -719,6 +774,7 @@ func cloneJob(job *Job) *Job {
 	c := *job
 	c.Paths = slices.Clone(job.Paths)
 	c.ProbeTypes = slices.Clone(job.ProbeTypes)
+	c.Agents = slices.Clone(job.Agents)
 	c.Targets = slices.Clone(job.Targets)
 	return &c
 }

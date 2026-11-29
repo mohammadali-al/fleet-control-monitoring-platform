@@ -139,6 +139,10 @@ export function useMonitorHistory({ enabled = false } = {}) {
 
   const [series, setSeries] = useState([]);
   const [okSeries, setOkSeries] = useState([]);
+  // Marker sources (latency view only): min-over-step availability and max-over-step HTTP status,
+  // so a failure or non-2xx between two coarse steps is not missed.
+  const [failSeries, setFailSeries] = useState([]);
+  const [statusSeries, setStatusSeries] = useState([]);
   const [stepSec, setStepSec] = useState(() => stepSecForRange(range.fromMs, range.toMs));
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -173,9 +177,10 @@ export function useMonitorHistory({ enabled = false } = {}) {
     const seq = ++reqSeqRef.current;
 
     const plannedStep = stepSecForRange(range.fromMs, range.toMs);
-    const buildParams = (mName) => {
+    const buildParams = (mName, agg) => {
       const p = new URLSearchParams();
       p.set('metric', mName);
+      if (agg && plannedStep > 0) p.set('agg', agg);
       p.set('from', new Date(range.fromMs).toISOString());
       p.set('to', new Date(range.toMs).toISOString());
       if (plannedStep > 0) {
@@ -193,6 +198,12 @@ export function useMonitorHistory({ enabled = false } = {}) {
     if (metric !== 'ok') {
       reqs.push(fetchHistoryJSON(buildParams('ok'), ctrl.signal));
     }
+    const wantMarks = metric === 'latency_ms';
+    const failIdx = wantMarks && plannedStep > 0 ? reqs.push(fetchHistoryJSON(buildParams('ok', 'min'), ctrl.signal)) - 1 : -1;
+    const statusIdx =
+      wantMarks && (probeType === '' || probeType === 'http')
+        ? reqs.push(fetchHistoryJSON(buildParams('status', 'max'), ctrl.signal)) - 1
+        : -1;
 
     Promise.all(reqs)
       .then((results) => {
@@ -207,6 +218,8 @@ export function useMonitorHistory({ enabled = false } = {}) {
           setError('');
           setSeries([]);
           setOkSeries([]);
+          setFailSeries([]);
+          setStatusSeries([]);
           setStepSec(plannedStep);
           return;
         }
@@ -228,6 +241,10 @@ export function useMonitorHistory({ enabled = false } = {}) {
         } else {
           setOkSeries([]);
         }
+        const failRes = failIdx >= 0 ? results[failIdx] : okRes;
+        setFailSeries(wantMarks && failRes && failRes.ok ? normalizeSeries(failRes.data.series) : []);
+        const stRes = statusIdx >= 0 ? results[statusIdx] : null;
+        setStatusSeries(stRes && stRes.ok ? normalizeSeries(stRes.data.series) : []);
       })
       .catch((err) => {
         if (!mountedRef.current || ctrl.signal.aborted || err?.name === 'AbortError' || seq !== reqSeqRef.current) {
@@ -375,6 +392,8 @@ export function useMonitorHistory({ enabled = false } = {}) {
     isZoomed,
     series,
     okSeries,
+    failSeries,
+    statusSeries,
     loading,
     loaded,
     noStore,

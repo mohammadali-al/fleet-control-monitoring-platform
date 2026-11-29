@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { ChartLegend, MonitorChart, useChartPalette } from '../components/MonitorChart';
 import { StatusAlert } from '../components/StatusAlert';
 import { useMachines } from '../hooks/useMachines';
 import { useMonitor } from '../hooks/useMonitor';
@@ -10,10 +11,10 @@ import {
   formatStepLabel,
   useMonitorHistory,
 } from '../hooks/useMonitorHistory';
+import { PLOT_INSET_L, PLOT_INSET_R, agentIndexMap, buildDatasets } from '../lib/monitorChart';
 import { useTheme } from '../lib/theme';
 import { usePageTitle } from '../lib/title';
 
-const DASH_ARRAYS = ['', '6 3', '2 3', '8 3 2 3', '1 4'];
 const GRAFANA_DASHBOARDS = [
   { uid: 'fleet-overview', slug: 'fleet-monitor-overview', label: 'Fleet Monitor — Overview' },
   { uid: 'fleet-agents', slug: 'fleet-monitor-per-agent-breakdown', label: 'Fleet Monitor — Per-Agent Breakdown' },
@@ -55,6 +56,20 @@ function fmtHistMetric(metric, v) {
 
 function pad2(n) {
   return n < 10 ? `0${n}` : String(n);
+}
+
+function fmtClock(ms) {
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function fmtClockMs(ms) {
+  const d = new Date(ms);
+  return `${fmtClock(ms)}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+}
+
+function fmtYMs(v) {
+  return `${Number.isInteger(v) ? v : v.toFixed(1)} ms`;
 }
 
 function fmtHistAxis(ms, spanMs) {
@@ -204,12 +219,6 @@ function buildSemanticSegments(fromMs, toMs, zoomLevel, metric, primarySeries, o
   });
 }
 
-function groupOf(view, s, targets) {
-  if (view === 'machine') return s.agent;
-  if (view === 'target') return s.target + (targets[s.target] ? ` (${targets[s.target]})` : '');
-  return 'All monitors';
-}
-
 function HoverTip({ tip }) {
   const ref = useRef(null);
   const [pos, setPos] = useState({ left: 8, top: 8 });
@@ -248,6 +257,9 @@ export function MonitorPage() {
   usePageTitle('Monitor data');
 
   const { theme } = useTheme();
+  const palette = useChartPalette();
+  const liveChartRef = useRef(null);
+  const histChartRef = useRef(null);
   const { summary: machinesSummary } = useMachines();
   const {
     win,
@@ -279,13 +291,31 @@ export function MonitorPage() {
 
   // History semantic-zoom state
   const history = useMonitorHistory({ enabled: activeTab === 'history' });
-  const [histGroupMode, setHistGroupMode] = useState('auto'); // 'auto' | 'merged' | 'target' | 'series'
   const [brush, setBrush] = useState(null); // { anchorFrac, curFrac }
   const histPlotRef = useRef(null);
   const wheelAccRef = useRef({ timer: 0, factor: 1, centerFrac: 0.5 });
 
-  // Live chart filters
-  const [view, setView] = useState('merged'); // 'merged' | 'machine' | 'target'
+  // Chart filters (legend toggles). Shared by Live and History: an agent or probe type hidden
+  // in one chart stays hidden in the other.
+  const [hiddenAgents, setHiddenAgents] = useState(() => new Set());
+  const [hiddenProbes, setHiddenProbes] = useState(() => new Set());
+  const toggleAgent = useCallback((id) => {
+    setHiddenAgents((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const toggleProbe = useCallback((id) => {
+    setHiddenProbes((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  // Only legacy files can hold several jobs; with one job the chart always shows that job.
   const [selectedKey, setSelectedKey] = useState('');
   const [tip, setTip] = useState(null);
 
@@ -303,15 +333,25 @@ export function MonitorPage() {
   const [jobForm, setJobForm] = useState({
     url: '',
     ip: '',
-    agent: '',
-    paths: '',
     interval_ms: '',
     dns_name: '',
     dns_server: '',
   });
+  const [jobAgents, setJobAgents] = useState([]); // monitor agents that will run the job
   const [probeTypes, setProbeTypes] = useState(['icmp']);
   const [probeTypesCustom, setProbeTypesCustom] = useState(false);
   const [creatingJob, setCreatingJob] = useState(false);
+
+  // History starts on the active job's target (older targets stay selectable in the Target filter).
+  const histKeyAutoRef = useRef(false);
+  const setHistoryKey = history.setHistoryKey;
+  useEffect(() => {
+    const k = liveSnapshot.job && liveSnapshot.job.key;
+    if (k && !history.historyKey && !histKeyAutoRef.current) {
+      histKeyAutoRef.current = true;
+      setHistoryKey(k);
+    }
+  }, [liveSnapshot.job, history.historyKey, setHistoryKey]);
 
   // Sync defaults form when config loads
   useEffect(() => {
@@ -345,11 +385,14 @@ export function MonitorPage() {
   }, [tip]);
 
   // Freeze render timestamp while paused so the window stays still
-  const frozenNowRef = useRef(Date.now());
-  if (!paused) {
-    frozenNowRef.current = Date.now();
+  // The render clock only advances on a data tick (not on every re-render, e.g. a hover tooltip), so
+  // the chart datasets stay referentially stable between ticks and hovering cannot retrigger a chart update.
+  const nowRef = useRef({ key: '', now: Date.now() });
+  const nowKey = `${renderTick}|${paused}|${win}`;
+  if (!paused && nowRef.current.key !== nowKey) {
+    nowRef.current = { key: nowKey, now: Date.now() };
   }
-  const renderNow = frozenNowRef.current;
+  const renderNow = nowRef.current.now;
 
   // Derived live chart, KPIs, overlay, hover columns, and data table
   const liveView = useMemo(() => {
@@ -360,14 +403,20 @@ export function MonitorPage() {
     const from = now - winMs;
     const retainCutoff = now - 600000;
 
+    const activeKey =
+      selectedKey || (liveSnapshot.jobs.length <= 1 && liveSnapshot.job ? liveSnapshot.job.key : '');
     const map = seriesMapRef.current;
-    const sel = [];
+    const sel = []; // visible (not toggled off in the legend)
+    const selAll = []; // everything in the window, for the legend
     Object.keys(map).forEach((k) => {
       const s = map[k];
-      if (selectedKey && s.history_key !== selectedKey) return;
+      if (activeKey && s.history_key !== activeKey) return;
       s.points = s.points.filter((p) => p.t >= retainCutoff);
       const pts = s.points.filter((p) => p.t >= from && p.t <= now + 2000);
-      if (pts.length) sel.push({ s, pts });
+      if (!pts.length) return;
+      selAll.push({ s, pts });
+      if (hiddenAgents.has(s.agent) || hiddenProbes.has(s.type)) return;
+      sel.push({ s, pts });
     });
 
     const all = [];
@@ -384,51 +433,30 @@ export function MonitorPage() {
     });
     const typeKeys = Object.keys(typeSet);
 
-    // Group into chart lines
-    const groups = {};
-    const order = [];
-    sel.forEach((x) => {
-      const g = groupOf(view, x.s, liveSnapshot.targets);
-      if (!groups[g]) {
-        groups[g] = [];
-        order.push(g);
-      }
-      for (let i = 0; i < x.pts.length; i++) groups[g].push(x.pts[i]);
-    });
-    order.sort();
-
-    const binMs = winMs / NUM_BINS;
-    let rawMaxMs = 10;
-    const preLines = order.map((g) => {
-      const bins = new Array(NUM_BINS);
-      const fails = [];
-      groups[g].forEach((p) => {
-        if (!p.ok) {
-          fails.push(p);
-          return;
-        }
-        const b = Math.min(NUM_BINS - 1, Math.max(0, Math.floor((p.t - from) / binMs)));
-        if (!bins[b]) bins[b] = [];
-        bins[b].push(p.ms);
-      });
-      const pts = [];
-      bins.forEach((arr, b) => {
-        if (!arr) return;
-        const v = median(arr);
-        rawMaxMs = Math.max(rawMaxMs, v);
-        pts.push([((b + 0.5) * 200) / NUM_BINS, v]);
-      });
-      return { name: g, pts, fails: fails.slice(-200) };
-    });
-
-    const maxMs = rawMaxMs * 1.15;
-    const lines = preLines.map((ln, idx) => ({
-      name: ln.name,
-      colorIdx: (idx % 5) + 1,
-      dash: DASH_ARRAYS[idx % 5],
-      pointsAttr: ln.pts.map((p) => `${p[0].toFixed(1)},${(57 - (p[1] / maxMs) * 52).toFixed(1)}`).join(' '),
-      fails: ln.fails.map((p) => ((p.t - from) / winMs) * 200),
+    // One line per (agent, probe type): colour = agent, line style = probe type.
+    const agentIdx = agentIndexMap([
+      ...((liveSnapshot.job && liveSnapshot.job.agents) || []),
+      ...selAll.map((x) => x.s.agent),
+    ]);
+    const chartSeries = selAll.map((x) => ({
+      key: `${x.s.agent}\u0000${x.s.target}`,
+      agent: x.s.agent,
+      probe: x.s.type,
+      target: x.s.target,
+      points: x.pts.map((p) => ({ x: p.t, y: p.ms, ok: p.ok, status: p.status, error: p.error })),
     }));
+    const built = buildDatasets(chartSeries, { hiddenAgents, hiddenProbes, agentIdx, palette });
+    const rawMaxMs = mss.reduce((m, v) => Math.max(m, v), 10);
+    const legendAgents = Object.keys(agentIdx)
+      .sort()
+      .map((id) => ({ id, idx: agentIdx[id], hasData: selAll.some((x) => x.s.agent === id) }));
+    const legendProbes = [];
+    ((liveSnapshot.job && liveSnapshot.job.probe_types) || []).forEach((t) => {
+      if (!legendProbes.includes(t)) legendProbes.push(t);
+    });
+    selAll.forEach((x) => {
+      if (x.s.type && !legendProbes.includes(x.s.type)) legendProbes.push(x.s.type);
+    });
 
     // Commands in live window
     const cmds = liveSnapshot.commands.filter((c) => (c.endMs || now) >= from && c.startMs <= now);
@@ -491,7 +519,7 @@ export function MonitorPage() {
         pktLine,
         vals.length ? `Median ${fmtMs(median(vals))}` : 'No results in this interval',
       ];
-      cols.push({ key: i, tipLines });
+      cols.push({ key: i, a, b, footer: [tipLines[1], tipLines[2]] });
     }
 
     // Command overlay markers with session + per-interval packet counts (GAP-22)
@@ -558,6 +586,7 @@ export function MonitorPage() {
     return {
       now,
       allLen: all.length,
+      hasSeries: selAll.length > 0,
       availText: all.length ? `${((oks.length * 100) / all.length).toFixed(1)} %` : '-',
       availNote: all.length ? `${all.length - oks.length} failed probe(s) of ${all.length}` : 'No results yet',
       medianText: fmtMs(median(mss)),
@@ -565,16 +594,41 @@ export function MonitorPage() {
       lastText: lastT ? `${Math.max(0, (now - lastT) / 1000).toFixed(1)} s ago` : '-',
       typesText: String(typeKeys.length || '-'),
       typesNote: typeKeys.map((t) => t.toUpperCase()).join(', ') || '\u00a0',
-      caption: `Response time, ${
-        view === 'merged' ? 'all monitors merged' : view === 'machine' ? 'per monitor machine' : 'per target'
-      } (max ${fmtMs(rawMaxMs)})`,
-      sub: `Live window ${win >= 120 ? `${win / 60} min` : `${win} s`} · median per ${(binMs / 1000).toFixed(1)} s`,
-      lines,
+      caption: `Response time per agent and probe type (max ${fmtMs(rawMaxMs)})`,
+      sub: `Live window ${win >= 120 ? `${win / 60} min` : `${win} s`} · ${built.lineCount} line${
+        built.lineCount === 1 ? '' : 's'
+      }`,
+      datasets: built.datasets,
+      ySuggestedMax: Math.max(10, rawMaxMs * 1.15),
+      xMin: from,
+      xMax: now,
+      legendAgents,
+      legendProbes,
       cols,
       markers,
       agentRows,
     };
-  }, [renderTick, renderNow, win, selectedKey, view, liveSnapshot, seriesMapRef]);
+  }, [renderTick, renderNow, win, selectedKey, liveSnapshot, seriesMapRef, hiddenAgents, hiddenProbes, palette]);
+
+  const brushRef = useRef(null);
+  brushRef.current = brush;
+  const onChartTip = useCallback((t) => {
+    if (t && brushRef.current) return;
+    setTip(t);
+  }, []);
+  const liveFmt = useMemo(
+    () => ({
+      time: fmtClockMs,
+      value: fmtMs,
+      footer: (ms) => {
+        const cols = liveView.cols;
+        if (!cols.length) return null;
+        const c = cols.find((x) => ms >= x.a && ms < x.b) || (ms >= cols[cols.length - 1].a ? cols[cols.length - 1] : null);
+        return c ? c.footer : null;
+      },
+    }),
+    [liveView.cols]
+  );
 
   const showTipFromEvent = useCallback((lines, e) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -641,8 +695,8 @@ export function MonitorPage() {
 
   const handleCreateJob = async (e) => {
     e.preventDefault();
-    if (!jobForm.agent) {
-      setStatus({ kind: 'danger', msg: 'Select a monitor agent.' });
+    if (jobAgents.length === 0) {
+      setStatus({ kind: 'danger', msg: 'Select at least one monitor agent.' });
       return;
     }
     if (probeTypes.length === 0) {
@@ -650,15 +704,10 @@ export function MonitorPage() {
       return;
     }
     setCreatingJob(true);
-    const paths = jobForm.paths
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
     const payload = {
       url: jobForm.url.trim(),
       ip: jobForm.ip.trim(),
-      agent: jobForm.agent,
-      paths,
+      agents: jobAgents,
       probe_types: probeTypes,
       interval_ms: parseInt(jobForm.interval_ms, 10) || 0,
     };
@@ -674,9 +723,12 @@ export function MonitorPage() {
     }
     setStatus({
       kind: 'ok',
-      msg: `Monitor job ${r.data.job.id} created on ${jobForm.agent} with ${r.data.job.targets.length} target(s); the agent was sent its configuration.`,
+      msg: `Monitor job ${r.data.job.id} created on ${(r.data.job.agents || []).join(', ')} (${probeTypes
+        .map((t) => t.toUpperCase())
+        .join(', ')}); each agent was sent its configuration.`,
     });
-    setJobForm({ url: '', ip: '', agent: '', paths: '', interval_ms: '', dns_name: '', dns_server: '' });
+    setJobForm({ url: '', ip: '', interval_ms: '', dns_name: '', dns_server: '' });
+    setJobAgents([]);
     setProbeTypes(['icmp']);
     setProbeTypesCustom(false);
   };
@@ -691,9 +743,9 @@ export function MonitorPage() {
     );
     if (v === null) return;
     const ms = parseInt(v, 10) || 0;
-    const rs = await Promise.all(
-      (j.targets || []).map((t) => setTargetInterval(j.id, t.target.id, ms))
-    );
+    // The same target id exists once per agent and one call updates every copy.
+    const targetIds = Array.from(new Set((j.targets || []).map((t) => t.target.id)));
+    const rs = await Promise.all(targetIds.map((id) => setTargetInterval(j.id, id, ms)));
     const bad = rs.find((r) => !r.ok);
     if (bad) {
       setStatus({ kind: 'danger', msg: bad.data.error || 'The frequency was not changed.' });
@@ -727,18 +779,20 @@ export function MonitorPage() {
   const bounds = config?.bounds || { min_interval_ms: 300, max_interval_ms: 60000 };
   const configJobs = config?.jobs || [];
   const configAgents = config?.agents || [];
-  const freeOnlineAgents = configAgents.filter(
-    (a) => a.state === 'online' && !a.busy && !a.job_id
-  );
+  const onlineAgents = configAgents.filter((a) => a.state === 'online');
+  const activeJob = configJobs.find((j) => j.id === config?.active_job_id) || configJobs[0] || null;
 
-  // Clear chosen agent if config refreshes and it is no longer free and online
+  // Drop selected agents that went offline or were removed while the form was open.
   useEffect(() => {
-    if (!jobForm.agent) return;
-    const stillFree = freeOnlineAgents.some((a) => a.id === jobForm.agent);
-    if (!stillFree) {
-      setJobForm((p) => ({ ...p, agent: '' }));
-    }
-  }, [freeOnlineAgents, jobForm.agent]);
+    setJobAgents((prev) => {
+      const next = prev.filter((id) => onlineAgents.some((a) => a.id === id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [onlineAgents]);
+
+  const toggleJobAgent = (id, checked) => {
+    setJobAgents((prev) => (checked ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((x) => x !== id)));
+  };
 
   // Wheel-zoom handler on the History plot (non-passive so scrolling zooms instead of scrolling page).
   useEffect(() => {
@@ -748,8 +802,7 @@ export function MonitorPage() {
       if (Math.abs(e.deltaY) < 1) return;
       e.preventDefault();
       hideTip();
-      const rect = el.getBoundingClientRect();
-      const centerFrac = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0.5;
+      const centerFrac = histFrac(e.clientX) ?? 0.5;
       const stepFactor = e.deltaY < 0 ? 0.65 : 1.5;
       const acc = wheelAccRef.current;
       acc.factor = Math.max(0.15, Math.min(6, acc.factor * stepFactor));
@@ -819,127 +872,79 @@ export function MonitorPage() {
     });
     const targetLabels = liveSnapshot.targets || {};
 
-    const effectiveGroup =
-      histGroupMode !== 'auto'
-        ? histGroupMode
-        : history.zoomLevel === 'overview'
-        ? 'merged'
-        : history.zoomLevel === 'day'
-        ? 'target'
-        : 'series';
-
-    const groupLabelFor = (s) => {
-      if (effectiveGroup === 'merged') return 'All monitors merged';
-      if (effectiveGroup === 'target') {
-        return (
-          (s.history_key && jobLabelByKey[s.history_key]) ||
-          targetLabels[s.target] ||
-          s.target ||
-          s.history_key ||
-          'Target'
-        );
-      }
-      const tgt = targetLabels[s.target] || s.target || (s.type ? s.type.toUpperCase() : 'probe');
-      return s.agent ? `${s.agent} · ${tgt}` : tgt;
+    const seriesKeyOf = (x) => `${x.agent}\u0000${x.target}\u0000${x.type}`;
+    const lookup = (list) => {
+      const m = {};
+      list.forEach((x) => {
+        const byT = new Map();
+        x.points.forEach((p) => byT.set(p.tMs, p.value));
+        m[seriesKeyOf(x)] = byT;
+      });
+      return m;
     };
+    const isLatency = history.metric === 'latency_ms';
+    const failLookup = isLatency ? lookup(history.failSeries) : {};
+    const statusLookup = isLatency ? lookup(history.statusSeries) : {};
+    const scale = history.metric === 'ok' || history.metric === 'loss' ? 100 : 1;
+    const stepNote = history.stepSec > 0 ? `resolution: step ${formatStepLabel(history.stepSec)}` : 'raw samples';
 
-    const grouped = {};
-    const groupOrder = [];
     const allPts = [];
     const agentSet = {};
     const targetSet = {};
-    history.series.forEach((s) => {
-      if (s.agent) agentSet[s.agent] = true;
-      if (s.target) targetSet[s.target] = true;
-      const g = groupLabelFor(s);
-      if (!grouped[g]) {
-        grouped[g] = [];
-        groupOrder.push(g);
-      }
-      s.points.forEach((p) => {
-        if (p.tMs >= fromMs && p.tMs <= toMs) {
-          grouped[g].push(p);
-          allPts.push(p);
-        }
+    const chartSeries = [];
+    history.series.forEach((x) => {
+      if (x.agent) agentSet[x.agent] = true;
+      if (x.target) targetSet[x.target] = true;
+      const failBy = failLookup[seriesKeyOf(x)];
+      const statusBy = statusLookup[seriesKeyOf(x)];
+      const pts = [];
+      x.points.forEach((p) => {
+        if (p.tMs < fromMs || p.tMs > toMs) return;
+        allPts.push(p);
+        const okv = failBy ? failBy.get(p.tMs) : undefined;
+        const st = statusBy ? statusBy.get(p.tMs) : undefined;
+        pts.push({
+          x: p.tMs,
+          y: p.value * scale,
+          ok: okv === undefined ? true : okv >= 1,
+          status: st ? Math.round(st) : 0,
+          note: stepNote,
+        });
       });
+      if (pts.length) chartSeries.push({ key: seriesKeyOf(x), agent: x.agent, probe: x.type, target: x.target, points: pts });
     });
-    groupOrder.sort();
+
+    const histAgentIdx = agentIndexMap([
+      ...((liveSnapshot.job && liveSnapshot.job.agents) || []),
+      ...history.series.map((x) => x.agent),
+    ]);
+    const histBuilt = buildDatasets(chartSeries, { hiddenAgents, hiddenProbes, agentIdx: histAgentIdx, palette });
+    const legendAgents = Object.keys(histAgentIdx)
+      .sort()
+      .map((id) => ({ id, idx: histAgentIdx[id], hasData: chartSeries.some((x) => x.agent === id) }));
+    const legendProbes = [];
+    chartSeries.forEach((x) => {
+      if (x.probe && !legendProbes.includes(x.probe)) legendProbes.push(x.probe);
+    });
+    ((liveSnapshot.job && liveSnapshot.job.probe_types) || []).forEach((t) => {
+      if (!legendProbes.includes(t)) legendProbes.push(t);
+    });
 
     const okSrc = history.metric === 'ok' ? history.series : history.okSeries;
     const allOkPts = [];
-    const failXs = [];
-    okSrc.forEach((s) => {
-      s.points.forEach((p) => {
-        if (p.tMs >= fromMs && p.tMs <= toMs) {
-          allOkPts.push(p.value);
-          if (p.value < 0.5) {
-            failXs.push(((p.tMs - fromMs) / spanMs) * 200);
-          }
-        }
+    okSrc.forEach((x) => {
+      x.points.forEach((p) => {
+        if (p.tMs >= fromMs && p.tMs <= toMs) allOkPts.push(p.value);
       });
     });
 
-    const numBins = history.zoomLevel === 'hour' || history.zoomLevel === 'detail' ? 60 : NUM_BINS;
-    const binMs = spanMs / numBins;
-    let rawMax = history.metric === 'ok' || history.metric === 'loss' ? 1 : 10;
-
-    const preLines = groupOrder.map((g) => {
-      const bins = new Array(numBins);
-      grouped[g].forEach((p) => {
-        const b = Math.min(numBins - 1, Math.max(0, Math.floor((p.tMs - fromMs) / binMs)));
-        if (!bins[b]) bins[b] = [];
-        bins[b].push(p.value);
+    let rawMax = history.metric === 'ok' || history.metric === 'loss' ? 100 : 10;
+    chartSeries.forEach((x) => {
+      if (hiddenAgents.has(x.agent) || hiddenProbes.has(x.probe)) return;
+      x.points.forEach((p) => {
+        if (p.ok !== false) rawMax = Math.max(rawMax, p.y);
       });
-      const pts = [];
-      bins.forEach((arr, b) => {
-        if (!arr) return;
-        const v = history.metric === 'ok' || history.metric === 'loss' ? arr.reduce((a, x) => a + x, 0) / arr.length : median(arr);
-        rawMax = Math.max(rawMax, v);
-        pts.push([((b + 0.5) * 200) / numBins, v]);
-      });
-      return { name: g, pts };
     });
-
-    const maxScale = history.metric === 'ok' || history.metric === 'loss' ? Math.max(1.05, rawMax * 1.05) : rawMax * 1.15;
-    const lines = preLines.map((ln, idx) => {
-      const coords = ln.pts.map((p) => [p[0], 57 - (p[1] / maxScale) * 52]);
-      return {
-        name: ln.name,
-        colorIdx: (idx % 5) + 1,
-        dash: DASH_ARRAYS[idx % 5],
-        pointsAttr: coords.map((c) => `${c[0].toFixed(1)},${c[1].toFixed(1)}`).join(' '),
-        dots: coords.length <= 12 ? coords : [],
-      };
-    });
-
-    const colMs = spanMs / NUM_COLS;
-    const cols = [];
-    for (let i = 0; i < NUM_COLS; i++) {
-      const a = fromMs + i * colMs;
-      const b = i === NUM_COLS - 1 ? toMs : a + colMs;
-      const inVals = allPts
-        .filter((p) => p.tMs >= a && (i === NUM_COLS - 1 ? p.tMs <= b : p.tMs < b))
-        .map((p) => p.value);
-      const okInCol = [];
-      okSrc.forEach((s) => {
-        s.points.forEach((p) => {
-          if (p.tMs >= a && (i === NUM_COLS - 1 ? p.tMs <= b : p.tMs < b)) okInCol.push(p.value);
-        });
-      });
-      const okStr = okInCol.length
-        ? `Availability ${((okInCol.reduce((s, v) => s + v, 0) / okInCol.length) * 100).toFixed(1)}%`
-        : 'Availability -';
-      const valStr = inVals.length
-        ? `Median ${fmtHistMetric(history.metric, median(inVals))} · Max ${fmtHistMetric(
-            history.metric,
-            Math.max(...inVals)
-          )} (${inVals.length} pts)`
-        : 'No samples in this interval';
-      cols.push({
-        key: i,
-        tipLines: [`${fmtHistFull(a)} -> ${fmtHistFull(b)}`, okStr, valStr, 'Drag or scroll to zoom'],
-      });
-    }
 
     const segments = buildSemanticSegments(
       fromMs,
@@ -950,7 +955,7 @@ export function MonitorPage() {
       history.okSeries
     );
 
-    const allVals = allPts.map((p) => p.value);
+    const allVals = allPts.map((p) => p.value * scale);
     const availPct = allOkPts.length
       ? (allOkPts.reduce((a, x) => a + x, 0) / allOkPts.length) * 100
       : null;
@@ -971,18 +976,12 @@ export function MonitorPage() {
     });
 
     const metricMeta = HISTORY_METRICS.find((m) => m.id === history.metric) || HISTORY_METRICS[0];
-    const groupDesc =
-      effectiveGroup === 'merged'
-        ? `merged (${history.series.length} series collapsed)`
-        : effectiveGroup === 'target'
-        ? `per target (${lines.length} line${lines.length === 1 ? '' : 's'})`
-        : `per agent & probe (${lines.length} line${lines.length === 1 ? '' : 's'})`;
+    const yUnit = history.metric === 'latency_ms' ? ' ms' : history.metric === 'ok' || history.metric === 'loss' ? ' %' : '';
 
     return {
       fromMs,
       toMs,
       spanMs,
-      effectiveGroup,
       allLen: allPts.length,
       availText: availPct != null ? `${availPct.toFixed(1)} %` : '-',
       availNote: allOkPts.length
@@ -996,29 +995,68 @@ export function MonitorPage() {
             Math.max(...allVals)
           )}`
         : '\u00a0',
-      seriesCountText:
-        effectiveGroup === 'merged'
-          ? `Merged (${history.series.length})`
-          : `${lines.length} line${lines.length === 1 ? '' : 's'}`,
+      seriesCountText: `${histBuilt.lineCount} line${histBuilt.lineCount === 1 ? '' : 's'}`,
       seriesCountNote: `${Object.keys(agentSet).length} agent(s) · ${Object.keys(targetSet).length} target(s)`,
-      caption: `${metricMeta.label}, ${groupDesc}`,
+      caption: `${metricMeta.label} per agent and probe type`,
       sub: `Window ${fmtSpanDuration(spanMs)} · step ${formatStepLabel(history.stepSec)} (max ${fmtHistMetric(
         history.metric,
         rawMax
       )})`,
-      lines,
-      failXs: failXs.slice(-200),
-      cols,
+      datasets: histBuilt.datasets,
+      yTitle: metricMeta.label,
+      yUnit,
+      ySuggestedMax: history.metric === 'ok' || history.metric === 'loss' ? 100 : Math.max(10, rawMax * 1.15),
+      yMax: history.metric === 'ok' || history.metric === 'loss' ? 102 : null,
+      legendAgents,
+      legendProbes,
       segments,
       seriesRows,
     };
-  }, [history.range, history.series, history.okSeries, history.metric, history.zoomLevel, history.stepSec, histGroupMode, historyTargetOptions, liveSnapshot.targets]);
+  }, [history.range, history.series, history.okSeries, history.failSeries, history.statusSeries, history.metric, history.zoomLevel, history.stepSec, historyTargetOptions, liveSnapshot.targets, liveSnapshot.job, hiddenAgents, hiddenProbes, palette]);
+
+  // Plot-area-relative fraction (0..1) of a pointer x on the history chart: the inner plot is
+  // inset from the canvas by the Y-axis gutter.
+  const histFrac = (clientX) => {
+    const el = histPlotRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const area = histChartRef.current?.area();
+    const left = area ? area.left : PLOT_INSET_L;
+    const width = area ? area.width : rect.width - PLOT_INSET_L - PLOT_INSET_R;
+    if (width <= 0) return null;
+    return Math.max(0, Math.min(1, (clientX - rect.left - left) / width));
+  };
+
+  const histXFormat = useCallback((v) => fmtHistAxis(v, historyView.spanMs), [historyView.spanMs]);
+  const histYFormat = useCallback(
+    (v) => `${Number.isInteger(v) ? v : v.toFixed(1)}${historyView.yUnit}`,
+    [historyView.yUnit]
+  );
+  const histFmt = useMemo(
+    () => ({
+      time: fmtHistFull,
+      value: (v) =>
+        history.metric === 'ok' || history.metric === 'loss'
+          ? fmtHistMetric(history.metric, v / 100)
+          : fmtHistMetric(history.metric, v),
+    }),
+    [history.metric]
+  );
+  // Brush rectangle in px, inside the plot's inset (the Y-axis gutter).
+  let brushStyle = {};
+  if (brush) {
+    const area = histChartRef.current?.area();
+    const left = area ? area.left : PLOT_INSET_L;
+    const width = area ? area.width : 0;
+    const a = Math.min(brush.anchorFrac, brush.curFrac);
+    const b = Math.max(brush.anchorFrac, brush.curFrac);
+    brushStyle = { left: `${left + a * width}px`, width: `${(b - a) * width}px` };
+  }
 
   const handleHistPointerDown = (e) => {
     if (e.button !== 0 || !histPlotRef.current) return;
-    const rect = histPlotRef.current.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const frac = histFrac(e.clientX);
+    if (frac === null) return;
     hideTip();
     setBrush({ anchorFrac: frac, curFrac: frac });
     e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -1026,9 +1064,8 @@ export function MonitorPage() {
 
   const handleHistPointerMove = (e) => {
     if (!brush || !histPlotRef.current) return;
-    const rect = histPlotRef.current.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const frac = histFrac(e.clientX);
+    if (frac === null) return;
     setBrush((prev) => (prev ? { ...prev, curFrac: frac } : null));
   };
 
@@ -1180,55 +1217,32 @@ export function MonitorPage() {
           <div className="stack">
             <div className="row row--between">
               <div className="row">
-                <div className="seg" role="radiogroup" aria-label="Chart view">
-                  <label>
-                    <input
-                      type="radio"
-                      name="view"
-                      value="merged"
-                      checked={view === 'merged'}
-                      onChange={() => setView('merged')}
-                    />
-                    <span>All monitors merged</span>
-                  </label>
-                  <label>
-                    <input
-                      type="radio"
-                      name="view"
-                      value="machine"
-                      checked={view === 'machine'}
-                      onChange={() => setView('machine')}
-                    />
-                    <span>Per machine</span>
-                  </label>
-                  <label>
-                    <input
-                      type="radio"
-                      name="view"
-                      value="target"
-                      checked={view === 'target'}
-                      onChange={() => setView('target')}
-                    />
-                    <span>Per target</span>
-                  </label>
-                </div>
-                <label className="sr-only" htmlFor="m-target">
-                  Target
-                </label>
-                <select
-                  className="select"
-                  id="m-target"
-                  style={{ width: 'auto' }}
-                  value={selectedKey}
-                  onChange={(e) => setSelectedKey(e.target.value)}
-                >
-                  <option value="">All targets</option>
-                  {liveSnapshot.jobs.map((j) => (
-                    <option key={j.key} value={j.key}>
-                      {j.label}
-                    </option>
-                  ))}
-                </select>
+                {liveSnapshot.jobs.length > 1 && (
+                  <>
+                    <label className="sr-only" htmlFor="m-target">
+                      Target
+                    </label>
+                    <select
+                      className="select"
+                      id="m-target"
+                      style={{ width: 'auto' }}
+                      value={selectedKey}
+                      onChange={(e) => setSelectedKey(e.target.value)}
+                    >
+                      <option value="">All targets</option>
+                      {liveSnapshot.jobs.map((j) => (
+                        <option key={j.key} value={j.key}>
+                          {j.label}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
+                <span className="muted" id="m-job">
+                  {liveSnapshot.job
+                    ? `Active job ${liveSnapshot.job.id}: ${liveSnapshot.job.label}`
+                    : 'No active monitor job'}
+                </span>
               </div>
               <div className="row">
                 <label className="sr-only" htmlFor="m-win">
@@ -1296,69 +1310,52 @@ export function MonitorPage() {
             </section>
 
             <figure className="chart-ph" aria-labelledby="chart-cap">
-              <figcaption id="chart-cap" className="row row--between" style={{ marginBottom: 'var(--sp-2)' }}>
-                <b id="mon-caption">{liveView.caption}</b>
-                <span className="muted" id="mon-sub">
-                  {liveView.sub}
-                </span>
-              </figcaption>
-              <div className="chart-ph__plot plot" style={{ height: '12rem' }}>
-                <svg
-                  id="mon-svg"
-                  viewBox="0 0 200 60"
-                  preserveAspectRatio="none"
-                  role="img"
-                  aria-label="Response time chart"
-                >
-                  {liveView.lines.map((ln) => (
-                    <g key={ln.name}>
-                      {ln.pointsAttr && (
-                        <polyline
-                          fill="none"
-                          stroke={`var(--series-${ln.colorIdx})`}
-                          strokeWidth="1.6"
-                          strokeDasharray={ln.dash || undefined}
-                          vectorEffect="non-scaling-stroke"
-                          points={ln.pointsAttr}
-                        />
-                      )}
-                      {ln.fails.map((x, idx) => (
-                        <line
-                          key={idx}
-                          x1={x.toFixed(1)}
-                          x2={x.toFixed(1)}
-                          y1="53"
-                          y2="59.5"
-                          stroke="var(--danger)"
-                          strokeWidth="1.4"
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      ))}
-                    </g>
-                  ))}
-                </svg>
-                <div className="chart-ph__label" id="mon-empty" hidden={!liveError && liveView.allLen > 0}>
-                  <span>{liveError || 'Waiting for results from the monitor agents'}</span>
+              <figcaption className="mchart-head">
+                <div className="mchart-head__cap">
+                  <b id="chart-cap">
+                    <span id="mon-caption">{liveView.caption}</span>
+                  </b>
+                  <span className="muted" id="mon-sub">
+                    {liveView.sub}
+                  </span>
                 </div>
-                <div className="plot__cols" id="mon-cols">
-                  {liveView.cols.map((col) => (
-                    <span
-                      key={col.key}
-                      className="plot__col"
-                      tabIndex={0}
-                      data-tip={col.tipLines.join('|')}
-                      aria-label={col.tipLines.join(', ')}
-                      onMouseEnter={(e) => showTipFromEvent(col.tipLines, e)}
-                      onMouseMove={(e) => showTipFromEvent(col.tipLines, e)}
-                      onMouseLeave={hideTip}
-                      onFocus={(e) => showTipFromEvent(col.tipLines, e)}
-                      onBlur={hideTip}
-                    />
-                  ))}
+                <ChartLegend
+                  agents={liveView.legendAgents}
+                  probes={liveView.legendProbes}
+                  hiddenAgents={hiddenAgents}
+                  hiddenProbes={hiddenProbes}
+                  onToggleAgent={toggleAgent}
+                  onToggleProbe={toggleProbe}
+                />
+              </figcaption>
+              <div className="mchart" id="mon-plot">
+                <MonitorChart
+                  ref={liveChartRef}
+                  datasets={liveView.datasets}
+                  palette={palette}
+                  xMin={liveView.xMin}
+                  xMax={liveView.xMax}
+                  xFormat={fmtClock}
+                  xTitle="Time"
+                  yTitle="Response time (ms)"
+                  yFormat={fmtYMs}
+                  ySuggestedMax={liveView.ySuggestedMax}
+                  fmt={liveFmt}
+                  onTip={onChartTip}
+                  label="Response time chart: one line per monitor agent and probe type"
+                />
+                <div className="chart-ph__label" id="mon-empty" hidden={!liveError && liveView.allLen > 0}>
+                  <span>
+                    {liveError ||
+                      (liveView.hasSeries
+                        ? 'Every line is hidden by the legend'
+                        : 'Waiting for results from the monitor agents')}
+                  </span>
                 </div>
               </div>
               <div
                 className="ovl"
+                style={{ marginLeft: `${PLOT_INSET_L}px`, marginRight: `${PLOT_INSET_R}px` }}
                 id="mon-ovl"
                 role="group"
                 aria-label="Command overlay: commands mapped onto this timeline"
@@ -1380,32 +1377,12 @@ export function MonitorPage() {
                   />
                 ))}
               </div>
-              <div className="zoom__axis" id="mon-axis" aria-hidden="true">
-                {[0, 25, 50, 75, 100].map((p) => (
-                  <span key={p} style={{ left: `${p}%` }}>
-                    {p === 100 ? 'now' : `-${Math.round((win * (100 - p)) / 100)} s`}
-                  </span>
-                ))}
-              </div>
-              <div className="legend" id="mon-legend">
-                {liveView.lines.map((ln, i) => {
-                  const mod = i % 5;
-                  const swCls = `legend__swatch${
-                    mod === 1 ? ' legend__swatch--dash' : mod === 2 ? ' legend__swatch--dot' : ''
-                  }`;
-                  return (
-                    <span key={ln.name} className="legend__item">
-                      <span className={swCls} style={{ borderTopColor: `var(--series-${ln.colorIdx})` }} />
-                      {ln.name}
-                    </span>
-                  );
-                })}
-              </div>
               <p className="field__hint" style={{ marginTop: 'var(--sp-2)' }}>
-                Hover or focus a command marker (or hover the chart) to see which commands ran and per-interval packet
-                counts. Packet counts come from the evidence on the main server, so a command shows its packets once
-                that evidence has been pulled; the chart itself is live. Failed probes are marked at the bottom of the
-                chart.
+                Hover the chart for the agent, probe, value, time and status of a point; the tooltip also lists the
+                commands that ran in that interval and their archived packet counts (evidence must be pulled to the
+                main server first). Hover or focus a command marker below the chart for its detail. A red cross at the
+                bottom is a failed probe; an amber diamond is an HTTP response that was not 2xx. Click an agent or probe
+                in the legend to hide it.
               </p>
             </figure>
 
@@ -1681,23 +1658,6 @@ export function MonitorPage() {
                   )}${history.loading ? ' · loading...' : ''}`}
                 </span>
               </div>
-              <div className="row">
-                <label className="sr-only" htmlFor="h-group">
-                  Series grouping
-                </label>
-                <select
-                  className="select"
-                  id="h-group"
-                  style={{ width: 'auto' }}
-                  value={histGroupMode}
-                  onChange={(e) => setHistGroupMode(e.target.value)}
-                >
-                  <option value="auto">Grouping: Auto (semantic)</option>
-                  <option value="merged">Grouping: All merged</option>
-                  <option value="target">Grouping: Per target</option>
-                  <option value="series">Grouping: Per agent &amp; probe</option>
-                </select>
-              </div>
             </div>
 
             <section className="grid" aria-label="History summary">
@@ -1816,69 +1776,54 @@ export function MonitorPage() {
             </div>
 
             <figure className="chart-ph" aria-labelledby="hchart-cap">
-              <figcaption id="hchart-cap" className="row row--between" style={{ marginBottom: 'var(--sp-2)' }}>
-                <b id="hist-caption">{historyView.caption}</b>
-                <span className="muted" id="hist-sub">
-                  {historyView.sub}
-                </span>
+              <figcaption className="mchart-head">
+                <div className="mchart-head__cap">
+                  <b id="hchart-cap">
+                    <span id="hist-caption">{historyView.caption}</span>
+                  </b>
+                  <span className="muted" id="hist-sub">
+                    {historyView.sub}
+                  </span>
+                </div>
+                <ChartLegend
+                  agents={historyView.legendAgents}
+                  probes={historyView.legendProbes}
+                  hiddenAgents={hiddenAgents}
+                  hiddenProbes={hiddenProbes}
+                  onToggleAgent={toggleAgent}
+                  onToggleProbe={toggleProbe}
+                />
               </figcaption>
               <div
                 ref={histPlotRef}
-                className="chart-ph__plot plot"
-                style={{ height: '12rem', cursor: 'crosshair', userSelect: 'none', touchAction: 'none' }}
+                className="mchart"
+                id="hist-plot"
+                style={{ cursor: 'crosshair', userSelect: 'none', touchAction: 'none' }}
                 onPointerDown={handleHistPointerDown}
                 onPointerMove={handleHistPointerMove}
                 onPointerUp={handleHistPointerUp}
                 onPointerCancel={() => setBrush(null)}
                 onDoubleClick={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const frac = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
-                  history.zoomIn(frac);
+                  const frac = histFrac(e.clientX);
+                  history.zoomIn(frac ?? 0.5);
                 }}
               >
-                <svg
-                  id="hist-svg"
-                  viewBox="0 0 200 60"
-                  preserveAspectRatio="none"
-                  role="img"
-                  aria-label="Historical monitor series chart"
-                >
-                  {historyView.lines.map((ln) => (
-                    <g key={ln.name}>
-                      {ln.pointsAttr && (
-                        <polyline
-                          fill="none"
-                          stroke={`var(--series-${ln.colorIdx})`}
-                          strokeWidth="1.6"
-                          strokeDasharray={ln.dash || undefined}
-                          vectorEffect="non-scaling-stroke"
-                          points={ln.pointsAttr}
-                        />
-                      )}
-                      {ln.dots.map((pt, i) => (
-                        <circle
-                          key={i}
-                          cx={pt[0].toFixed(1)}
-                          cy={pt[1].toFixed(1)}
-                          r="1.4"
-                          fill={`var(--series-${ln.colorIdx})`}
-                        />
-                      ))}
-                    </g>
-                  ))}
-                  {historyView.failXs.map((x, idx) => (
-                    <line
-                      key={idx}
-                      x1={x.toFixed(1)}
-                      x2={x.toFixed(1)}
-                      y1="53"
-                      y2="59.5"
-                      stroke="var(--danger)"
-                      strokeWidth="1.4"
-                      vectorEffect="non-scaling-stroke"
-                    />
-                  ))}
-                </svg>
+                <MonitorChart
+                  ref={histChartRef}
+                  datasets={historyView.datasets}
+                  palette={palette}
+                  xMin={historyView.fromMs}
+                  xMax={historyView.toMs}
+                  xFormat={histXFormat}
+                  xTitle="Time"
+                  yTitle={historyView.yTitle}
+                  yFormat={histYFormat}
+                  ySuggestedMax={historyView.ySuggestedMax}
+                  yMax={historyView.yMax}
+                  fmt={histFmt}
+                  onTip={onChartTip}
+                  label="Historical monitor chart: one line per monitor agent and probe type"
+                />
                 <div
                   className="chart-ph__label"
                   id="hist-empty"
@@ -1890,26 +1835,6 @@ export function MonitorPage() {
                       : 'No persisted monitor samples in this time range'}
                   </span>
                 </div>
-                <div className="plot__cols" id="hist-cols">
-                  {historyView.cols.map((col) => (
-                    <span
-                      key={col.key}
-                      className="plot__col"
-                      tabIndex={0}
-                      data-tip={col.tipLines.join('|')}
-                      aria-label={col.tipLines.join(', ')}
-                      onMouseEnter={(e) => {
-                        if (!brush) showTipFromEvent(col.tipLines, e);
-                      }}
-                      onMouseMove={(e) => {
-                        if (!brush) showTipFromEvent(col.tipLines, e);
-                      }}
-                      onMouseLeave={hideTip}
-                      onFocus={(e) => showTipFromEvent(col.tipLines, e)}
-                      onBlur={hideTip}
-                    />
-                  ))}
-                </div>
                 {brush && (
                   <div
                     aria-hidden="true"
@@ -1917,8 +1842,7 @@ export function MonitorPage() {
                       position: 'absolute',
                       top: 0,
                       bottom: 0,
-                      left: `${(Math.min(brush.anchorFrac, brush.curFrac) * 100).toFixed(2)}%`,
-                      width: `${(Math.abs(brush.curFrac - brush.anchorFrac) * 100).toFixed(2)}%`,
+                      ...brushStyle,
                       background: 'color-mix(in srgb, var(--accent) 18%, transparent)',
                       borderLeft: '1.5px solid var(--accent)',
                       borderRight: '1.5px solid var(--accent)',
@@ -1927,31 +1851,12 @@ export function MonitorPage() {
                   />
                 )}
               </div>
-              <div className="zoom__axis" id="hist-axis" aria-hidden="true">
-                {[0, 25, 50, 75, 100].map((p) => (
-                  <span key={p} style={{ left: `${p}%` }}>
-                    {fmtHistAxis(historyView.fromMs + (historyView.spanMs * p) / 100, historyView.spanMs)}
-                  </span>
-                ))}
-              </div>
-              <div className="legend" id="hist-legend">
-                {historyView.lines.map((ln, i) => {
-                  const mod = i % 5;
-                  const swCls = `legend__swatch${
-                    mod === 1 ? ' legend__swatch--dash' : mod === 2 ? ' legend__swatch--dot' : ''
-                  }`;
-                  return (
-                    <span key={ln.name} className="legend__item">
-                      <span className={swCls} style={{ borderTopColor: `var(--series-${ln.colorIdx})` }} />
-                      {ln.name}
-                    </span>
-                  );
-                })}
-              </div>
               <p className="field__hint" style={{ marginTop: 'var(--sp-2)' }}>
                 Drag across the chart, scroll the wheel, click a timeline segment, or use the zoom controls to drill
                 from the whole-timeline overview into per-agent and per-interval detail. Each zoom re-queries
-                VictoriaMetrics at a finer resolution step.
+                VictoriaMetrics at a finer resolution step. A red cross is a failed probe and an amber diamond is a
+                non-2xx HTTP response (at coarse steps, any failure or non-2xx inside the step is flagged); click an
+                agent or probe in the legend to hide it.
               </p>
             </figure>
 
@@ -2257,7 +2162,7 @@ export function MonitorPage() {
                 <div>
                   <h2 id="jobs-title">Monitor jobs</h2>
                   <p>
-                    Long-lived watchers, not tied to one test. One job per <code>(ip, origin)</code>.
+                    Long-lived watchers, not tied to one test. Only one monitor job can be active at a time; several agents can run it.
                   </p>
                 </div>
               </div>
@@ -2271,7 +2176,7 @@ export function MonitorPage() {
                       <th scope="col">Paths</th>
                       <th scope="col">Probes</th>
                       <th scope="col">Frequency</th>
-                      <th scope="col">Monitor agent</th>
+                      <th scope="col">Monitor agents</th>
                       <th scope="col">
                         <span className="sr-only">Actions</span>
                       </th>
@@ -2311,6 +2216,9 @@ export function MonitorPage() {
                           typeSet[t.target.type] = true;
                           if (t.target.interval_ms) ivSet[t.target.interval_ms] = true;
                           agentSet[t.agent] = true;
+                        });
+                        (j.agents || []).forEach((id) => {
+                          agentSet[id] = true;
                         });
                         const ivs = Object.keys(ivSet);
                         const originLabel =
@@ -2370,10 +2278,10 @@ export function MonitorPage() {
               </div>
               <div className="card__foot" id="mon-agent-load">
                 {configAgents.length > 0 ? (
-                  `One job per monitor agent (up to 10 targets each). Agents now: ${configAgents
+                  `Only one monitor job can be active; its agents all probe the same target. Agents now: ${configAgents
                     .map(
                       (a) =>
-                        `${a.id} ${a.targets}/${a.max}${a.busy ? ` (${a.job_id || 'busy'})` : ' (free)'}${a.state === 'online' ? '' : ` [${a.state}]`}`
+                        `${a.id}${a.busy ? ` (in ${a.job_id || 'the active job'}, ${a.targets} targets)` : ' (idle)'}${a.state === 'online' ? '' : ` [${a.state}]`}`
                     )
                     .join(', ')}.`
                 ) : (
@@ -2390,9 +2298,22 @@ export function MonitorPage() {
               <div className="card__head">
                 <div>
                   <h2 id="new-title">Create monitor job</h2>
-                  <p>Enter the URL first: the origin and path are derived from it.</p>
+                  <p>
+                    One target, run by one or more monitor agents. Enter the URL first: the origin and path are derived
+                    from it.
+                  </p>
                 </div>
               </div>
+              {activeJob ? (
+                <div className="card__body stack" id="mon-job-active">
+                  <p role="status">
+                    A monitor job is already active:{' '}
+                    <b className="mono">{activeJob.origin || (activeJob.dns_name ? `dns://${activeJob.dns_name}` : activeJob.ip)}</b>{' '}
+                    ({activeJob.id}, run by {(activeJob.agents || []).join(', ') || 'no agent'}). Only one monitor job can
+                    be active at a time: delete it in the table above to create another.
+                  </p>
+                </div>
+              ) : (
               <form className="card__body stack" id="mon-job-form" onSubmit={handleCreateJob}>
                 <div className="field field--prominent">
                   <label htmlFor="j-url">Origin / URL</label>
@@ -2429,58 +2350,49 @@ export function MonitorPage() {
                       onChange={(e) => setJobForm((p) => ({ ...p, ip: e.target.value }))}
                     />
                     <span className="field__hint" id="j-ip-h">
-                      No duplicate job may exist for the same <code>(ip, origin)</code>.
+                      The address the target answers on.
                     </span>
                   </div>
-                  <div className="field">
-                    <label htmlFor="j-agent">
-                      Monitor agent <span className="faint">(required)</span>
-                    </label>
-                    <select
-                      className="select input--mono"
-                      id="j-agent"
-                      name="agent"
-                      required
-                      aria-describedby="j-agent-h"
-                      disabled={noBackend || freeOnlineAgents.length === 0}
-                      value={jobForm.agent}
-                      onChange={(e) => setJobForm((p) => ({ ...p, agent: e.target.value }))}
-                    >
-                      <option value="">
-                        {freeOnlineAgents.length > 0
-                          ? 'Select a monitor agent...'
-                          : 'No free online monitor agent'}
-                      </option>
-                      {freeOnlineAgents.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.id} (0/{a.max} targets, online)
-                        </option>
+                  <fieldset className="field" aria-describedby="j-agent-h">
+                    <legend>
+                      Monitor agents <span className="faint">(required, one or more)</span>
+                    </legend>
+                    <div className="row" role="group" aria-label="Monitor agents" style={{ gap: 'var(--sp-4)' }}>
+                      {onlineAgents.map((a) => (
+                        <label key={a.id} className="check">
+                          <input
+                            type="checkbox"
+                            name="agents"
+                            value={a.id}
+                            disabled={noBackend}
+                            checked={jobAgents.includes(a.id)}
+                            onChange={(e) => toggleJobAgent(a.id, e.target.checked)}
+                          />
+                          <span className="mono">{a.id}</span>
+                        </label>
                       ))}
-                    </select>
+                      {onlineAgents.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn btn--sm"
+                          onClick={() => setJobAgents(onlineAgents.map((a) => a.id))}
+                        >
+                          Select all online
+                        </button>
+                      )}
+                    </div>
                     <span className="field__hint" id="j-agent-h">
                       {configAgents.length === 0 ? (
                         <>
                           No monitor agent is registered. Add one on <Link to="/machines">Machines</Link>.
                         </>
-                      ) : freeOnlineAgents.length === 0 ? (
-                        'All monitor agents are assigned; free one or add another.'
+                      ) : onlineAgents.length === 0 ? (
+                        'No monitor agent is online.'
                       ) : (
-                        'One job per monitor agent (up to 10 targets).'
+                        'Every selected agent probes the same target with the same probe types.'
                       )}
                     </span>
-                  </div>
-                  <div className="field">
-                    <label htmlFor="j-paths">Extra paths</label>
-                    <input
-                      className="input input--mono"
-                      id="j-paths"
-                      name="paths"
-                      placeholder="/, /api/health"
-                      value={jobForm.paths}
-                      onChange={(e) => setJobForm((p) => ({ ...p, paths: e.target.value }))}
-                    />
-                    <span className="field__hint">Several paths of one origin are allowed.</span>
-                  </div>
+                  </fieldset>
                   <div className="field">
                     <label htmlFor="j-freq">Frequency override (ms)</label>
                     <input
@@ -2515,8 +2427,9 @@ export function MonitorPage() {
                     })}
                   </div>
                   <span className="field__hint">
-                    Choose which probe targets to create (ICMP, TCP, HTTP, DNS). All targets run on the selected
-                    monitor agent (max 10 targets).
+                    Choose which probe targets to create (ICMP, TCP, HTTP, DNS). Each selected
+                    monitor agent runs every chosen probe type against the target; the chart draws a separate line for each
+                    agent and probe type.
                   </span>
                 </fieldset>
 
@@ -2561,7 +2474,7 @@ export function MonitorPage() {
                   <button
                     className="btn btn--primary"
                     type="submit"
-                    disabled={creatingJob || noBackend || !jobForm.agent}
+                    disabled={creatingJob || noBackend || jobAgents.length === 0}
                   >
                     <svg className="icon" aria-hidden="true">
                       <use href="#i-plus" />
@@ -2570,6 +2483,7 @@ export function MonitorPage() {
                   </button>
                 </div>
               </form>
+              )}
             </section>
           </div>
         </div>

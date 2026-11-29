@@ -68,7 +68,7 @@ func newMonEnv(t *testing.T) *monEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := jobs.Create(spec, "m1")
+	job, err := jobs.Create(spec, []string{"m1"})
 	if err != nil {
 		t.Fatal(err)
 	}

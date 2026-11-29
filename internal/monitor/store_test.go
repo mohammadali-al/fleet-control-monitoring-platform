@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -366,9 +367,42 @@ func TestVMStoreValidation(t *testing.T) {
 		"bad type":   {Type: "ftp", Start: now.Add(-time.Minute), End: now},
 		"end<start":  {Start: now, End: now.Add(-time.Minute)},
 		"neg step":   {Start: now.Add(-time.Minute), End: now, Step: -time.Second},
+		"bad agg":    {Start: now.Add(-time.Minute), End: now, Step: time.Second, Agg: "avg"},
 	} {
 		if _, err := vm.QueryRange(context.Background(), q); !errors.Is(err, ErrBadQuery) {
 			t.Errorf("%s: got err=%v, want ErrBadQuery", name, err)
 		}
+	}
+}
+
+func TestQueryRangeAggWrapsSelectorOverTheStep(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.Query().Get("query"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`))
+	}))
+	defer srv.Close()
+	vm, err := NewVMStore(VMStoreConfig{Addr: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, agg := range []string{"", "last", "min", "max"} {
+		_, err := vm.QueryRange(context.Background(), HistoryQuery{
+			Metric: "ok", Agent: "mon-a", Start: now.Add(-time.Hour), End: now, Step: 60 * time.Second, Agg: agg,
+		})
+		if err != nil {
+			t.Fatalf("agg %q: %v", agg, err)
+		}
+	}
+	want := []string{
+		`fleet_probe_ok{agent="mon-a"}`,
+		`fleet_probe_ok{agent="mon-a"}`,
+		`min_over_time(fleet_probe_ok{agent="mon-a"}[60s])`,
+		`max_over_time(fleet_probe_ok{agent="mon-a"}[60s])`,
+	}
+	if fmt.Sprint(queries) != fmt.Sprint(want) {
+		t.Errorf("queries = %q, want %q", queries, want)
 	}
 }

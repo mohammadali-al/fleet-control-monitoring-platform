@@ -193,8 +193,9 @@ func TestStartProjectTestWiringMonitorAndLock(t *testing.T) {
 		t.Fatalf("StopProjectTest t2: %v", err)
 	}
 
-	// When the only online monitor agent (mon1) already hosts a job, auto-creating
-	// a monitor job for a new target returns monitor.ErrAgentBusy.
+	// Only one monitor job may be active system-wide: while the job for the first
+	// target exists, auto-creating one for a new target is refused with
+	// monitor.ErrMonitorActive, before the test lock is taken.
 	mvOther, err := m.ManeuverStore().Create(maneuver.Spec{
 		ID:       "mv-other",
 		Name:     "Other target",
@@ -219,7 +220,38 @@ func TestStartProjectTestWiringMonitorAndLock(t *testing.T) {
 		CreateMonitor: true,
 		User:          "op",
 		LeadTime:      300 * time.Millisecond,
-	}); !errors.Is(err, monitor.ErrAgentBusy) {
-		t.Fatalf("StartProjectTest with all monitor agents busy = %v, want monitor.ErrAgentBusy", err)
+	}); !errors.Is(err, monitor.ErrMonitorActive) {
+		t.Fatalf("StartProjectTest with another monitor job active = %v, want monitor.ErrMonitorActive", err)
+	}
+	if _, active := m.ProjectStore().ActiveLock(); active {
+		t.Fatal("a refused start must not leave the active-test lock held")
+	}
+	if got, _ := m.ProjectStore().GetTest(p2.ID, t3.ID); got.Status != project.StatusPlanned {
+		t.Fatalf("refused test status = %q, want planned", got.Status)
+	}
+	if jobs := m.Observe().Jobs.List(); len(jobs) != 1 || len(jobs[0].Agents) == 0 {
+		t.Fatalf("jobs after refusal = %+v, want exactly the first job (with its agents)", jobs)
+	}
+
+	// Once the operator deletes the active job, the new target can be created,
+	// across every online monitor agent.
+	if err := m.Observe().Jobs.Delete(res.Test.Monitor.JobID); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := m.StartProjectTest(ctx, fleet.StartProjectTestRequest{
+		ProjectID:     p2.ID,
+		TestID:        t3.ID,
+		CreateMonitor: true,
+		User:          "op",
+		LeadTime:      300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartProjectTest after deleting the active job: %v", err)
+	}
+	if res3.Test.Monitor.Mode != project.MonitorModeCreated {
+		t.Fatalf("t3 monitor = %+v, want created", res3.Test.Monitor)
+	}
+	if created, ok := m.Observe().Jobs.Get(res3.Test.Monitor.JobID); !ok || len(created.Agents) != 1 || created.Agents[0] != "mon1" {
+		t.Fatalf("created job = %+v, want run by every online monitor agent (mon1)", created)
 	}
 }

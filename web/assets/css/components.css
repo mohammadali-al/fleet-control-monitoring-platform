@@ -502,3 +502,32 @@ details[open] > summary { border-bottom: 1.5px solid var(--rule); }
 details > summary > .icon { transition: transform var(--dur-fast) var(--ease); }
 details[open] > summary > .icon { transform: rotate(180deg); }
 .stat__note .icon { display: inline-block; vertical-align: -0.15em; }
+
+/* ---------- Monitor charts (Chart.js, vendored): colour = agent, line style = probe ---------- */
+:root {
+  --agent-1: #22d3ee; --agent-2: #34d399; --agent-3: #60a5fa; --agent-4: #a78bfa;
+  --agent-5: #f472b6; --agent-6: #a3e635; --agent-7: #2dd4bf; --agent-8: #f4f4f0;
+}
+:root[data-theme="light"] {
+  --agent-1: #0e7490; --agent-2: #047857; --agent-3: #1d4ed8; --agent-4: #6d28d9;
+  --agent-5: #be185d; --agent-6: #4d7c0f; --agent-7: #0f766e; --agent-8: #292524;
+}
+.mchart-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--sp-2) var(--sp-4); margin-bottom: var(--sp-2); }
+.mchart-head__cap { display: flex; flex-direction: column; gap: 0.15rem; min-width: 0; }
+.mchart { position: relative; height: 16rem; }
+.mchart canvas { position: absolute; inset: 0; width: 100% !important; height: 100% !important; }
+.mchart .chart-ph__label { z-index: 1; }
+.mchart-legend { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--sp-1) var(--sp-4); margin-left: auto; font-size: var(--fs-xs); color: var(--text-muted); }
+.mchart-legend__group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.15rem 0.5rem; }
+.mchart-legend__title { color: var(--text-faint); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+.mchart-key { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.1rem 0.35rem; border: 1px solid transparent; background: transparent; color: var(--text); font: inherit; cursor: pointer; }
+.mchart-key:hover, .mchart-key:focus-visible { border-color: var(--border-strong); }
+.mchart-key[aria-pressed="false"] { opacity: 0.4; text-decoration: line-through; }
+.mchart-key[data-idle="1"] { opacity: 0.55; }
+.mchart-swatch { width: 0.85rem; height: 0.85rem; flex: none; }
+.mchart-line { flex: none; color: var(--text-muted); }
+.mchart-mark { display: inline-flex; align-items: center; gap: 0.3rem; }
+.mchart-mark b { font-size: var(--fs-sm); line-height: 1; }
+.mchart-mark--fail b { color: var(--danger); }
+.mchart-mark--warn b { color: var(--warn); }
+.mchart-note { margin: var(--sp-1) 0 0; font-size: var(--fs-xs); color: var(--text-muted); }

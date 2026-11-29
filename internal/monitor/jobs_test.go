@@ -2,10 +2,12 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,24 +26,35 @@ func openJobs(t *testing.T) (*Jobs, string) {
 	return j, dir
 }
 
+// clearJobs deletes every job so a test can create another one (only one job
+// may be active at a time).
+func clearJobs(t *testing.T, j *Jobs) {
+	t.Helper()
+	for _, job := range j.List() {
+		if err := j.Delete(job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestCreateRequiresIPAndAllowsOptionalOrigin(t *testing.T) {
 	j, _ := openJobs(t)
 
-	if _, err := j.Create(Spec{Origin: "https://app.example.com"}, "mon-a"); !errors.Is(err, ErrIPRequired) {
+	if _, err := j.Create(Spec{Origin: "https://app.example.com"}, []string{"mon-a"}); !errors.Is(err, ErrIPRequired) {
 		t.Errorf("missing ip: %v, want ErrIPRequired", err)
 	}
-	if _, err := j.Create(Spec{IP: "not-an-ip"}, "mon-a"); !errors.Is(err, ErrBadIP) {
+	if _, err := j.Create(Spec{IP: "not-an-ip"}, []string{"mon-a"}); !errors.Is(err, ErrBadIP) {
 		t.Errorf("bad ip: %v, want ErrBadIP", err)
 	}
 	for _, bad := range []string{"app.example.com", "ftp://x:21", "https://", "https://h:99999", "https://h/path"} {
-		if _, err := j.Create(Spec{IP: "10.0.0.1", Origin: bad}, "mon-a"); !errors.Is(err, ErrBadOrigin) {
+		if _, err := j.Create(Spec{IP: "10.0.0.1", Origin: bad}, []string{"mon-a"}); !errors.Is(err, ErrBadOrigin) {
 			t.Errorf("origin %q: %v, want ErrBadOrigin", bad, err)
 		}
 	}
-	if _, err := j.Create(Spec{IP: "10.0.0.1", Paths: []string{"/x"}}, "mon-a"); !errors.Is(err, ErrPathNeedsOrg) {
+	if _, err := j.Create(Spec{IP: "10.0.0.1", Paths: []string{"/x"}}, []string{"mon-a"}); !errors.Is(err, ErrPathNeedsOrg) {
 		t.Errorf("path without origin: %v", err)
 	}
-	if _, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://h", Paths: []string{"nope"}}, "mon-a"); !errors.Is(err, ErrBadPath) {
+	if _, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://h", Paths: []string{"nope"}}, []string{"mon-a"}); !errors.Is(err, ErrBadPath) {
 		t.Errorf("bad path: %v", err)
 	}
 	if len(j.List()) != 0 {
@@ -49,7 +62,7 @@ func TestCreateRequiresIPAndAllowsOptionalOrigin(t *testing.T) {
 	}
 
 	// ip only: valid, ICMP only.
-	only, err := j.Create(Spec{IP: "10.0.0.1"}, "mon-a")
+	only, err := j.Create(Spec{IP: "10.0.0.1"}, []string{"mon-a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +71,8 @@ func TestCreateRequiresIPAndAllowsOptionalOrigin(t *testing.T) {
 	}
 
 	// ip + origin: origin normalised (port filled in), tcp + http + icmp, all on mon-b.
-	full, err := j.Create(Spec{IP: "10.0.0.1", Origin: "HTTPS://App.Example.com"}, "mon-b")
+	clearJobs(t, j)
+	full, err := j.Create(Spec{IP: "10.0.0.1", Origin: "HTTPS://App.Example.com"}, []string{"mon-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,19 +98,19 @@ func TestDNSTargetCreationAndValidation(t *testing.T) {
 	j, dir := openJobs(t)
 
 	// Validation failures for probe_types / dns fields leave no job behind.
-	if _, err := j.Create(Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{"bogus"}}, "mon-a"); !errors.Is(err, ErrBadProbeType) {
+	if _, err := j.Create(Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{"bogus"}}, []string{"mon-a"}); !errors.Is(err, ErrBadProbeType) {
 		t.Errorf("bad probe type: %v, want ErrBadProbeType", err)
 	}
-	if _, err := j.Create(Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{probe.TypeTCP}}, "mon-a"); !errors.Is(err, ErrOriginRequired) {
+	if _, err := j.Create(Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{probe.TypeTCP}}, []string{"mon-a"}); !errors.Is(err, ErrOriginRequired) {
 		t.Errorf("tcp without origin: %v, want ErrOriginRequired", err)
 	}
-	if _, err := j.Create(Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{probe.TypeHTTP}}, "mon-a"); !errors.Is(err, ErrOriginRequired) {
+	if _, err := j.Create(Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{probe.TypeHTTP}}, []string{"mon-a"}); !errors.Is(err, ErrOriginRequired) {
 		t.Errorf("http without origin: %v, want ErrOriginRequired", err)
 	}
-	if _, err := j.Create(Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{probe.TypeDNS}}, "mon-a"); !errors.Is(err, ErrDNSNameRequired) {
+	if _, err := j.Create(Spec{IP: "10.0.0.1", ProbeTypes: []probe.Type{probe.TypeDNS}}, []string{"mon-a"}); !errors.Is(err, ErrDNSNameRequired) {
 		t.Errorf("dns without name or origin: %v, want ErrDNSNameRequired", err)
 	}
-	if _, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://shop.example.test", ProbeTypes: []probe.Type{probe.TypeDNS}, DNSServer: "bad:99999"}, "mon-a"); !errors.Is(err, ErrBadDNSServer) {
+	if _, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://shop.example.test", ProbeTypes: []probe.Type{probe.TypeDNS}, DNSServer: "bad:99999"}, []string{"mon-a"}); !errors.Is(err, ErrBadDNSServer) {
 		t.Errorf("bad dns server: %v, want ErrBadDNSServer", err)
 	}
 	if len(j.List()) != 0 {
@@ -104,11 +118,12 @@ func TestDNSTargetCreationAndValidation(t *testing.T) {
 	}
 
 	// Origin + DNS-only target derives query name from Origin hostname.
+	clearJobs(t, j)
 	dnsFromOrigin, err := j.Create(Spec{
 		IP:         "10.0.0.1",
 		Origin:     "https://Shop.Example.test",
 		ProbeTypes: []probe.Type{probe.TypeDNS},
-	}, "mon-a")
+	}, []string{"mon-a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,15 +139,17 @@ func TestDNSTargetCreationAndValidation(t *testing.T) {
 	}
 
 	// DNS-only job without Origin uses DNSName and does not collide with IP-only ICMP job.
-	if _, err := j.Create(Spec{IP: "10.0.0.2"}, "mon-b"); err != nil {
+	clearJobs(t, j)
+	if _, err := j.Create(Spec{IP: "10.0.0.2"}, []string{"mon-b"}); err != nil {
 		t.Fatalf("ip-only icmp job: %v", err)
 	}
+	clearJobs(t, j)
 	dnsNoOrigin, err := j.Create(Spec{
 		IP:         "10.0.0.2",
 		ProbeTypes: []probe.Type{probe.TypeDNS},
 		DNSName:    "DNS.Example.Test.",
 		DNSServer:  "10.0.0.2",
-	}, "mon-c")
+	}, []string{"mon-c"})
 	if err != nil {
 		t.Fatalf("dns-only without origin: %v", err)
 	}
@@ -144,13 +161,14 @@ func TestDNSTargetCreationAndValidation(t *testing.T) {
 	}
 
 	// All four probe types (icmp, tcp, http, dns) together on one selected agent.
+	clearJobs(t, j)
 	all4, err := j.Create(Spec{
 		IP:         "10.0.0.3",
 		Origin:     "https://api.example.test",
 		Paths:      []string{"/health"},
 		ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeTCP, probe.TypeHTTP, probe.TypeDNS, probe.TypeDNS},
 		DNSServer:  "198.51.100.53:5353",
-	}, "mon-d")
+	}, []string{"mon-d"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,44 +193,40 @@ func TestDNSTargetCreationAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reloaded, ok := re.Get(dnsNoOrigin.ID)
-	if !ok || reloaded.DNSName != "dns.example.test" || reloaded.DNSServer != "10.0.0.2:53" || len(reloaded.Targets) != 1 || reloaded.Targets[0].Target.Type != probe.TypeDNS {
-		t.Errorf("reloaded dns job = %+v (ok=%v)", reloaded, ok)
+	reloaded, ok := re.Get(all4.ID)
+	if !ok || reloaded.DNSServer != "198.51.100.53:5353" || len(reloaded.Targets) != 4 || len(reloaded.ProbeTypes) != 4 {
+		t.Errorf("reloaded all4 job = %+v (ok=%v)", reloaded, ok)
 	}
 }
 
-func TestNoDuplicateIPOriginButOriginsAndPathsDiffer(t *testing.T) {
+func TestSingleActiveJobLockAndAddPath(t *testing.T) {
 	j, _ := openJobs(t)
-	first, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://app.example.com"}, "mon-a")
+	first, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://app.example.com"}, []string{"mon-a", "mon-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Same (ip, origin) - even spelled differently - is a duplicate.
-	for _, dup := range []Spec{
-		{IP: "10.0.0.1", Origin: "https://app.example.com"},
-		{IP: "10.0.0.1", Origin: "https://APP.example.com:443"},
-		{IP: "10.0.0.1", Origin: "https://app.example.com", Paths: []string{"/other"}},
-	} {
-		if _, err := j.Create(dup, "mon-b"); !errors.Is(err, ErrDuplicate) {
-			t.Errorf("Create(%+v) = %v, want ErrDuplicate", dup, err)
-		}
+	if active, ok := j.Active(); !ok || active.ID != first.ID {
+		t.Errorf("Active = %+v, %v", active, ok)
 	}
-	// Same origin, different ip; same ip, different origin (subdomain, port,
-	// scheme) and origin-less: all distinct identities.
-	for i, ok := range []Spec{
+
+	// Any second create is refused with the lock error naming the holder,
+	// whatever its target or agents: same (ip, origin), a different one, other agents.
+	for _, other := range []Spec{
+		{IP: "10.0.0.1", Origin: "https://app.example.com"},
 		{IP: "10.0.0.2", Origin: "https://app.example.com"},
-		{IP: "10.0.0.1", Origin: "https://api.example.com"},
-		{IP: "10.0.0.1", Origin: "https://app.example.com:8443"},
-		{IP: "10.0.0.1", Origin: "http://app.example.com"},
 		{IP: "10.0.0.1"},
 	} {
-		if _, err := j.Create(ok, fmt.Sprintf("x%d", i+1)); err != nil {
-			t.Errorf("Create(%+v) = %v, want ok", ok, err)
+		_, err := j.Create(other, []string{"mon-c"})
+		var ae *ActiveJobError
+		if !errors.Is(err, ErrMonitorActive) || !errors.As(err, &ae) || ae.Active.ID != first.ID {
+			t.Errorf("Create(%+v) = %v, want ActiveJobError for %s", other, err, first.ID)
 		}
 	}
+	if n := len(j.List()); n != 1 {
+		t.Errorf("jobs after refused creates = %d, want 1", n)
+	}
 
-	// Multiple paths of the same origin live in the one job on its bound agent.
+	// Multiple paths of the same origin live in the one job, on every agent.
 	more, err := j.AddPath(first.ID, "/health?full=1")
 	if err != nil {
 		t.Fatal(err)
@@ -220,10 +234,12 @@ func TestNoDuplicateIPOriginButOriginsAndPathsDiffer(t *testing.T) {
 	if len(more.Paths) != 2 || more.Paths[1] != "/health?full=1" {
 		t.Errorf("paths = %v", more.Paths)
 	}
+	perAgent := map[string]int{}
 	for _, at := range more.Targets {
-		if at.Agent != "mon-a" {
-			t.Errorf("AddPath target %s on %s, want mon-a", at.Target.ID, at.Agent)
-		}
+		perAgent[at.Agent]++
+	}
+	if len(perAgent) != 2 || perAgent["mon-a"] != perAgent["mon-b"] || perAgent["mon-a"] != 4 {
+		t.Errorf("AddPath targets per agent = %v, want 4 each on mon-a and mon-b", perAgent)
 	}
 	if again, _ := j.AddPath(first.ID, "/health?full=1"); len(again.Paths) != 2 {
 		t.Errorf("adding an existing path duplicated it: %v", again.Paths)
@@ -233,6 +249,186 @@ func TestNoDuplicateIPOriginButOriginsAndPathsDiffer(t *testing.T) {
 	}
 	if got, ok := j.Find("10.0.0.1", "https://app.example.com:443"); !ok || got.ID != first.ID {
 		t.Errorf("Find = %+v, %v", got, ok)
+	}
+
+	// Delete releases the lock; the history of the identity continues.
+	if err := j.Delete(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := j.Active(); ok {
+		t.Error("Active after delete")
+	}
+	for _, ok := range []Spec{
+		{IP: "10.0.0.2", Origin: "https://app.example.com"},
+		{IP: "10.0.0.1", Origin: "https://api.example.com"},
+		{IP: "10.0.0.1", Origin: "https://app.example.com:8443"},
+		{IP: "10.0.0.1", Origin: "http://app.example.com"},
+		{IP: "10.0.0.1"},
+	} {
+		clearJobs(t, j)
+		if _, err := j.Create(ok, []string{"mon-a"}); err != nil {
+			t.Errorf("Create(%+v) = %v, want ok", ok, err)
+		}
+	}
+}
+
+func TestConcurrentCreatesAdmitExactlyOneJob(t *testing.T) {
+	j, _ := openJobs(t)
+	const n = 8
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won, refused := 0, 0
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := j.Create(Spec{IP: fmt.Sprintf("10.0.1.%d", i+1)}, []string{"mon-a", "mon-b"})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				won++
+			case errors.Is(err, ErrMonitorActive):
+				refused++
+			default:
+				t.Errorf("Create: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if won != 1 || refused != n-1 || len(j.List()) != 1 {
+		t.Errorf("won=%d refused=%d jobs=%d, want 1/%d/1", won, refused, len(j.List()), n-1)
+	}
+}
+
+func TestMultiAgentCreateExpandsTargetsPerAgent(t *testing.T) {
+	j, dir := openJobs(t)
+	job, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com", ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeTCP, probe.TypeHTTP}},
+		[]string{" mon-b ", "mon-a", "mon-b", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(job.Agents) != 2 || job.Agents[0] != "mon-b" || job.Agents[1] != "mon-a" {
+		t.Fatalf("Agents = %v, want [mon-b mon-a] (trimmed, deduped, order kept)", job.Agents)
+	}
+	if len(job.Targets) != 6 {
+		t.Fatalf("targets = %d, want 3 per agent x 2 agents", len(job.Targets))
+	}
+	ids := func(agent string) []string {
+		var out []string
+		for _, tg := range j.ConfigFor(agent).Targets {
+			out = append(out, tg.ID)
+		}
+		return out
+	}
+	a, b := ids("mon-a"), ids("mon-b")
+	if len(a) != 3 || fmt.Sprint(a) != fmt.Sprint(b) {
+		t.Errorf("ConfigFor targets differ per agent: a=%v b=%v", a, b)
+	}
+	if got := ids("mon-z"); len(got) != 0 {
+		t.Errorf("unselected agent got targets: %v", got)
+	}
+	if load := j.AgentLoad(); load["mon-a"] != 3 || load["mon-b"] != 3 {
+		t.Errorf("AgentLoad = %v", load)
+	}
+
+	// No agents: refused, nothing created.
+	clearJobs(t, j)
+	for _, none := range [][]string{nil, {}, {"", "  "}} {
+		if _, err := j.Create(Spec{IP: "10.0.0.2"}, none); !errors.Is(err, ErrNoMonitorAgent) {
+			t.Errorf("Create with agents %q = %v, want ErrNoMonitorAgent", none, err)
+		}
+	}
+	if len(j.List()) != 0 {
+		t.Error("a refused create left a job behind")
+	}
+
+	// The per-target frequency override reaches the copy on every agent.
+	job, err = j.Create(Spec{IP: "10.0.0.3", Origin: "https://c.example.com"}, []string{"mon-a", "mon-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SetTargetInterval(job.ID, job.ID+"/icmp", 1500*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	for _, ag := range []string{"mon-a", "mon-b"} {
+		found := false
+		for _, tg := range j.ConfigFor(ag).Targets {
+			if tg.ID == job.ID+"/icmp" {
+				found = true
+				if tg.IntervalMS != 1500 {
+					t.Errorf("%s icmp interval = %d, want 1500", ag, tg.IntervalMS)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s has no icmp target", ag)
+		}
+	}
+
+	// Persistence keeps Agents; a legacy file without them derives them from the targets.
+	re, err := OpenJobs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := re.Get(job.ID); len(got.Agents) != 2 {
+		t.Errorf("reloaded Agents = %v", got.Agents)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "monitor", JobsFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Replace(string(raw), `"agents": [`, `"agents_x": [`, 1)
+	if err := os.WriteFile(filepath.Join(dir, "monitor", JobsFileName), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	re2, err := OpenJobs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := re2.Get(job.ID); len(got.Agents) != 2 {
+		t.Errorf("legacy-derived Agents = %v, want 2", got.Agents)
+	}
+}
+
+func TestLegacyMultiJobFileLoadsButRefusesCreate(t *testing.T) {
+	j, dir := openJobs(t)
+	if _, err := j.Create(Spec{IP: "10.0.0.1"}, []string{"mon-a"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "monitor", JobsFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Forge a second job the way an old (multi-job) version could have left it.
+	var f jobsFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	second := f.Jobs[0]
+	second.ID, second.IP, second.HistoryKey = "mj-0002", "10.0.0.9", HistoryKey("10.0.0.9", "")
+	f.Jobs = append(f.Jobs, second)
+	out, _ := json.Marshal(f)
+	if err := os.WriteFile(filepath.Join(dir, "monitor", JobsFileName), out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	re, err := OpenJobs(dir)
+	if err != nil {
+		t.Fatalf("legacy multi-job file must load: %v", err)
+	}
+	if len(re.List()) != 2 {
+		t.Fatalf("jobs = %d, want 2", len(re.List()))
+	}
+	if _, err := re.Create(Spec{IP: "10.0.0.5"}, []string{"mon-a"}); !errors.Is(err, ErrMonitorActive) {
+		t.Errorf("create with legacy jobs present = %v", err)
+	}
+	for _, jb := range re.List() {
+		if err := re.Delete(jb.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := re.Create(Spec{IP: "10.0.0.5"}, []string{"mon-a"}); err != nil {
+		t.Errorf("create after clearing: %v", err)
 	}
 }
 
@@ -252,77 +448,26 @@ func TestSpecFromURL(t *testing.T) {
 	}
 }
 
-func TestAssignsTargetsToAgents(t *testing.T) {
-	if MaxTargetsPerAgent != 10 {
-		t.Fatalf("MaxTargetsPerAgent = %d, want 10", MaxTargetsPerAgent)
-	}
+func TestNoPerAgentTargetCapAndConfigForAgent(t *testing.T) {
 	j, _ := openJobs(t)
-
-	// Job 1 with 10 targets (icmp + tcp + 8 http paths) fits on a single agent.
-	paths10 := []string{"/p1", "/p2", "/p3", "/p4", "/p5", "/p6", "/p7", "/p8"}
-	a, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com", Paths: paths10}, "mon-a")
+	// The old 10-targets-per-agent cap is gone: icmp + tcp + 11 http paths is fine.
+	var paths []string
+	for i := 1; i <= 11; i++ {
+		paths = append(paths, fmt.Sprintf("/p%d", i))
+	}
+	a, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com", Paths: paths}, []string{"mon-a"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("13-target job: %v", err)
 	}
-	if len(a.Targets) != 10 {
-		t.Fatalf("job a targets = %d, want 10", len(a.Targets))
+	if len(a.Targets) != 13 {
+		t.Fatalf("job targets = %d, want 13", len(a.Targets))
 	}
-	for _, at := range a.Targets {
-		if at.Agent != "mon-a" {
-			t.Errorf("target %s on %s, want mon-a", at.Target.ID, at.Agent)
-		}
+	if _, err := j.AddPath(a.ID, "/p12"); err != nil {
+		t.Errorf("AddPath past the old cap: %v", err)
 	}
-
-	// Exclusivity: mon-a already runs job a, so assigning another job to mon-a fails with ErrAgentBusy.
-	if _, err := j.Create(Spec{IP: "10.0.0.2"}, "mon-a"); !errors.Is(err, ErrAgentBusy) {
-		t.Errorf("busy agent: %v, want ErrAgentBusy", err)
-	}
-	// Empty agent ID is rejected.
-	if _, err := j.Create(Spec{IP: "10.0.0.2"}, ""); !errors.Is(err, ErrNoMonitorAgent) {
-		t.Errorf("empty agent: %v, want ErrNoMonitorAgent", err)
-	}
-
-	// AddPath on a full 10-target job rejects with ErrNoCapacity.
-	if _, err := j.AddPath(a.ID, "/p9"); !errors.Is(err, ErrNoCapacity) {
-		t.Errorf("AddPath past 10: %v, want ErrNoCapacity", err)
-	}
-
-	// Job needing > 10 targets (icmp + tcp + 9 http paths = 11) is rejected with ErrNoCapacity, leaving mon-b free.
-	paths11 := append(append([]string(nil), paths10...), "/p9")
-	if _, err := j.Create(Spec{IP: "10.0.0.3", Origin: "https://c.example.com", Paths: paths11}, "mon-b"); !errors.Is(err, ErrNoCapacity) {
-		t.Errorf(">10 targets: %v, want ErrNoCapacity", err)
-	}
-
-	// Job 2 goes to mon-b (still free after the rejected 11-target create).
-	b, err := j.Create(Spec{IP: "10.0.0.2", Origin: "https://b.example.com"}, "mon-b")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, at := range b.Targets {
-		if at.Agent != "mon-b" {
-			t.Errorf("target %s on %s, want mon-b", at.Target.ID, at.Agent)
-		}
-	}
-	// Deleting a job frees its agent for a new job.
-	if err := j.Delete(b.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := j.Create(Spec{IP: "10.0.0.4"}, "mon-b"); err != nil {
-		t.Errorf("reusing freed agent mon-b: %v", err)
-	}
-
-	if _, ok := j.Find("10.0.0.3", ""); ok {
-		t.Error("failed create left a job")
-	}
-	for agent, n := range j.AgentLoad() {
-		if n > MaxTargetsPerAgent {
-			t.Errorf("agent %s overloaded: %d", agent, n)
-		}
-	}
-
 	// Config for an agent carries exactly its targets plus the server settings.
 	cfg := j.ConfigFor("mon-a")
-	if len(cfg.Targets) != 10 || cfg.IntervalMS <= 0 || cfg.TimeoutMS[probe.TypeHTTP] <= 0 {
+	if len(cfg.Targets) != 14 || cfg.IntervalMS <= 0 || cfg.TimeoutMS[probe.TypeHTTP] <= 0 {
 		t.Errorf("ConfigFor(mon-a) = %+v", cfg)
 	}
 	if got := j.ConfigFor("nobody"); len(got.Targets) != 0 {
@@ -332,7 +477,7 @@ func TestAssignsTargetsToAgents(t *testing.T) {
 
 func TestSettingsAndOverridesFlowIntoConfig(t *testing.T) {
 	j, _ := openJobs(t)
-	job, err := j.Create(Spec{IP: "10.0.0.1", Origin: "http://h.example.com"}, "mon-a")
+	job, err := j.Create(Spec{IP: "10.0.0.1", Origin: "http://h.example.com"}, []string{"mon-a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,11 +508,7 @@ func TestSettingsAndOverridesFlowIntoConfig(t *testing.T) {
 
 func TestPersistenceRoundTrip(t *testing.T) {
 	j, dir := openJobs(t)
-	a, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com", Paths: []string{"/", "/login"}}, "mon-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := j.Create(Spec{IP: "10.0.0.2"}, "mon-b")
+	a, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com", Paths: []string{"/", "/login"}}, []string{"mon-a", "mon-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,9 +516,6 @@ func TestPersistenceRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := j.SetSettings(Settings{IntervalMS: 900, TimeoutMS: map[probe.Type]int{probe.TypeICMP: 777}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := j.Delete(b.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -402,30 +540,32 @@ func TestPersistenceRoundTrip(t *testing.T) {
 	if fmt.Sprintf("%+v", got[0]) != fmt.Sprintf("%+v", want) {
 		t.Errorf("round trip changed the job:\n got %+v\nwant %+v", got[0], want)
 	}
-	if len(got[0].Paths) != 3 {
-		t.Errorf("paths = %v", got[0].Paths)
+	if len(got[0].Paths) != 3 || len(got[0].Agents) != 2 {
+		t.Errorf("paths = %v agents = %v", got[0].Paths, got[0].Agents)
 	}
 	if s := re.Settings(); s.IntervalMS != 900 || s.TimeoutMS[probe.TypeICMP] != 777 {
 		t.Errorf("settings = %+v", s)
 	}
-	// Uniqueness survives a reload.
-	if _, err := re.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com"}, "mon-c"); !errors.Is(err, ErrDuplicate) {
-		t.Errorf("duplicate after reload: %v", err)
+	// The single-job lock survives a reload.
+	if _, err := re.Create(Spec{IP: "10.0.0.8"}, []string{"mon-a"}); !errors.Is(err, ErrMonitorActive) {
+		t.Errorf("create after reload with an active job: %v", err)
 	}
-	// Exclusivity survives a reload.
-	if _, err := re.Create(Spec{IP: "10.0.0.8"}, "mon-a"); !errors.Is(err, ErrAgentBusy) {
-		t.Errorf("busy agent after reload: %v", err)
+	// IDs keep counting, not restarting; the history of the deleted
+	// (ip, origin) survives and is continued.
+	if err := re.Delete(a.ID); err != nil {
+		t.Fatal(err)
 	}
-	// IDs keep counting, not restarting.
-	c, err := re.Create(Spec{IP: "10.0.0.9"}, "mon-c")
+	b, err := re.Create(Spec{IP: "10.0.0.2"}, []string{"mon-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ID == a.ID || c.ID == b.ID {
-		t.Errorf("reused id %s", c.ID)
+	if b.ID == a.ID {
+		t.Errorf("reused id %s", b.ID)
 	}
-	// The history of the deleted (ip, origin) survives and is continued; mon-b was freed by Delete.
-	b2, err := re.Create(Spec{IP: "10.0.0.2"}, "mon-b")
+	if err := re.Delete(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	b2, err := re.Create(Spec{IP: "10.0.0.2"}, []string{"mon-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +594,7 @@ func TestCorruptJobsFileIsAnError(t *testing.T) {
 
 func TestFailedSaveRollsBack(t *testing.T) {
 	j, dir := openJobs(t)
-	if _, err := j.Create(Spec{IP: "10.0.0.1"}, "mon-a"); err != nil {
+	if _, err := j.Create(Spec{IP: "10.0.0.1"}, []string{"mon-a"}); err != nil {
 		t.Fatal(err)
 	}
 	// Make the directory unwritable by replacing it with a file.
@@ -465,7 +605,7 @@ func TestFailedSaveRollsBack(t *testing.T) {
 	if err := os.WriteFile(mon, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.Create(Spec{IP: "10.0.0.2"}, "mon-b"); err == nil {
+	if _, err := j.Create(Spec{IP: "10.0.0.2"}, []string{"mon-b"}); err == nil {
 		t.Fatal("create succeeded although it could not be saved")
 	}
 	if n := len(j.List()); n != 1 {
@@ -625,7 +765,7 @@ func TestFlusherRunFlushesPeriodicallyAndRecovers(t *testing.T) {
 
 func TestIngestLabelsHistoryAndIgnoresOtherTypes(t *testing.T) {
 	j, _ := openJobs(t)
-	job, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com"}, "mon-a")
+	job, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com"}, []string{"mon-a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -663,7 +803,7 @@ func TestIngestLabelsHistoryAndIgnoresOtherTypes(t *testing.T) {
 
 func TestConfigEnvelopeRoundTrip(t *testing.T) {
 	j, _ := openJobs(t)
-	if _, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com"}, "mon-a"); err != nil {
+	if _, err := j.Create(Spec{IP: "10.0.0.1", Origin: "https://a.example.com"}, []string{"mon-a"}); err != nil {
 		t.Fatal(err)
 	}
 	want := j.ConfigFor("mon-a")
