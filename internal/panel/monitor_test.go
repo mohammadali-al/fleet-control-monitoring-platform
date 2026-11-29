@@ -149,109 +149,146 @@ func TestMonitorCreateJobDNSAndProbeTypes(t *testing.T) {
 	}
 }
 
-func TestMonitorCreateJobAgentSelectionAndExclusivity(t *testing.T) {
-	e := newObsEnv(t, nil)
+func TestMonitorCreateJobMultiAgentAndSingleJobLock(t *testing.T) {
+	e := newObsEnv(t, func(e *obsEnv, _ *fleet.Observe) {
+		if err := e.reg.Add(registry.Machine{ID: "mon2", Role: registry.RoleMonitor, PrivateIPs: []string{"10.0.0.4"}, Provisioned: true}); err != nil {
+			t.Fatal(err)
+		}
+	})
 	e.waitState("mon1", fleet.StateOnline)
+	e.waitState("mon2", fleet.StateOnline)
 
-	// Missing, unknown, non-monitor, and offline agents all fail with 400.
+	// Missing, unknown, non-monitor, and offline agents all fail with 400
+	// (one bad agent in the list refuses the whole request).
+	if err := e.reg.Add(registry.Machine{
+		ID: "mon-off", Role: registry.RoleMonitor, PrivateIPs: []string{"10.0.0.99"}, Provisioned: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, bad := range []map[string]any{
 		{"ip": "198.51.100.10"},
 		{"ip": "198.51.100.10", "agent": ""},
-		{"ip": "198.51.100.10", "agent": "does-not-exist"},
-		{"ip": "198.51.100.10", "agent": "w1"},
+		{"ip": "198.51.100.10", "agents": []string{}},
+		{"ip": "198.51.100.10", "agents": []string{"does-not-exist"}},
+		{"ip": "198.51.100.10", "agents": []string{"mon1", "w1"}},
+		{"ip": "198.51.100.10", "agents": []string{"mon1", "mon-off"}},
 	} {
 		var errResp map[string]string
 		if code, _ := e.req("POST", "/api/monitor/jobs", bad, &errResp); code != http.StatusBadRequest || errResp["error"] == "" {
 			t.Errorf("POST /api/monitor/jobs %v = %d (%v), want 400 with error", bad, code, errResp)
 		}
 	}
+	var none struct {
+		Jobs []monitor.Job `json:"jobs"`
+	}
+	if e.req("GET", "/api/monitor/config", nil, &none); len(none.Jobs) != 0 {
+		t.Fatalf("a refused create left jobs behind: %+v", none.Jobs)
+	}
 
-	// Config advertises free agent with max=10 and busy=false.
 	type cfgAgent struct {
 		ID      string `json:"id"`
-		State   string `json:"state"`
 		Targets int    `json:"targets"`
-		Max     int    `json:"max"`
 		JobID   string `json:"job_id"`
 		Busy    bool   `json:"busy"`
 	}
-	var cfg struct {
-		Agents []cfgAgent `json:"agents"`
+	type cfgResp struct {
+		Agents      []cfgAgent `json:"agents"`
+		ActiveJobID string     `json:"active_job_id"`
 	}
-	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || len(cfg.Agents) != 1 {
-		t.Fatalf("config = %d %+v", code, cfg)
-	}
-	if cfg.Agents[0].ID != "mon1" || cfg.Agents[0].Max != 10 || cfg.Agents[0].Busy || cfg.Agents[0].JobID != "" {
-		t.Errorf("initial config agent = %+v", cfg.Agents[0])
-	}
-
-	// Job needing > 10 targets (icmp + tcp + 9 http paths = 11) is rejected with 409.
-	var errResp map[string]string
-	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
-		"url":   "https://over.example.test",
-		"ip":    "198.51.100.50",
-		"agent": "mon1",
-		"paths": []string{"/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9"},
-	}, &errResp); code != http.StatusConflict || errResp["error"] == "" {
-		t.Errorf(">10 targets = %d (%v), want 409", code, errResp)
+	var cfg cfgResp
+	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || cfg.ActiveJobID != "" {
+		t.Fatalf("initial config = %d %+v", code, cfg)
 	}
 
-	// Job with 10 targets (icmp + tcp + "/" from url + 7 extra paths) succeeds on mon1.
+	// One target, several agents: each agent gets the same target set.
 	var created struct{ Job monitor.Job }
 	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
-		"url":   "https://ok.example.test",
-		"ip":    "198.51.100.51",
-		"agent": "mon1",
-		"paths": []string{"/1", "/2", "/3", "/4", "/5", "/6", "/7"},
+		"url":    "https://ok.example.test",
+		"ip":     "198.51.100.51",
+		"agents": []string{"mon1", "mon2"},
 	}, &created); code != http.StatusCreated {
-		t.Fatalf("create 10-target job = %d", code)
+		t.Fatalf("create multi-agent job = %d", code)
 	}
-	if len(created.Job.Targets) != 10 {
-		t.Fatalf("targets = %d, want 10", len(created.Job.Targets))
+	if len(created.Job.Agents) != 2 || len(created.Job.Targets) != 6 {
+		t.Fatalf("job agents=%v targets=%d, want 2 agents x 3 targets", created.Job.Agents, len(created.Job.Targets))
+	}
+	for _, id := range []string{"mon1", "mon2"} {
+		eventually(t, id+" config pushed", func() bool {
+			e.mu.Lock()
+			l := e.links[id]
+			e.mu.Unlock()
+			return l != nil && len(l.sentOfType(channel.TypeMonConfig)) > 0
+		})
 	}
 
-	// Config now reports mon1 as busy with job_id set.
-	cfg.Agents = nil
-	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || len(cfg.Agents) != 1 {
+	cfg = cfgResp{}
+	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || cfg.ActiveJobID != created.Job.ID {
 		t.Fatalf("config after create = %d %+v", code, cfg)
 	}
-	if !cfg.Agents[0].Busy || cfg.Agents[0].JobID != created.Job.ID || cfg.Agents[0].Targets != 10 {
-		t.Errorf("busy config agent = %+v, want busy=true job_id=%s targets=10", cfg.Agents[0], created.Job.ID)
+	for _, a := range cfg.Agents {
+		if a.ID == "mon-off" {
+			continue
+		}
+		if !a.Busy || a.JobID != created.Job.ID || a.Targets != 3 {
+			t.Errorf("config agent = %+v, want assigned to %s with 3 targets", a, created.Job.ID)
+		}
 	}
 
-	// Second job on already-busy mon1 is rejected with 409 ErrAgentBusy.
-	errResp = nil
-	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
-		"ip":    "198.51.100.52",
-		"agent": "mon1",
-	}, &errResp); code != http.StatusConflict || !strings.Contains(errResp["error"], "already runs a job") {
-		t.Errorf("busy agent create = %d (%v), want 409 ErrAgentBusy", code, errResp)
+	// A second create (any target, any agent, legacy single agent form too) is refused 409 with active_job.
+	for _, body := range []map[string]any{
+		{"ip": "198.51.100.52", "agents": []string{"mon1"}},
+		{"ip": "198.51.100.52", "agent": "mon2"},
+		{"ip": "198.51.100.51", "url": "https://ok.example.test", "agents": []string{"mon1", "mon2"}},
+	} {
+		var refused struct {
+			Error     string `json:"error"`
+			ActiveJob struct {
+				ID     string   `json:"id"`
+				Agents []string `json:"agents"`
+			} `json:"active_job"`
+		}
+		if code, _ := e.req("POST", "/api/monitor/jobs", body, &refused); code != http.StatusConflict ||
+			refused.ActiveJob.ID != created.Job.ID || len(refused.ActiveJob.Agents) != 2 || !strings.Contains(refused.Error, "already active") {
+			t.Errorf("second create %v = %d %+v, want 409 with active_job %s", body, code, refused, created.Job.ID)
+		}
 	}
 
-	// Deleting the job frees mon1 again.
+	// Live exposes the active job; the frequency override reaches every agent's copy.
+	var live struct {
+		Job *struct {
+			ID         string   `json:"id"`
+			Agents     []string `json:"agents"`
+			ProbeTypes []string `json:"probe_types"`
+		} `json:"job"`
+	}
+	if code, _ := e.req("GET", "/api/monitor/live?window=60", nil, &live); code != http.StatusOK || live.Job == nil || live.Job.ID != created.Job.ID || len(live.Job.Agents) != 2 || len(live.Job.ProbeTypes) != 3 {
+		t.Errorf("live job = %d %+v", code, live.Job)
+	}
+	if code, _ := e.req("POST", "/api/monitor/jobs/"+created.Job.ID+"/interval", map[string]any{"target": created.Job.ID + "/icmp", "interval_ms": 2000}, nil); code != http.StatusOK {
+		t.Fatalf("interval = %d", code)
+	}
+	got, _ := e.obs.Jobs.Get(created.Job.ID)
+	n := 0
+	for _, at := range got.Targets {
+		if at.Target.ID == created.Job.ID+"/icmp" && at.Target.IntervalMS == 2000 {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Errorf("icmp interval override on %d agent copies, want 2", n)
+	}
+
+	// Deleting the job releases the lock; a new job can then be created.
 	if code, _ := e.req("POST", "/api/monitor/jobs/"+created.Job.ID+"/delete", map[string]string{}, nil); code != http.StatusOK {
 		t.Fatalf("delete = %d", code)
 	}
-	cfg.Agents = nil
-	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || cfg.Agents[0].Busy || cfg.Agents[0].JobID != "" {
-		t.Errorf("freed config agent = %+v", cfg.Agents)
+	cfg = cfgResp{}
+	if code, _ := e.req("GET", "/api/monitor/config", nil, &cfg); code != http.StatusOK || cfg.ActiveJobID != "" {
+		t.Errorf("config after delete = %d %+v", code, cfg)
 	}
-
-	// Offline monitor agent is rejected with 400.
-	if err := e.reg.Add(registry.Machine{
-		ID:          "mon-off",
-		Role:        registry.RoleMonitor,
-		PrivateIPs:  []string{"10.0.0.99"},
-		Provisioned: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	errResp = nil
-	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{
-		"ip":    "198.51.100.53",
-		"agent": "mon-off",
-	}, &errResp); code != http.StatusBadRequest || !strings.Contains(errResp["error"], "not online") {
-		t.Errorf("offline agent create = %d (%v), want 400 not online", code, errResp)
+	var again struct{ Job monitor.Job }
+	if code, _ := e.req("POST", "/api/monitor/jobs", map[string]any{"ip": "198.51.100.52", "agent": "mon1"}, &again); code != http.StatusCreated || len(again.Job.Agents) != 1 {
+		t.Errorf("create after delete = %d %+v", code, again.Job)
 	}
 }
 
@@ -424,7 +461,9 @@ func TestMonitorSPARouteInBundle(t *testing.T) {
 		"/ws/monitor",
 		"Probe types",
 		"Monitor agent",
-		"All monitor agents are assigned; free one or add another.",
+		"A monitor job is already active",
+		"Select all online",
+		"/assets/vendor/chartjs/chart.umd.js",
 		"DNS query name",
 		"Packets in interval",
 		"Semantic zoom",

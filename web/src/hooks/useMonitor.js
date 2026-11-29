@@ -23,6 +23,7 @@ export function useMonitor() {
     snapNowMs: 0,
     windowSec: 60,
     agents: [],
+    job: null,
     jobs: [],
     targets: {},
     commands: [],
@@ -67,6 +68,7 @@ export function useMonitor() {
         snapNowMs: Date.now(),
         windowSec: w,
         agents: [],
+        job: null,
         jobs: [],
         targets: {},
         commands: [],
@@ -92,6 +94,8 @@ export function useMonitor() {
           t: new Date(p.t).getTime(),
           ms: p.ms,
           ok: p.ok,
+          status: p.status || 0,
+          error: p.error || '',
         })),
       };
     });
@@ -100,6 +104,7 @@ export function useMonitor() {
       snapNowMs: d.now ? new Date(d.now).getTime() : Date.now(),
       windowSec: d.window_sec || w,
       agents: Array.isArray(d.agents) ? d.agents : [],
+      job: d.job || null,
       jobs: Array.isArray(d.jobs) ? d.jobs : [],
       targets: d.targets || {},
       commands: (Array.isArray(d.commands) ? d.commands : []).map((c) => ({
@@ -238,7 +243,7 @@ export function useMonitor() {
             };
           }
           if (p.history_key) s.history_key = p.history_key;
-          s.points.push({ t: new Date(p.t).getTime(), ms: p.ms, ok: p.ok });
+          s.points.push({ t: new Date(p.t).getTime(), ms: p.ms, ok: p.ok, status: p.status || 0, error: p.error || '' });
           if (s.points.length > 500) {
             s.points = s.points.filter((pt) => pt.t >= cutoff);
           }

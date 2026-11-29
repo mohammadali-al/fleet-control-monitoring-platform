@@ -29,7 +29,8 @@ import (
 //	GET  /api/monitor/history               persisted samples by metric + time range (History UI data source)
 //	GET  /api/monitor/config                jobs, probe settings, monitor agents and their load
 //	POST /api/monitor/settings              global frequency and timeouts (pushed to the agents)
-//	POST /api/monitor/jobs                  create a job {url, ip, agent, paths, interval_ms}
+//	POST /api/monitor/jobs                  create THE monitor job {url, ip, agents, paths, probe_types, interval_ms}
+//	                                        (one job system-wide; 409 + active_job while one exists)
 //	POST /api/monitor/jobs/{id}/delete      delete a job (its history is kept)
 //	POST /api/monitor/jobs/{id}/interval    per-target frequency override {target, interval_ms}
 func (s *server) routesMonitor(mux *http.ServeMux) {
@@ -47,7 +48,7 @@ func monitorStatus(err error) int {
 	switch {
 	case errors.Is(err, monitor.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, monitor.ErrDuplicate), errors.Is(err, monitor.ErrNoCapacity),
+	case errors.Is(err, monitor.ErrMonitorActive), errors.Is(err, monitor.ErrDuplicate), errors.Is(err, monitor.ErrNoCapacity),
 		errors.Is(err, monitor.ErrNoMonitorAgent), errors.Is(err, monitor.ErrAgentBusy):
 		return http.StatusConflict
 	case errors.Is(err, monitor.ErrIPRequired), errors.Is(err, monitor.ErrBadIP), errors.Is(err, monitor.ErrBadOrigin),
@@ -69,6 +70,38 @@ func windowFrom(r *http.Request) int {
 		return min(v, maxWindowSec)
 	}
 	return defaultWindowSec
+}
+
+// jobRef is the compact job description the page needs to label and key a chart.
+type jobRef struct {
+	ID         string   `json:"id"`
+	Label      string   `json:"label"`
+	Origin     string   `json:"origin,omitempty"`
+	IP         string   `json:"ip"`
+	Key        string   `json:"key"`
+	ProbeTypes []string `json:"probe_types"`
+	Agents     []string `json:"agents"`
+}
+
+func newJobRef(j monitor.Job) jobRef {
+	label := j.Origin
+	if label == "" && j.DNSName != "" {
+		label = "dns://" + j.DNSName
+	}
+	if label == "" {
+		label = j.IP
+	}
+	types := []string{}
+	for _, at := range j.Targets {
+		if t := string(at.Target.Type); !slices.Contains(types, t) {
+			types = append(types, t)
+		}
+	}
+	agents := j.Agents
+	if agents == nil {
+		agents = []string{}
+	}
+	return jobRef{ID: j.ID, Label: label + " · " + j.IP, Origin: j.Origin, IP: j.IP, Key: j.HistoryKey, ProbeTypes: types, Agents: agents}
 }
 
 type monAgent struct {
@@ -157,25 +190,17 @@ func (s *server) monLive(w http.ResponseWriter, r *http.Request, _ observer, o *
 	sort.Slice(agents, func(i, j int) bool { return agents[i].ID < agents[j].ID })
 
 	// Targets by history key, so the page can label and filter the lines.
-	type jobRef struct {
-		ID     string `json:"id"`
-		Label  string `json:"label"`
-		Origin string `json:"origin,omitempty"`
-		IP     string `json:"ip"`
-		Key    string `json:"key"`
-	}
 	jobs := []jobRef{}
+	var activeJob *jobRef          // the single active job (the lowest id if a legacy file holds several)
 	targets := map[string]string{} // target id -> "type address"
 	if o.Jobs != nil {
 		for _, j := range o.Jobs.List() {
-			label := j.Origin
-			if label == "" && j.DNSName != "" {
-				label = "dns://" + j.DNSName
+			ref := newJobRef(j)
+			jobs = append(jobs, ref)
+			if activeJob == nil {
+				c := ref
+				activeJob = &c
 			}
-			if label == "" {
-				label = j.IP
-			}
-			jobs = append(jobs, jobRef{ID: j.ID, Label: label + " · " + j.IP, Origin: j.Origin, IP: j.IP, Key: j.HistoryKey})
 			for _, t := range j.Targets {
 				targets[t.Target.ID] = string(t.Target.Type) + " " + t.Target.Address
 			}
@@ -202,7 +227,7 @@ func (s *server) monLive(w http.ResponseWriter, r *http.Request, _ observer, o *
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"now": now, "window_sec": win, "series": series, "agents": agents, "jobs": jobs, "targets": targets, "commands": cmds, "intervals": intervals,
+		"now": now, "window_sec": win, "series": series, "agents": agents, "job": activeJob, "jobs": jobs, "targets": targets, "commands": cmds, "intervals": intervals,
 	})
 }
 
@@ -268,7 +293,13 @@ func (s *server) monHistory(w http.ResponseWriter, r *http.Request, _ observer, 
 		writeJSON(w, http.StatusBadRequest, errBody("aggregate must be \"mean\""))
 		return
 	}
+	aggMode := strings.ToLower(strings.TrimSpace(q.Get("agg")))
+	if aggMode != "" && aggMode != "last" && aggMode != "min" && aggMode != "max" {
+		writeJSON(w, http.StatusBadRequest, errBody("agg must be \"last\", \"min\" or \"max\""))
+		return
+	}
 	hq := monitor.HistoryQuery{
+		Agg:        aggMode,
 		Metric:     metric,
 		Agent:      strings.TrimSpace(q.Get("agent")),
 		Target:     strings.TrimSpace(q.Get("target")),
@@ -573,18 +604,23 @@ func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o
 	}
 	load := o.Jobs.AgentLoad()
 	jobByAgent := map[string]string{}
+	activeID := ""
 	for _, jb := range jobs {
+		if activeID == "" {
+			activeID = jb.ID
+		}
 		for _, at := range jb.Targets {
 			if _, exists := jobByAgent[at.Agent]; !exists {
 				jobByAgent[at.Agent] = jb.ID
 			}
 		}
 	}
+	// busy / job_id mean "assigned to the active job"; they no longer make an
+	// agent unavailable (several agents share the one job).
 	type agent struct {
 		ID      string `json:"id"`
 		State   string `json:"state"`
 		Targets int    `json:"targets"`
-		Max     int    `json:"max"`
 		JobID   string `json:"job_id,omitempty"`
 		Busy    bool   `json:"busy"`
 	}
@@ -596,14 +632,13 @@ func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o
 				ID:      m.ID,
 				State:   m.State,
 				Targets: load[m.ID],
-				Max:     monitor.MaxTargetsPerAgent,
 				JobID:   jobID,
 				Busy:    jobID != "",
 			})
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"jobs": jobs, "settings": o.Jobs.Settings(), "agents": agents,
+		"jobs": jobs, "active_job_id": activeID, "settings": o.Jobs.Settings(), "agents": agents,
 		"bounds": map[string]int{"min_interval_ms": int(probe.MinInterval / time.Millisecond), "max_interval_ms": int(probe.MaxInterval / time.Millisecond)},
 	})
 }
@@ -662,7 +697,8 @@ func (s *server) monSettings(w http.ResponseWriter, r *http.Request, ob observer
 type jobBody struct {
 	URL        string   `json:"url"`
 	IP         string   `json:"ip"`
-	Agent      string   `json:"agent"`
+	Agents     []string `json:"agents"`
+	Agent      string   `json:"agent"` // legacy single-agent form; used only when agents is empty
 	Paths      []string `json:"paths"`
 	ProbeType  string   `json:"probe_type"`
 	ProbeTypes []string `json:"probe_types"`
@@ -684,27 +720,41 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 		writeJSON(w, http.StatusBadRequest, errBody("the frequency override is out of range"))
 		return
 	}
-	agentID := strings.TrimSpace(b.Agent)
-	if agentID == "" {
-		writeJSON(w, http.StatusBadRequest, errBody("monitor agent is required"))
-		return
-	}
-	var agentFound bool
-	var agentState string
-	for _, m := range s.be.Machines() {
-		if m.ID == agentID && m.Role == registry.RoleMonitor && !m.Removed {
-			agentFound = true
-			agentState = m.State
-			break
+	var agentIDs []string
+	for _, a := range b.Agents {
+		if a = strings.TrimSpace(a); a != "" && !slices.Contains(agentIDs, a) {
+			agentIDs = append(agentIDs, a)
 		}
 	}
-	if !agentFound {
-		writeJSON(w, http.StatusBadRequest, errBody("unknown monitor agent "+strconv.Quote(agentID)))
+	if len(agentIDs) == 0 {
+		if a := strings.TrimSpace(b.Agent); a != "" {
+			agentIDs = []string{a}
+		}
+	}
+	if len(agentIDs) == 0 {
+		writeJSON(w, http.StatusBadRequest, errBody("at least one monitor agent is required"))
 		return
 	}
-	if agentState != fleet.StateOnline {
-		writeJSON(w, http.StatusBadRequest, errBody("monitor agent "+agentID+" is not online ("+agentState+")"))
-		return
+	// Every selected agent must be a registered, online monitor agent; one bad
+	// id refuses the whole request (nothing is created).
+	machines := s.be.Machines()
+	for _, agentID := range agentIDs {
+		var found bool
+		var state string
+		for _, m := range machines {
+			if m.ID == agentID && m.Role == registry.RoleMonitor && !m.Removed {
+				found, state = true, m.State
+				break
+			}
+		}
+		if !found {
+			writeJSON(w, http.StatusBadRequest, errBody("unknown monitor agent "+strconv.Quote(agentID)))
+			return
+		}
+		if state != fleet.StateOnline {
+			writeJSON(w, http.StatusBadRequest, errBody("monitor agent "+agentID+" is not online ("+state+")"))
+			return
+		}
 	}
 	var probeTypes []probe.Type
 	for _, pt := range b.ProbeTypes {
@@ -736,20 +786,30 @@ func (s *server) monCreateJob(w http.ResponseWriter, r *http.Request, ob observe
 			spec.Paths = append(spec.Paths, p)
 		}
 	}
-	job, err := o.Jobs.Create(spec, agentID)
+	job, err := o.Jobs.Create(spec, agentIDs)
 	if err != nil {
+		var active *monitor.ActiveJobError
+		if errors.As(err, &active) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "active_job": newJobRef(active.Active)})
+			return
+		}
 		writeJSON(w, monitorStatus(err), errBody(err.Error()))
 		return
 	}
 	if b.IntervalMS != 0 {
+		seen := map[string]bool{} // the same target id exists once per agent; one call updates all copies
 		for _, t := range job.Targets {
+			if seen[t.Target.ID] {
+				continue
+			}
+			seen[t.Target.ID] = true
 			if err := o.Jobs.SetTargetInterval(job.ID, t.Target.ID, time.Duration(b.IntervalMS)*time.Millisecond); err != nil {
 				s.log.Warn("monitor: frequency override", "component", "panel", "job", job.ID, "err", err)
 			}
 		}
 		job, _ = o.Jobs.Get(job.ID)
 	}
-	s.log.Info("monitor job created", "component", "panel", "operator", operatorFrom(r), "job", job.ID, "ip", job.IP, "origin", job.Origin)
+	s.log.Info("monitor job created", "component", "panel", "operator", operatorFrom(r), "job", job.ID, "ip", job.IP, "origin", job.Origin, "agents", job.Agents)
 	ob.PushMonitorConfigs(context.WithoutCancel(r.Context()))
 	writeJSON(w, http.StatusCreated, map[string]any{"job": job})
 }

@@ -86,6 +86,12 @@ type HistoryQuery struct {
 	// Step selects downsampled Prometheus range evaluation when > 0; zero
 	// returns raw persisted points via /api/v1/export.
 	Step time.Duration
+	// Agg selects how each step bucket is reduced when Step > 0: "" or "last"
+	// samples the last value at the step boundary (default), "min" or "max"
+	// take min_over_time / max_over_time across the bucket so a short outage
+	// (ok metric, min) or a non-2xx status (status metric, max) is not missed
+	// at coarse zoom. Ignored for raw queries (Step == 0).
+	Agg string
 }
 
 // HistoryPoint is one persisted sample point returned by a history query.
@@ -334,6 +340,11 @@ func (s *VMStore) QueryRange(ctx context.Context, q HistoryQuery) ([]HistorySeri
 	if q.Step < 0 {
 		return nil, fmt.Errorf("%w: step must be non-negative", ErrBadQuery)
 	}
+	switch q.Agg {
+	case "", "last", "min", "max":
+	default:
+		return nil, fmt.Errorf("%w: agg must be last, min or max", ErrBadQuery)
+	}
 	end := q.End
 	if end.IsZero() {
 		end = s.now().UTC()
@@ -351,6 +362,9 @@ func (s *VMStore) QueryRange(ctx context.Context, q HistoryQuery) ([]HistorySeri
 	defer cancel()
 
 	if q.Step > 0 {
+		if q.Agg == "min" || q.Agg == "max" {
+			sel = q.Agg + "_over_time(" + sel + "[" + formatStepSeconds(q.Step) + "])"
+		}
 		return s.queryMatrix(qctx, metric, sel, start, end, q.Step)
 	}
 	return s.queryExport(qctx, metric, sel, start, end)
@@ -547,6 +561,9 @@ func sortHistorySeries(byKey map[vmSeriesKey]*HistorySeries) []HistorySeries {
 		}
 		if out[i].Target != out[j].Target {
 			return out[i].Target < out[j].Target
+		}
+		if out[i].Type != out[j].Type {
+			return out[i].Type < out[j].Type
 		}
 		return out[i].HistoryKey < out[j].HistoryKey
 	})

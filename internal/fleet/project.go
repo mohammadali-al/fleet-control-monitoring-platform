@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,6 +31,10 @@ type StartProjectTestRequest struct {
 	TestID        string
 	MonitorJobID  string
 	CreateMonitor bool
+	// MonitorAgents are the monitor agents that run the job a test creates
+	// (create_monitor with no existing job for the target). Empty means every
+	// online monitor agent.
+	MonitorAgents []string
 	ProbeTypes    []probe.Type
 	Paths         []string
 	IntervalMS    int
@@ -112,6 +117,10 @@ func (m *Manager) StartProjectTest(ctx context.Context, req StartProjectTestRequ
 				Origin:     existing.Origin,
 				Mode:       project.MonitorModeAttached,
 			}
+		} else if active, ok := obs.Jobs.Active(); ok {
+			// Only one monitor job may be active system-wide and it is for a
+			// different target: refuse now, before the test lock is taken.
+			return StartProjectTestResult{}, &monitor.ActiveJobError{Active: active}
 		} else {
 			needCreateMonitor = true
 		}
@@ -213,35 +222,9 @@ func (m *Manager) StartProjectTest(ctx context.Context, req StartProjectTestRequ
 }
 
 func (m *Manager) createTestMonitorJob(ctx context.Context, jobs *monitor.Jobs, target maneuver.Target, req StartProjectTestRequest) (monitor.Job, error) {
-	busy := map[string]bool{}
-	for _, existing := range jobs.List() {
-		for _, at := range existing.Targets {
-			busy[at.Agent] = true
-		}
-	}
-	hasMonitor := false
-	var onlineIDs []string
-	for _, mc := range m.Machines() {
-		if mc.Role == registry.RoleMonitor && !mc.Removed {
-			hasMonitor = true
-			if mc.State == StateOnline {
-				onlineIDs = append(onlineIDs, mc.ID)
-			}
-		}
-	}
-	sort.Strings(onlineIDs)
-	chosen := ""
-	for _, id := range onlineIDs {
-		if !busy[id] {
-			chosen = id
-			break
-		}
-	}
-	if chosen == "" {
-		if !hasMonitor || len(onlineIDs) == 0 {
-			return monitor.Job{}, monitor.ErrNoMonitorAgent
-		}
-		return monitor.Job{}, monitor.ErrAgentBusy
+	agents := m.testMonitorAgents(req.MonitorAgents)
+	if len(agents) == 0 {
+		return monitor.Job{}, monitor.ErrNoMonitorAgent
 	}
 	spec := monitor.Spec{
 		IP:         target.IP,
@@ -253,12 +236,17 @@ func (m *Manager) createTestMonitorJob(ctx context.Context, jobs *monitor.Jobs, 
 			spec.Paths = append(spec.Paths, p)
 		}
 	}
-	job, err := jobs.Create(spec, chosen)
+	job, err := jobs.Create(spec, agents)
 	if err != nil {
 		return monitor.Job{}, err
 	}
 	if req.IntervalMS > 0 {
+		seen := map[string]bool{} // the same target id exists once per agent
 		for _, tgt := range job.Targets {
+			if seen[tgt.Target.ID] {
+				continue
+			}
+			seen[tgt.Target.ID] = true
 			if err := jobs.SetTargetInterval(job.ID, tgt.Target.ID, time.Duration(req.IntervalMS)*time.Millisecond); err != nil {
 				m.log.Warn("project test monitor interval override", "component", "fleet", "job", job.ID, "err", err)
 			}
@@ -269,6 +257,32 @@ func (m *Manager) createTestMonitorJob(ctx context.Context, jobs *monitor.Jobs, 
 	}
 	m.PushMonitorConfigs(context.WithoutCancel(ctx))
 	return job, nil
+}
+
+// testMonitorAgents resolves the agents that run a test-created monitor job:
+// the requested ids that are registered, online monitor agents, or (when none
+// are requested) every online monitor agent. Sorted, de-duplicated.
+func (m *Manager) testMonitorAgents(requested []string) []string {
+	online := map[string]bool{}
+	for _, mc := range m.Machines() {
+		if mc.Role == registry.RoleMonitor && !mc.Removed && mc.State == StateOnline {
+			online[mc.ID] = true
+		}
+	}
+	var out []string
+	if len(requested) == 0 {
+		for id := range online {
+			out = append(out, id)
+		}
+	} else {
+		for _, id := range requested {
+			if id = strings.TrimSpace(id); online[id] && !slices.Contains(out, id) {
+				out = append(out, id)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // StopProjectTest stops a running test's Maneuver and records completion in
