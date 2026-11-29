@@ -69,4 +69,4 @@ not touch. `check-app` is not available here, so the visual check of the banner 
   given) instead of in `Series.Write`.
 - Not in `touches` but new files: `internal/monitor/ingestor.go`, `internal/fleet/monhealth.go`, `internal/panel/monitor_stall.go`.
 
-<!-- wf: commits=PENDING left=- tests=server:pass blocked=no -->
+<!-- wf: commits=29e699e left=- tests=server:pass blocked=no -->
