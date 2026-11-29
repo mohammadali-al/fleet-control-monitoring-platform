@@ -456,7 +456,9 @@ func (s *VMStore) queryMatrix(ctx context.Context, metric, sel string, start, en
 	params.Set("end", end.UTC().Format(time.RFC3339Nano))
 	params.Set("step", formatStepSeconds(step))
 	params.Set("nocache", "1")
-	params.Set("latency_offset", "0s")
+	// VictoriaMetrics rejects exactly 0 (allowed range is [1ms ...]); 1ms is
+	// the smallest accepted value and keeps fresh samples visible.
+	params.Set("latency_offset", "1ms")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.baseURL+"/api/v1/query_range?"+params.Encode(), nil)
 	if err != nil {
