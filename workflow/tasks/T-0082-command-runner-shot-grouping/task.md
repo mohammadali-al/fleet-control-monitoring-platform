@@ -1,7 +1,7 @@
 ---
 id: T-0082
 title: command-runner-shot-grouping
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/pages/CommandsPage.jsx, web/src/hooks/, web/assets/css/components.css,
           web/assets/dist/app.js, web/assets/dist/app.css,
           internal/panel/api.go, internal/panel/command.go]

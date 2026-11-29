@@ -1,7 +1,7 @@
 ---
 id: T-0083
 title: monitor-revamp
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/monitor/, internal/panel/monitor.go, internal/fleet/project.go,
           web/src/pages/MonitorPage.jsx, web/src/hooks/, web/assets/css/components.css,
           web/assets/vendor/, web/assets/dist/app.js, web/assets/dist/app.css]
