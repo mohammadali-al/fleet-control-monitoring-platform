@@ -1,7 +1,7 @@
 ---
 id: T-0093
 title: agent-update-controls-reboot
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/fleet/update.go, internal/fleet/update_test.go, internal/fleet/fleet.go,
           internal/channel/envelope.go, internal/agent/monitor.go, internal/agent/agentdial.go,
           internal/agent/agent_test.go, internal/panel/api.go, internal/panel/machines.go,
