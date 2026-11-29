@@ -39,6 +39,9 @@ var (
 	ErrBadDNSServer    = errors.New("monitor: invalid dns server (want host or host:port)")
 	ErrDuplicate       = errors.New("monitor: a job for this (ip, origin) already exists")
 	ErrNotFound        = errors.New("monitor: no such job")
+	// ErrTargetImmutable rejects an edit that tries to change a job's target
+	// identity (ip, origin, dns name or dns server); delete and re-create instead.
+	ErrTargetImmutable = errors.New("monitor: a job's target (ip, origin, dns) cannot be changed; delete the job and create a new one")
 	ErrNoMonitorAgent  = errors.New("monitor: no monitor agents available")
 	// ErrMonitorActive is returned by Create while any monitor job exists: only
 	// one monitor job may be active system-wide (mirrors the single active-test
@@ -433,8 +436,11 @@ func (j *Jobs) Create(spec Spec, agentIDs []string) (Job, error) {
 }
 
 // Update applies spec and agentIDs to an existing job in place, preserving its
-// ID and CreatedAt, recomputing HistoryKey and Targets, remapping per-target
-// frequency overrides, and returning the added/kept/removed agent diff.
+// ID, CreatedAt and target identity (IP, Origin, DNSName, DNSServer, HistoryKey),
+// recomputing Targets from the new paths, probe types and agents, remapping
+// per-target frequency overrides, and returning the added/kept/removed agent
+// diff. A spec whose target identity differs from the job's fails with
+// ErrTargetImmutable and changes nothing.
 func (j *Jobs) Update(id string, spec Spec, agentIDs []string) (Job, AgentDiff, error) {
 	n, err := normalizeJobSpec(spec, agentIDs)
 	if err != nil {
@@ -447,10 +453,10 @@ func (j *Jobs) Update(id string, spec Spec, agentIDs []string) (Job, AgentDiff, 
 	if !ok {
 		return Job{}, AgentDiff{}, ErrNotFound
 	}
-	for otherID, other := range j.byID {
-		if otherID != id && other.HistoryKey == n.historyKey {
-			return Job{}, AgentDiff{}, ErrDuplicate
-		}
+	if n.ip != existing.IP || n.origin != existing.Origin ||
+		n.dnsServer != existing.DNSServer ||
+		effectiveDNSName(n.dnsName, n.origin) != effectiveDNSName(existing.DNSName, existing.Origin) {
+		return Job{}, AgentDiff{}, ErrTargetImmutable
 	}
 
 	beforeAgents := existing.Agents
@@ -462,13 +468,13 @@ func (j *Jobs) Update(id string, spec Spec, agentIDs []string) (Job, AgentDiff, 
 
 	updated := Job{
 		ID:         existing.ID,
-		IP:         n.ip,
-		Origin:     n.origin,
+		IP:         existing.IP,
+		Origin:     existing.Origin,
 		Paths:      n.paths,
 		ProbeTypes: n.probeTypes,
-		DNSName:    n.dnsName,
-		DNSServer:  n.dnsServer,
-		HistoryKey: n.historyKey,
+		DNSName:    existing.DNSName,
+		DNSServer:  existing.DNSServer,
+		HistoryKey: existing.HistoryKey,
 		Agents:     n.agents,
 		CreatedAt:  existing.CreatedAt,
 	}
@@ -495,6 +501,20 @@ func (j *Jobs) Update(id string, spec Spec, agentIDs []string) (Job, AgentDiff, 
 		return Job{}, AgentDiff{}, err
 	}
 	return *cloneJob(&updated), diff, nil
+}
+
+// effectiveDNSName is the query name a dns probe would use: the explicit name,
+// else the origin's host. It lets a job edit that toggles the dns probe type
+// (which only derives the name from the origin when required) compare equal.
+func effectiveDNSName(name, origin string) string {
+	if name != "" || origin == "" {
+		return name
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 func diffAgents(before, after []string) AgentDiff {
@@ -580,9 +600,6 @@ func applyIntervalSnapshot(targets []probe.Target, origin string, snap intervalS
 
 func updateEventDetail(before, after Job, diff AgentDiff) string {
 	var parts []string
-	if before.HistoryKey != after.HistoryKey {
-		parts = append(parts, fmt.Sprintf("key=%s->%s", before.HistoryKey, after.HistoryKey))
-	}
 	if len(diff.Added) > 0 {
 		parts = append(parts, "added="+strings.Join(diff.Added, ","))
 	}

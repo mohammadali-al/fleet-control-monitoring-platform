@@ -740,15 +740,14 @@ export function MonitorPage() {
         payload.paths = parsedPaths;
       }
     }
-    if (probeTypes.includes('dns')) {
+    const isEdit = Boolean(editingJobId);
+    // In edit mode the target identity (ip, origin, dns name/server) is immutable and is always sent
+    // back unchanged, whichever probe types are selected; the server refuses any difference.
+    if (isEdit || probeTypes.includes('dns')) {
       if (jobForm.dns_name.trim()) payload.dns_name = jobForm.dns_name.trim();
       if (jobForm.dns_server.trim()) payload.dns_server = jobForm.dns_server.trim();
     }
 
-    const isEdit = Boolean(editingJobId);
-    const prevJobKey = isEdit
-      ? (config?.jobs || []).find((j) => j.id === editingJobId)?.history_key || ''
-      : '';
     const r = isEdit ? await updateJob(editingJobId, payload) : await createJob(payload);
     setSavingJob(false);
     if (!r.ok) {
@@ -759,15 +758,6 @@ export function MonitorPage() {
       return;
     }
     const job = r.data.job;
-    if (
-      isEdit &&
-      job?.history_key &&
-      prevJobKey &&
-      job.history_key !== prevJobKey &&
-      history.historyKey === prevJobKey
-    ) {
-      history.setHistoryKey(job.history_key);
-    }
     setStatus({
       kind: 'ok',
       msg: isEdit
@@ -818,7 +808,8 @@ export function MonitorPage() {
     if (!editingJobId || !pendingEditFocusRef.current) return;
     pendingEditFocusRef.current = false;
     jobFormRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
-    urlInputRef.current?.focus?.();
+    // The target inputs are disabled in edit mode; focus the first editable control instead.
+    jobFormRef.current?.querySelector?.('input:not(:disabled)')?.focus?.();
   }, [editingJobId]);
 
   const handleDeleteJob = async (j) => {
@@ -2389,7 +2380,7 @@ export function MonitorPage() {
                   </h2>
                   <p>
                     {editingJobId
-                      ? 'Update target, paths, probe types, agents, or frequency in place without stopping monitoring.'
+                      ? 'Update paths, probe types, agents, or frequency in place without stopping monitoring. The target cannot be changed: delete the job and create a new one to monitor a different target.'
                       : 'One target, run by one or more monitor agents. Enter the URL first: the origin and path are derived from it.'}
                   </p>
                 </div>
@@ -2427,6 +2418,7 @@ export function MonitorPage() {
                     placeholder="https://shop.example.test/checkout"
                     aria-describedby="j-url-h"
                     value={jobForm.url}
+                    disabled={Boolean(editingJobId)}
                     onChange={(e) => handleUrlChange(e.target.value)}
                   />
                   <span className="field__hint" id="j-url-h">
@@ -2449,6 +2441,7 @@ export function MonitorPage() {
                       required
                       aria-describedby="j-ip-h"
                       value={jobForm.ip}
+                      disabled={Boolean(editingJobId)}
                       onChange={(e) => setJobForm((p) => ({ ...p, ip: e.target.value }))}
                     />
                     <span className="field__hint" id="j-ip-h">
@@ -2570,7 +2563,7 @@ export function MonitorPage() {
                   </span>
                 </fieldset>
 
-                {dnsSelected && (
+                {(dnsSelected || (editingJobId && (jobForm.dns_name || jobForm.dns_server))) && (
                   <div className="form-grid">
                     <div className="field">
                       <label htmlFor="j-dns-name">
@@ -2583,6 +2576,7 @@ export function MonitorPage() {
                         placeholder="shop.example.test"
                         required={!jobForm.url.trim()}
                         value={jobForm.dns_name}
+                        disabled={Boolean(editingJobId)}
                         onChange={(e) => setJobForm((p) => ({ ...p, dns_name: e.target.value }))}
                       />
                       <span className="field__hint">
@@ -2597,6 +2591,7 @@ export function MonitorPage() {
                         name="dns_server"
                         placeholder="system resolver, or 198.51.100.12:53"
                         value={jobForm.dns_server}
+                        disabled={Boolean(editingJobId)}
                         onChange={(e) => setJobForm((p) => ({ ...p, dns_server: e.target.value }))}
                       />
                       <span className="field__hint">

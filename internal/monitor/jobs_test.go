@@ -837,7 +837,8 @@ func TestUpdateJobInPlaceAndOverrideRemapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldKey := created.HistoryKey
+	origin := created.Origin
+	wantKey := created.HistoryKey
 
 	// Override icmp (1500ms) and /b (2500ms); leave /a and tcp at default (0).
 	if err := j.SetTargetInterval(created.ID, created.ID+"/icmp", 1500*time.Millisecond); err != nil {
@@ -848,12 +849,10 @@ func TestUpdateJobInPlaceAndOverrideRemapping(t *testing.T) {
 	}
 
 	updated, diff, err := j.Update(created.ID, Spec{
-		IP:         "10.0.0.9",
-		Origin:     "https://v2.example.com:8443",
+		IP:         "10.0.0.1",
+		Origin:     "https://app.example.com",
 		Paths:      []string{"/b", "/c"},
 		ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeHTTP, probe.TypeDNS},
-		DNSName:    "v2.example.com",
-		DNSServer:  "198.51.100.53",
 	}, []string{"mon-b", "mon-c"})
 	if err != nil {
 		t.Fatalf("Update = %v", err)
@@ -861,9 +860,9 @@ func TestUpdateJobInPlaceAndOverrideRemapping(t *testing.T) {
 	if updated.ID != created.ID || !updated.CreatedAt.Equal(created.CreatedAt) {
 		t.Errorf("identity changed: got (%s, %v), want (%s, %v)", updated.ID, updated.CreatedAt, created.ID, created.CreatedAt)
 	}
-	wantKey := "10.0.0.9|https://v2.example.com:8443"
-	if updated.HistoryKey != wantKey {
-		t.Errorf("HistoryKey = %q, want %q", updated.HistoryKey, wantKey)
+	if updated.HistoryKey != wantKey || updated.IP != created.IP || updated.Origin != created.Origin ||
+		updated.DNSName != created.DNSName || updated.DNSServer != created.DNSServer {
+		t.Errorf("target identity changed: %+v, want it unchanged from %+v", updated, created)
 	}
 	if hk, ok := j.HistoryKeyFor(updated.ID + "/icmp"); !ok || hk != wantKey {
 		t.Errorf("HistoryKeyFor = (%q, %v), want (%q, true)", hk, ok, wantKey)
@@ -885,26 +884,24 @@ func TestUpdateJobInPlaceAndOverrideRemapping(t *testing.T) {
 		for _, tgt := range cfg.Targets {
 			byAddr[tgt.Address] = tgt
 		}
-		if byAddr["10.0.0.9"].IntervalMS != 1500 {
-			t.Errorf("%s icmp IntervalMS = %d, want 1500", id, byAddr["10.0.0.9"].IntervalMS)
+		if byAddr["10.0.0.1"].IntervalMS != 1500 {
+			t.Errorf("%s icmp IntervalMS = %d, want 1500", id, byAddr["10.0.0.1"].IntervalMS)
 		}
-		if byAddr["https://v2.example.com:8443/b"].IntervalMS != 2500 {
-			t.Errorf("%s /b IntervalMS = %d, want 2500 (shifted from /http/1 to /http/0)", id, byAddr["https://v2.example.com:8443/b"].IntervalMS)
+		if byAddr[origin+"/b"].IntervalMS != 2500 {
+			t.Errorf("%s /b IntervalMS = %d, want 2500 (shifted from /http/1 to /http/0)", id, byAddr[origin+"/b"].IntervalMS)
 		}
-		if byAddr["https://v2.example.com:8443/c"].IntervalMS != 0 {
-			t.Errorf("%s /c IntervalMS = %d, want 0", id, byAddr["https://v2.example.com:8443/c"].IntervalMS)
+		if byAddr[origin+"/c"].IntervalMS != 0 {
+			t.Errorf("%s /c IntervalMS = %d, want 0", id, byAddr[origin+"/c"].IntervalMS)
 		}
-		if byAddr["v2.example.com"].IntervalMS != 0 || byAddr["v2.example.com"].Server != "198.51.100.53:53" {
-			t.Errorf("%s dns target = %+v", id, byAddr["v2.example.com"])
+		if byAddr["app.example.com"].IntervalMS != 0 || byAddr["app.example.com"].Type != probe.TypeDNS {
+			t.Errorf("%s dns target = %+v", id, byAddr["app.example.com"])
 		}
 	}
 
-	// Old history kept untouched; new history has updated event; disk round-trip matches.
-	if evs := j.History("10.0.0.1", "https://app.example.com"); len(evs) != 1 || evs[0].Kind != "created" || oldKey == wantKey {
-		t.Errorf("old history = %+v", evs)
-	}
-	if evs := j.History("10.0.0.9", "https://v2.example.com:8443"); len(evs) != 1 || evs[0].Kind != "updated" {
-		t.Errorf("new history = %+v", evs)
+	// History stays under the same key: created then updated; disk round-trip matches.
+	evs := j.History("10.0.0.1", "https://app.example.com")
+	if len(evs) != 2 || evs[0].Kind != "created" || evs[1].Kind != "updated" {
+		t.Errorf("history = %+v, want created then updated", evs)
 	}
 	re, err := OpenJobs(dir)
 	if err != nil {
@@ -921,18 +918,54 @@ func TestUpdateJobInPlaceAndOverrideRemapping(t *testing.T) {
 		}
 	}
 	uniformUp, _, err := j.Update(created.ID, Spec{
-		IP:         "10.0.0.9",
-		Origin:     "https://v2.example.com:8443",
+		IP:         "10.0.0.1",
+		Origin:     "https://app.example.com",
 		Paths:      []string{"/b", "/c", "/d"},
 		ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeTCP, probe.TypeHTTP},
 	}, []string{"mon-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if uniformUp.HistoryKey != wantKey {
+		t.Errorf("HistoryKey after second update = %q, want %q", uniformUp.HistoryKey, wantKey)
+	}
 	for _, at := range uniformUp.Targets {
 		if at.Target.IntervalMS != 2000 {
 			t.Errorf("uniform override not inherited by %+v", at.Target)
 		}
+	}
+}
+
+func TestUpdateJobRejectsTargetChange(t *testing.T) {
+	j, _ := openJobs(t)
+	created, err := j.Create(Spec{
+		IP:         "10.0.0.1",
+		Origin:     "https://app.example.com",
+		ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeHTTP},
+	}, []string{"mon-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Spec{IP: "10.0.0.1", Origin: "https://app.example.com", ProbeTypes: []probe.Type{probe.TypeICMP, probe.TypeHTTP}}
+	for name, mutate := range map[string]func(*Spec){
+		"ip":         func(s *Spec) { s.IP = "10.0.0.2" },
+		"origin":     func(s *Spec) { s.Origin = "https://other.example.com" },
+		"dns name":   func(s *Spec) { s.DNSName = "other.example.com" },
+		"dns server": func(s *Spec) { s.DNSServer = "198.51.100.53" },
+	} {
+		spec := base
+		mutate(&spec)
+		if _, _, err := j.Update(created.ID, spec, []string{"mon-a"}); !errors.Is(err, ErrTargetImmutable) {
+			t.Errorf("%s change: err = %v, want ErrTargetImmutable", name, err)
+		}
+	}
+	after, _ := j.Get(created.ID)
+	if after.HistoryKey != created.HistoryKey || after.IP != created.IP || after.Origin != created.Origin ||
+		len(after.Targets) != len(created.Targets) {
+		t.Errorf("rejected updates mutated job: %+v", after)
+	}
+	if evs := j.History("10.0.0.1", "https://app.example.com"); len(evs) != 1 {
+		t.Errorf("rejected updates wrote history: %+v", evs)
 	}
 }
 

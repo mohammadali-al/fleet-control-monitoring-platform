@@ -615,20 +615,19 @@ func TestMonitorUpdateJobInPlaceAndOrderedPush(t *testing.T) {
 	// omitted interval_ms keeps the uniform 1500ms override across new targets.
 	var updated struct{ Job monitor.Job }
 	if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID, map[string]any{
-		"url":         "https://v2.example.test",
-		"ip":          "198.51.100.20",
+		"url":         "https://v1.example.test",
+		"ip":          "198.51.100.10",
 		"agents":      []string{"mon2", "mon3"},
 		"paths":       []string{"/ready", "/metrics"},
 		"probe_types": []string{"icmp", "http", "dns"},
-		"dns_server":  "198.51.100.53",
 	}, &updated); code != http.StatusOK {
 		t.Fatalf("update job = %d", code)
 	}
 	if updated.Job.ID != job.ID || !updated.Job.CreatedAt.Equal(job.CreatedAt) {
 		t.Errorf("job identity changed: got %+v, want ID=%s CreatedAt=%v", updated.Job, job.ID, job.CreatedAt)
 	}
-	if updated.Job.HistoryKey != "198.51.100.20|https://v2.example.test:443" {
-		t.Errorf("HistoryKey = %q", updated.Job.HistoryKey)
+	if updated.Job.HistoryKey != job.HistoryKey || updated.Job.IP != job.IP || updated.Job.Origin != job.Origin {
+		t.Errorf("target identity changed: HistoryKey = %q, want %q", updated.Job.HistoryKey, job.HistoryKey)
 	}
 	if len(updated.Job.Paths) != 2 || updated.Job.Paths[0] != "/ready" || updated.Job.Paths[1] != "/metrics" {
 		t.Errorf("updated paths = %v, want [/ready /metrics]", updated.Job.Paths)
@@ -667,8 +666,8 @@ func TestMonitorUpdateJobInPlaceAndOrderedPush(t *testing.T) {
 	// Explicit interval_ms > 0 updates override; explicit 0 clears it.
 	updated = struct{ Job monitor.Job }{}
 	if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID, map[string]any{
-		"url":         "https://v2.example.test",
-		"ip":          "198.51.100.20",
+		"url":         "https://v1.example.test",
+		"ip":          "198.51.100.10",
 		"agents":      []string{"mon2", "mon3"},
 		"paths":       []string{"/ready"},
 		"probe_types": []string{"icmp", "http"},
@@ -683,8 +682,8 @@ func TestMonitorUpdateJobInPlaceAndOrderedPush(t *testing.T) {
 	}
 	updated = struct{ Job monitor.Job }{}
 	if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID, map[string]any{
-		"url":         "https://v2.example.test",
-		"ip":          "198.51.100.20",
+		"url":         "https://v1.example.test",
+		"ip":          "198.51.100.10",
 		"agents":      []string{"mon2", "mon3"},
 		"paths":       []string{"/ready"},
 		"probe_types": []string{"icmp", "http"},
@@ -706,10 +705,15 @@ func TestMonitorUpdateJobInPlaceAndOrderedPush(t *testing.T) {
 	}
 	for _, bad := range []map[string]any{
 		{"ip": "bad-ip", "agents": []string{"mon2"}},
-		{"ip": "198.51.100.20", "agents": []string{"mon-off"}},
-		{"ip": "198.51.100.20", "agents": []string{"does-not-exist"}},
-		{"ip": "198.51.100.20", "agents": []string{"w1"}},
-		{"ip": "198.51.100.20", "agents": []string{"mon2"}, "interval_ms": 100},
+		{"ip": "198.51.100.10", "agents": []string{"mon-off"}},
+		{"ip": "198.51.100.10", "agents": []string{"does-not-exist"}},
+		{"ip": "198.51.100.10", "agents": []string{"w1"}},
+		{"ip": "198.51.100.10", "agents": []string{"mon2"}, "interval_ms": 100},
+		// Target identity is immutable: a different ip, origin, dns name or dns server is refused.
+		{"url": "https://v1.example.test", "ip": "198.51.100.20", "agents": []string{"mon2"}},
+		{"url": "https://v2.example.test", "ip": "198.51.100.10", "agents": []string{"mon2"}},
+		{"url": "https://v1.example.test", "ip": "198.51.100.10", "agents": []string{"mon2"}, "dns_name": "other.example.test"},
+		{"url": "https://v1.example.test", "ip": "198.51.100.10", "agents": []string{"mon2"}, "dns_server": "198.51.100.53"},
 	} {
 		if code, _ := e.req("POST", "/api/monitor/jobs/"+job.ID, bad, nil); code != http.StatusBadRequest {
 			t.Errorf("POST /api/monitor/jobs/%s %v = %d, want 400", job.ID, bad, code)

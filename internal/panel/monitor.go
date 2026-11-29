@@ -56,7 +56,8 @@ func monitorStatus(err error) int {
 	case errors.Is(err, monitor.ErrIPRequired), errors.Is(err, monitor.ErrBadIP), errors.Is(err, monitor.ErrBadOrigin),
 		errors.Is(err, monitor.ErrBadPath), errors.Is(err, monitor.ErrPathNeedsOrg),
 		errors.Is(err, monitor.ErrBadProbeType), errors.Is(err, monitor.ErrOriginRequired),
-		errors.Is(err, monitor.ErrDNSNameRequired), errors.Is(err, monitor.ErrBadDNSServer):
+		errors.Is(err, monitor.ErrDNSNameRequired), errors.Is(err, monitor.ErrBadDNSServer),
+		errors.Is(err, monitor.ErrTargetImmutable):
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError
