@@ -615,20 +615,40 @@ func TestFailedSaveRollsBack(t *testing.T) {
 
 // ---- monitor data flow ----
 
-// fakeLink is a SendFunc that can be taken down, and records what arrived.
+// fakeLink is a SendFunc that can be taken down, and records what arrived. With
+// bind it behaves like the main server: every batch that arrives is ingested
+// into sink and acknowledged back to the flusher (after the write).
 type fakeLink struct {
 	mu   sync.Mutex
 	up   bool
 	envs []channel.Envelope
+
+	f    *Flusher
+	ing  *Ingestor
+	sink *MemorySink
 }
 
-func (l *fakeLink) send(_ context.Context, env channel.Envelope) error {
+// bind makes the link an acking server for f, writing into a MemorySink.
+func (l *fakeLink) bind(f *Flusher) *MemorySink {
+	l.f, l.sink = f, &MemorySink{}
+	l.ing = NewIngestor(l.sink, nil)
+	return l.sink
+}
+
+func (l *fakeLink) send(ctx context.Context, env channel.Envelope) error {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if !l.up {
+		l.mu.Unlock()
 		return channel.ErrNotConnected
 	}
 	l.envs = append(l.envs, env)
+	f, ing := l.f, l.ing
+	l.mu.Unlock()
+	if f != nil && env.Type == channel.TypeMonData {
+		if ack, _ := ing.Process(ctx, "mon-a", env); ack != nil {
+			f.HandleAck(*ack)
+		}
+	}
 	return nil
 }
 
@@ -651,6 +671,7 @@ func result(target string, i int) probe.Result {
 func TestBacklogFlushesOnReconnectInOrder(t *testing.T) {
 	link := &fakeLink{}
 	f := NewFlusher(link.send, FlusherOptions{MaxBatch: 4})
+	sink := link.bind(f)
 	for i := range 10 {
 		f.Add(result("mj-0001/tcp", i))
 	}
@@ -665,7 +686,7 @@ func TestBacklogFlushesOnReconnectInOrder(t *testing.T) {
 	f.Add(result("mj-0001/tcp", 10))
 	f.Add(result("mj-0001/tcp", 11))
 
-	// Reconnect: the whole backlog goes out, oldest first, in 4-result batches.
+	// Reconnect: the whole backlog goes out, oldest first, in batches (formed batches are immutable so re-sends are identical).
 	link.setUp(true)
 	if err := f.Flush(context.Background()); err != nil {
 		t.Fatal(err)
@@ -673,18 +694,13 @@ func TestBacklogFlushesOnReconnectInOrder(t *testing.T) {
 	if f.Pending() != 0 {
 		t.Errorf("pending after flush = %d", f.Pending())
 	}
-	sink := &MemorySink{}
-	ing := NewIngestor(sink, nil)
 	envs := link.received()
-	if len(envs) != 3 {
-		t.Fatalf("%d envelopes, want 3 (12 results / 4)", len(envs))
+	if len(envs) != 4 {
+		t.Fatalf("%d envelopes, want 4 (batches formed at the first flush stay 4+4+2, then 2 more)", len(envs))
 	}
 	for _, env := range envs {
 		if env.Type != channel.TypeMonData {
 			t.Errorf("envelope type %q", env.Type)
-		}
-		if err := ing.Handle(context.Background(), "mon-a", env); err != nil {
-			t.Fatal(err)
 		}
 	}
 	got := sink.Samples()
@@ -698,25 +714,34 @@ func TestBacklogFlushesOnReconnectInOrder(t *testing.T) {
 	}
 }
 
-func TestFlusherKeepsRunningThroughOutageAndCapsBuffer(t *testing.T) {
+func TestFlusherMemoryCeilingStallsInsteadOfDroppingSilently(t *testing.T) {
 	link := &fakeLink{}
-	f := NewFlusher(link.send, FlusherOptions{MaxBuffered: 5})
+	var states []State
+	f := NewFlusher(link.send, FlusherOptions{MaxBuffered: 5, Now: func() time.Time { return time.Unix(1_700_000_000, 0) }, OnState: func(st State) { states = append(states, st) }})
+	sink := link.bind(f)
 	for i := range 8 {
 		f.Add(result("t", i))
 	}
-	if f.Pending() != 5 || f.Dropped() != 3 {
-		t.Errorf("pending/dropped = %d/%d, want 5/3 (oldest dropped)", f.Pending(), f.Dropped())
+	// The ceiling raises a stall at the next flush; nothing is dropped.
+	if err := f.Flush(context.Background()); !errors.Is(err, channel.ErrNotConnected) {
+		t.Fatalf("flush while down = %v", err)
 	}
+	if f.Pending() != 8 || f.Dropped() != 0 {
+		t.Errorf("pending/dropped = %d/%d, want 8/0 (never dropped silently)", f.Pending(), f.Dropped())
+	}
+	if len(states) != 1 || !states[0].Stalled {
+		t.Fatalf("states = %+v, want one stalled", states)
+	}
+	// Once the server is back the whole backlog is delivered and the stall clears.
 	link.setUp(true)
 	if err := f.Flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	sink := &MemorySink{}
-	for _, env := range link.received() {
-		_ = NewIngestor(sink, nil).Handle(context.Background(), "m", env)
+	if got := sink.Samples(); len(got) != 8 || got[0].Result.Latency != 0 {
+		t.Errorf("samples = %d, want all 8 oldest first", len(got))
 	}
-	if got := sink.Samples(); len(got) != 5 || got[0].Result.Latency != 3*time.Millisecond {
-		t.Errorf("samples after cap = %d (first %v), want the newest 5", len(got), got[0].Result.Latency)
+	if len(states) != 2 || states[1].Stalled || f.Stalled().Stalled {
+		t.Errorf("states after recovery = %+v", states)
 	}
 }
 
@@ -742,6 +767,7 @@ func TestFlusherRunFlushesPeriodicallyAndRecovers(t *testing.T) {
 	}
 	link := &fakeLink{}
 	f := NewFlusher(link.send, FlusherOptions{Interval: MinFlushInterval})
+	link.bind(f)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { f.Run(ctx); close(done) }()

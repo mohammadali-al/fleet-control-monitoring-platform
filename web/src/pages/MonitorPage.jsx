@@ -260,7 +260,7 @@ export function MonitorPage() {
   const palette = useChartPalette();
   const liveChartRef = useRef(null);
   const histChartRef = useRef(null);
-  const { summary: machinesSummary } = useMachines();
+  const { summary: machinesSummary, machines } = useMachines();
   const {
     win,
     setWin,
@@ -834,6 +834,9 @@ export function MonitorPage() {
       ? machinesSummary.monitors_online
       : liveSnapshot.agents.filter((a) => a.state === 'online').length;
   const allMonOnline = monitorsTotal > 0 && monitorsOnline === monitorsTotal;
+  const stalledAgents = (machines || []).filter(
+    (m) => m.role === 'monitor' && !m.removed && m.monitor_health && m.monitor_health.stalled
+  );
 
   const httpSelected = probeTypes.includes('http');
   const dnsSelected = probeTypes.includes('dns');
@@ -1193,6 +1196,27 @@ export function MonitorPage() {
           </svg>
           <div>
             The panel is running without a backend, so live probe charts and job configuration are unavailable.
+          </div>
+        </div>
+      )}
+
+      {stalledAgents.length > 0 && (
+        <div className="alert alert--danger" role="alert" id="mon-stalled" style={{ marginBottom: 'var(--sp-4)' }}>
+          <svg className="icon" aria-hidden="true">
+            <use href="#i-alert" />
+          </svg>
+          <div>
+            <strong>Monitor stalled.</strong>{' '}
+            {stalledAgents
+              .map((m) => {
+                const h = m.monitor_health;
+                const n = h.pending > 0 ? ` (${h.pending} results waiting)` : '';
+                return `${m.id}${n}`;
+              })
+              .join(', ')}{' '}
+            stopped probing because the main server has not confirmed its data for more than 10 minutes, so no new
+            samples are being taken and the charts will show a gap. Check that the main server and the monitor store
+            are reachable; probing resumes by itself once the buffered data is delivered.
           </div>
         </div>
       )}

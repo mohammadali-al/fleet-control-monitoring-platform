@@ -116,6 +116,24 @@ type monAgent struct {
 	LastAt   *time.Time `json:"last_at,omitempty"`
 	LastMs   float64    `json:"last_ms"`
 	LastType string     `json:"last_type,omitempty"`
+	// Stalled is true while the agent stopped probing because the main server
+	// has not confirmed its data for more than 10 minutes (T-0090).
+	Stalled       bool       `json:"stalled,omitempty"`
+	StalledReason string     `json:"stalled_reason,omitempty"`
+	StalledSince  *time.Time `json:"stalled_since,omitempty"`
+	Unconfirmed   int        `json:"unconfirmed,omitempty"`
+}
+
+// stallFrom copies a machine's reported delivery stall onto a monAgent.
+func (a *monAgent) stallFrom(h *fleet.MonitorHealth) {
+	if h == nil || !h.Stalled {
+		return
+	}
+	a.Stalled, a.StalledReason, a.Unconfirmed = true, h.Reason, h.Pending
+	if !h.Since.IsZero() {
+		t := h.Since
+		a.StalledSince = &t
+	}
 }
 
 const overlayIntervals = 12
@@ -155,7 +173,9 @@ func (s *server) monLive(w http.ResponseWriter, r *http.Request, _ observer, o *
 	byAgent := map[string]*monAgent{}
 	for _, m := range s.be.Machines() {
 		if m.Role == registry.RoleMonitor && !m.Removed {
-			byAgent[m.ID] = &monAgent{ID: m.ID, State: m.State}
+			a := &monAgent{ID: m.ID, State: m.State}
+			a.stallFrom(m.MonitorHealth)
+			byAgent[m.ID] = a
 		}
 	}
 	if o.Jobs != nil {
@@ -626,17 +646,22 @@ func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o
 		Targets int    `json:"targets"`
 		JobID   string `json:"job_id,omitempty"`
 		Busy    bool   `json:"busy"`
+		// Stalled: the agent stopped probing (data not confirmed for > 10 min).
+		Stalled       bool   `json:"stalled,omitempty"`
+		StalledReason string `json:"stalled_reason,omitempty"`
 	}
 	agents := []agent{}
 	for _, m := range s.be.Machines() {
 		if m.Role == registry.RoleMonitor && !m.Removed {
 			jobID := jobByAgent[m.ID]
 			agents = append(agents, agent{
-				ID:      m.ID,
-				State:   m.State,
-				Targets: load[m.ID],
-				JobID:   jobID,
-				Busy:    jobID != "",
+				ID:            m.ID,
+				State:         m.State,
+				Targets:       load[m.ID],
+				JobID:         jobID,
+				Busy:          jobID != "",
+				Stalled:       m.MonitorHealth != nil && m.MonitorHealth.Stalled,
+				StalledReason: stalledReason(m.MonitorHealth),
 			})
 		}
 	}

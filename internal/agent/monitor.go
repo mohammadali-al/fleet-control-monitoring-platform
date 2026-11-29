@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,9 +33,18 @@ type MonitorConfig struct {
 	// FlushInterval is how often probe results are sent to the main server;
 	// it is clamped to 2-3 s (monitor.Flusher). Zero means the default.
 	FlushInterval time.Duration
-	// MaxBuffered bounds the local backlog kept while the channel is down
-	// (oldest dropped first). Zero means monitor.DefaultMaxBuffered.
+	// MaxBuffered is the absolute memory ceiling on results the server has not
+	// confirmed (a safety net: reaching it stalls the monitor, see
+	// MaxUnackedAge). Zero means monitor.DefaultMaxBuffered.
 	MaxBuffered int
+	// MaxUnackedAge is the delivery time cap: when the oldest result the main
+	// server has not acknowledged is older than this the monitor stops probing
+	// and reports itself stalled. Zero means monitor.DefaultMaxUnackedAge (10
+	// minutes).
+	MaxUnackedAge time.Duration
+	// AckTimeout bounds the wait for the server's ack of one batch before it is
+	// re-sent. Zero means monitor.DefaultAckTimeout.
+	AckTimeout time.Duration
 	// Probers replaces or adds probers for their types (the four built-in
 	// probers are always registered first). Mostly for tests.
 	Probers []probe.Prober
@@ -54,9 +64,13 @@ type MonitorConfig struct {
 // Monitor is a running monitor agent: it listens for the main server on the
 // mTLS channel (server_dial, like the worker), runs the probe engine for the
 // targets the server pushes (mon-config), and flushes the results to the server
-// every 2-3 s (mon-data). While the channel is down the results stay buffered
-// and go out, oldest first, when it returns. A monitor agent has no shell, no
-// executor and no evidence capture, and it never stops probing on its own.
+// every 2-3 s (mon-data). Each batch is kept until the server acknowledges that
+// it persisted it (mon-data-ack, checksum-verified); while the channel is down,
+// or the server cannot persist, results stay buffered and go out, oldest first,
+// when it returns. If the oldest unconfirmed result gets older than the 10-minute
+// delivery cap the monitor stops probing and reports itself stalled (mon-state)
+// until the backlog is confirmed; it resumes by itself then. A monitor agent has
+// no shell, no executor and no evidence capture.
 type Monitor struct {
 	cfg      MonitorConfig
 	log      *slog.Logger
@@ -71,6 +85,10 @@ type Monitor struct {
 	mu   sync.Mutex
 	base context.Context // lifetime context, set by Run
 	svc  ServiceController
+
+	cfgMu   sync.Mutex   // serialises config apply against stall/resume
+	wanted  probe.Config // the config the server pushed (applied unless stalled)
+	stalled bool
 }
 
 // NewMonitor validates cfg and binds the channel listener.
@@ -92,7 +110,10 @@ func NewMonitor(cfg MonitorConfig) (*Monitor, error) {
 		svc = defaultServiceController()
 	}
 	m := &Monitor{cfg: cfg, log: cfg.Logger, base: context.Background(), svc: svc}
-	m.fl = monitor.NewFlusher(m.send, monitor.FlusherOptions{Interval: cfg.FlushInterval, MaxBuffered: cfg.MaxBuffered})
+	m.fl = monitor.NewFlusher(m.send, monitor.FlusherOptions{
+		Interval: cfg.FlushInterval, MaxBuffered: cfg.MaxBuffered,
+		MaxUnackedAge: cfg.MaxUnackedAge, AckTimeout: cfg.AckTimeout, OnState: m.onFlushState,
+	})
 	m.eng = probe.NewEngine(m.fl.Add)
 	for _, p := range cfg.Probers {
 		m.eng.Register(p)
@@ -150,11 +171,69 @@ func (m *Monitor) Connected() bool { return m.ln.Peer() != "" }
 // Pending is the number of probe results buffered and not yet sent.
 func (m *Monitor) Pending() int { return m.fl.Pending() }
 
-// Dropped is the number of results discarded because the buffer was full.
+// Dropped is the number of results discarded by the absolute memory ceiling
+// (zero in normal operation: the delivery time cap stops probing first).
 func (m *Monitor) Dropped() uint64 { return m.fl.Dropped() }
 
-// Config is the probe configuration currently applied.
-func (m *Monitor) Config() probe.Config { return m.eng.Config() }
+// Stalled reports whether probing is stopped because the main server has not
+// confirmed data within the delivery cap.
+func (m *Monitor) Stalled() bool {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	return m.stalled
+}
+
+// Config is the probe configuration the server pushed (it is the one running
+// unless the monitor is stalled).
+func (m *Monitor) Config() probe.Config {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	return m.wanted
+}
+
+// applyConfig records the pushed config and applies it unless stalled.
+func (m *Monitor) applyConfig(cfg probe.Config) {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
+	m.wanted = cfg
+	if !m.stalled {
+		m.eng.Apply(cfg) // idempotent: unchanged targets keep their loops
+	}
+}
+
+// onFlushState is the flusher's OnState: stop probing when delivery stalled,
+// resume when the backlog is confirmed, and tell the server either way.
+func (m *Monitor) onFlushState(st monitor.State) {
+	m.cfgMu.Lock()
+	m.stalled = st.Stalled
+	if st.Stalled {
+		m.eng.Apply(probe.Config{})
+	} else {
+		m.eng.Apply(m.wanted)
+	}
+	m.cfgMu.Unlock()
+	if st.Stalled {
+		m.log.Error("monitor stalled: probing stopped, the main server has not confirmed data", "component", "fleet-agent",
+			"reason", st.Reason, "pending", st.Pending, "oldest", st.Oldest)
+	} else {
+		m.log.Info("monitor delivery recovered: probing resumed", "component", "fleet-agent")
+	}
+	m.reportState(m.baseCtx())
+}
+
+// reportState sends the delivery state (mon-state) to the server; a failure is
+// fine, onConnect re-sends it.
+func (m *Monitor) reportState(ctx context.Context) {
+	st := m.fl.Stalled()
+	p := channel.MonStatePayload{Stalled: st.Stalled, Since: st.Since, Reason: st.Reason, Pending: st.Pending, OldestAt: st.Oldest, At: time.Now()}
+	env, err := channel.NewEnvelope(channel.TypeMonState, "mon-state", p)
+	if err == nil {
+		err = m.send(ctx, env)
+	}
+	if err != nil {
+		m.log.Debug("report monitor state", "component", "fleet-agent", "err", err)
+	}
+}
 
 // Run probes and flushes until ctx is cancelled, serving the channel the whole
 // time, then returns once everything has stopped.
@@ -212,6 +291,8 @@ func (m *Monitor) onConnect(peer string) {
 	if err != nil {
 		m.log.Warn("request config", "component", "fleet-agent", "err", err)
 	}
+	m.fl.Reconnected() // re-send the oldest un-acked batch now
+	m.reportState(m.baseCtx())
 	reportAgentVersion(m.baseCtx(), serviceSenderFunc(m.send), m.log, m.cfg.AgentVersion)
 	m.upd.onConnect()
 	m.pip.reportOnConnect()
@@ -238,6 +319,14 @@ func (m *Monitor) handle(ctx context.Context, env channel.Envelope) {
 	case channel.TypeAgentUpdate, channel.TypeAgentUpdateChunk:
 		m.upd.handleEnvelope(ctx, env)
 		return
+	case channel.TypeMonDataAck:
+		var ack channel.MonDataAckPayload
+		if err := json.Unmarshal(env.Payload, &ack); err != nil {
+			m.log.Warn("bad mon-data-ack", "component", "fleet-agent", "err", err)
+			return
+		}
+		m.fl.HandleAck(ack)
+		return
 	case channel.TypeMonConfig:
 	default:
 		m.log.Debug("ignoring envelope a monitor agent does not handle", "component", "fleet-agent", "type", env.Type)
@@ -245,7 +334,7 @@ func (m *Monitor) handle(ctx context.Context, env channel.Envelope) {
 	}
 	cfg, err := monitor.DecodeConfig(env)
 	if err == nil {
-		m.eng.Apply(cfg) // idempotent: unchanged targets keep their loops
+		m.applyConfig(cfg)
 		m.log.Info("monitor config applied", "component", "fleet-agent", "targets", len(cfg.Targets))
 	} else {
 		m.log.Warn("monitor config rejected", "component", "fleet-agent", "err", err)

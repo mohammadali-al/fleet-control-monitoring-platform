@@ -151,6 +151,14 @@ type MonitorIngestor interface {
 	Handle(ctx context.Context, agentID string, env channel.Envelope) error
 }
 
+// MonitorAckingIngestor is a MonitorIngestor that also reports what to
+// acknowledge: monitor.Ingestor implements it. The ack is sent only after the
+// batch is durably persisted, or as a NAK.
+type MonitorAckingIngestor interface {
+	MonitorIngestor
+	Process(ctx context.Context, agentID string, env channel.Envelope) (*channel.MonDataAckPayload, error)
+}
+
 // MonitorSource connects the manager to the monitor jobs and the sample sink:
 // ConfigFor is monitor.Jobs.ConfigFor (the targets, frequency and timeouts of
 // one monitor agent) and Ingest is a monitor.Ingestor writing into the Sink.
@@ -170,6 +178,8 @@ type MachineInfo struct {
 	Note     string            `json:"note,omitempty"`
 	Update   *AgentUpdateState `json:"agent_update,omitempty"`
 	Resource *ResourceState    `json:"resource,omitempty"`
+	// MonitorHealth is a monitor agent's reported delivery state (T-0090).
+	MonitorHealth *MonitorHealth `json:"monitor_health,omitempty"`
 }
 
 // ResourceState is the latest live machine-level resource telemetry reported by
@@ -199,6 +209,9 @@ type Summary struct {
 	NeedsAttention []string `json:"needs_attention"`
 	DiskWarn       []string `json:"disk_warn"`
 	DiskCritical   []string `json:"disk_critical"`
+	// MonitorsStalled lists the monitor agents that stopped probing because
+	// they could not deliver data for too long.
+	MonitorsStalled []string `json:"monitors_stalled"`
 }
 
 // Command is one entry of the command history (a queued, running or finished
@@ -281,6 +294,7 @@ type Manager struct {
 
 	resMu     sync.Mutex // guards resources
 	resources map[string]*ResourceState
+	monHealth map[string]*MonitorHealth // guarded by resMu
 
 	observeState // the Observe/Admin backends (observe.go)
 	maneuverState
@@ -352,6 +366,7 @@ func New(cfg Config) (*Manager, error) {
 		scPending:     map[string]chan channel.ServiceControlResultPayload{},
 		updates:       map[string]*AgentUpdateState{},
 		resources:     map[string]*ResourceState{},
+		monHealth:     map[string]*MonitorHealth{},
 		observeState:  newObserveState(),
 		maneuverState: newManeuverState(),
 		nodes:         map[string]*node{},
@@ -602,6 +617,10 @@ func (m *Manager) agentHandler(n *node, role string, next channel.Handler) chann
 			if role == registry.RoleMonitor {
 				m.ingestMonitorData(ctx, n, env)
 			}
+		case channel.TypeMonState:
+			if role == registry.RoleMonitor {
+				m.recordMonitorState(n, env)
+			}
 		case channel.TypePolicyAck:
 			if role == registry.RoleWorker {
 				m.recordPolicyAck(n, env)
@@ -781,17 +800,40 @@ func (m *Manager) PushMonitorConfigsOrdered(ctx context.Context, groups ...[]str
 	}
 }
 
-// ingestMonitorData hands one mon-data envelope to the ingest path. The agent
-// identity is the machine this link is verified against, never a field of the
-// batch. It runs on the link's read loop, so batches arrive in order.
+// ingestMonitorData hands one mon-data envelope to the ingest path and, once
+// the batch is verified and durably persisted (or rejected), acknowledges it
+// to the agent with a mon-data-ack. The agent identity is the machine this link
+// is verified against, never a field of the batch. It runs on the link's read
+// loop, so batches arrive in order.
 func (m *Manager) ingestMonitorData(ctx context.Context, n *node, env channel.Envelope) {
 	ing := m.monitorSource().Ingest
 	if ing == nil {
 		m.log.Debug("mon-data dropped: no ingest configured", "component", "fleet", "machine", n.id)
 		return
 	}
-	if err := ing.Handle(ctx, n.id, env); err != nil {
+	acker, ok := ing.(MonitorAckingIngestor)
+	if !ok {
+		if err := ing.Handle(ctx, n.id, env); err != nil {
+			m.log.Warn("ingest mon-data", "component", "fleet", "machine", n.id, "err", err)
+		}
+		return
+	}
+	ack, err := acker.Process(ctx, n.id, env)
+	if err != nil {
 		m.log.Warn("ingest mon-data", "component", "fleet", "machine", n.id, "err", err)
+	}
+	if ack == nil {
+		return
+	}
+	out, err := channel.NewEnvelope(channel.TypeMonDataAck, env.ID, ack)
+	if err == nil {
+		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = n.link.Send(sctx, out)
+		cancel()
+	}
+	if err != nil {
+		// The agent keeps the batch and re-sends; the ingest is idempotent.
+		m.log.Warn("send mon-data ack", "component", "fleet", "machine", n.id, "seq", ack.Seq, "err", err)
 	}
 }
 
@@ -874,6 +916,9 @@ func (m *Manager) info(mc registry.Machine, n *node) MachineInfo {
 	in.Machine.Online = in.State == StateOnline
 	in.Update = m.updateState(mc.ID)
 	in.Resource = m.resourceState(mc.ID)
+	if mc.Role == registry.RoleMonitor {
+		in.MonitorHealth = m.monitorHealth(mc.ID)
+	}
 	return in
 }
 
@@ -904,7 +949,7 @@ func (m *Manager) Machine(id string) (MachineInfo, bool) {
 
 // Summarize computes the Machines tiles (decommissioned machines are ignored).
 func Summarize(ms []MachineInfo) Summary {
-	s := Summary{NeedsAttention: []string{}, DiskWarn: []string{}, DiskCritical: []string{}}
+	s := Summary{NeedsAttention: []string{}, DiskWarn: []string{}, DiskCritical: []string{}, MonitorsStalled: []string{}}
 	for _, in := range ms {
 		if in.Removed {
 			continue
@@ -923,6 +968,10 @@ func Summarize(ms []MachineInfo) Summary {
 		}
 		if in.Provisioned && in.State != StateOnline {
 			s.NeedsAttention = append(s.NeedsAttention, in.ID+" "+in.State)
+		}
+		if in.Role == registry.RoleMonitor && in.MonitorHealth != nil && in.MonitorHealth.Stalled {
+			s.MonitorsStalled = append(s.MonitorsStalled, in.ID)
+			s.NeedsAttention = append(s.NeedsAttention, in.ID+" monitor stalled")
 		}
 		switch in.Disk.Status {
 		case "warn":

@@ -3,6 +3,7 @@ package agent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -29,7 +30,27 @@ func (okICMP) Probe(_ context.Context, _ probe.Target, _ time.Duration) probe.Re
 	return probe.Result{OK: true, Latency: time.Millisecond, Sent: 1, Received: 1}
 }
 
+// flakySink fails every write while down is set (a store outage the server
+// cannot persist through).
+type flakySink struct {
+	inner *monitor.MemorySink
+	mu    sync.Mutex
+	down  bool
+}
+
+func (f *flakySink) setDown(v bool) { f.mu.Lock(); f.down = v; f.mu.Unlock() }
+func (f *flakySink) Write(ctx context.Context, s []monitor.Sample) error {
+	f.mu.Lock()
+	down := f.down
+	f.mu.Unlock()
+	if down {
+		return errors.New("store unreachable")
+	}
+	return f.inner.Write(ctx, s)
+}
+
 type monEnv struct {
+	flaky   *flakySink
 	mgr     *fleet.Manager
 	mt      *fleettest.MTLS
 	mon     *fleettest.RunningMonitor
@@ -41,7 +62,9 @@ type monEnv struct {
 	url     string // the origin the HTTP target probes
 }
 
-func newMonEnv(t *testing.T) *monEnv {
+func newMonEnv(t *testing.T) *monEnv { return newMonEnvWith(t, nil) }
+
+func newMonEnvWith(t *testing.T, tune func(*agent.MonitorConfig)) *monEnv {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }))
 	t.Cleanup(srv.Close)
@@ -50,7 +73,11 @@ func newMonEnv(t *testing.T) *monEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mon, err := mt.StartMonitor("m1", agent.MonitorConfig{Probers: []probe.Prober{okICMP{}}, Logger: quiet()})
+	mcfg := agent.MonitorConfig{Probers: []probe.Prober{okICMP{}}, Logger: quiet()}
+	if tune != nil {
+		tune(&mcfg)
+	}
+	mon, err := mt.StartMonitor("m1", mcfg)
 	if err != nil {
 		t.Fatalf("StartMonitor: %v", err)
 	}
@@ -78,7 +105,7 @@ func newMonEnv(t *testing.T) *monEnv {
 		t.Fatal(err)
 	}
 	sink := &monitor.MemorySink{}
-	e := &monEnv{mt: mt, mon: mon, jobs: jobs, sink: sink, reg: reg, job: job, url: job.Origin}
+	e := &monEnv{flaky: &flakySink{inner: sink}, mt: mt, mon: mon, jobs: jobs, sink: sink, reg: reg, job: job, url: job.Origin}
 	e.mgr = e.newManager(t)
 	return e
 }
@@ -93,7 +120,7 @@ func (e *monEnv) newManager(t *testing.T) *fleet.Manager {
 	}
 	m, err := fleet.New(fleet.Config{
 		Registry: e.reg, Gate: gate, NewLink: e.mt.Factory(), PollInterval: 10 * time.Millisecond, Logger: quiet(),
-		Monitor: fleet.MonitorSource{ConfigFor: e.jobs.ConfigFor, Ingest: monitor.NewIngestor(e.sink, e.jobs.HistoryKeyFor)},
+		Monitor: fleet.MonitorSource{ConfigFor: e.jobs.ConfigFor, Ingest: monitor.NewIngestor(e.flaky, e.jobs.HistoryKeyFor)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -227,6 +254,68 @@ func TestMonitorBacklogFlushesOnReconnect(t *testing.T) {
 		}
 		last[s.Result.TargetID] = s.Result.Time
 	}
+	// The backfill added no duplicate points (same target, type and capture time).
+	assertNoDuplicates(t, e.sink.Samples())
+}
+
+func assertNoDuplicates(t *testing.T, samples []monitor.Sample) {
+	t.Helper()
+	type key struct {
+		target string
+		typ    probe.Type
+		ts     int64
+	}
+	seen := map[key]bool{}
+	for _, s := range samples {
+		k := key{s.Result.TargetID, s.Result.Type, s.Result.Time.UnixNano()}
+		if seen[k] {
+			t.Fatalf("duplicate point %+v", k)
+		}
+		seen[k] = true
+	}
+}
+
+// The store behind the server cannot persist: the server NAKs every batch, so
+// the monitor keeps them. Past the delivery cap it stops probing and reports
+// itself stalled (visible on the machine record); when the store is back the
+// backlog is delivered in full, the stall clears and probing resumes.
+func TestMonitorStallsPastTheDeliveryCapAndRecovers(t *testing.T) {
+	e := newMonEnvWith(t, func(c *agent.MonitorConfig) { c.MaxUnackedAge = 4 * time.Second })
+	tcpID := e.job.ID + "/tcp"
+	eventually(t, "m1 online", func() bool { return e.state() == fleet.StateOnline })
+	eventually(t, "first results", func() bool { a, _ := e.samplesFor(tcpID); return a > 0 })
+
+	e.flaky.setDown(true)
+	healthStalled := func() bool {
+		info, ok := e.mgr.Machine("m1")
+		return ok && info.MonitorHealth != nil && info.MonitorHealth.Stalled
+	}
+	eventually(t, "monitor stalled", func() bool { return e.mon.Stalled() && healthStalled() })
+	info, _ := e.mgr.Machine("m1")
+	if info.MonitorHealth.Reason == "" || info.MonitorHealth.Pending == 0 {
+		t.Errorf("stall without a reason or backlog: %+v", info.MonitorHealth)
+	}
+	if sum := fleet.Summarize(e.mgr.Machines()); len(sum.MonitorsStalled) != 1 || sum.MonitorsStalled[0] != "m1" {
+		t.Errorf("summary monitors_stalled = %v", sum.MonitorsStalled)
+	}
+
+	// Probing is stopped: the held backlog no longer grows, and nothing is dropped.
+	p1 := e.mon.Pending()
+	time.Sleep(2500 * time.Millisecond)
+	if p2 := e.mon.Pending(); p2 != p1 {
+		t.Errorf("backlog grew while stalled: %d -> %d", p1, p2)
+	}
+	if d := e.mon.Dropped(); d != 0 {
+		t.Errorf("%d results dropped", d)
+	}
+
+	// The store recovers: everything held is delivered, the stall clears, and
+	// probing resumes (new samples keep arriving).
+	e.flaky.setDown(false)
+	eventually(t, "stall cleared", func() bool { return !e.mon.Stalled() && !healthStalled() })
+	before := len(e.sink.Samples())
+	eventually(t, "probing resumed", func() bool { return len(e.sink.Samples()) > before+2 })
+	assertNoDuplicates(t, e.sink.Samples())
 }
 
 // The config exchange at the protocol level: the monitor asks for its config on
