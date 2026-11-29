@@ -80,3 +80,14 @@ Additional evidence reported by the supervisor in this conversation:
 No doer background processes remain. Retained task caches/logs are disposable.
 
 wf: {task: T-0091, branch: task/T-0091, deployment: passed, build: passed, server: "TestDiskStateDispatch failed twice after socket escalation", left: [/tmp/T-0091-go-cache, /tmp/T-0091-fixture-trace.log, /tmp/T-0091-deployment.log]}
+
+
+2026-11-29 — Bookkeeping correction. Implementation commit:
+`d7ced234eee3af9ab474596af419f0561f80fe85`. Deployment fixtures, build, syntax
+and warning-level ShellCheck passed; supervisor reran the final deployment suite
+successfully and inspected the final P2 fixes. Server tests failed twice at the
+reproduced baseline `TestDiskStateDispatch` race; T-0092 is independently fixing
+that race. No tests were rerun for this log-only append. No doer processes remain;
+the Go build cache and two disposable logs listed below still exist. No code changes.
+
+<!-- wf: commits=d7ced234eee3af9ab474596af419f0561f80fe85 left=/tmp/T-0091-go-cache,/tmp/T-0091-fixture-trace.log,/tmp/T-0091-deployment.log tests=server:fail,redis-auth:pass,build:pass,syntax:pass,shellcheck:pass blocked=no -->
