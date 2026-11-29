@@ -9,7 +9,7 @@ tests: [server]
 after: []
 shares: {}
 model: {claude: "sonnet high"}
-operator_check: "On Monitor → Probe config, the job row's edit (pencil) opens a FULL editor pre-filled with the job's current target (ip/origin), paths, probe types, monitor agents, and frequency — not just frequency. Changing any of them and applying UPDATES THE SAME job in place (same job id, history preserved) and re-pushes config to the agents, WITHOUT stopping monitoring (no delete+recreate, no gap for agents that stay). The row reflects the new config immediately."
+operator_check: "On Monitor → Probe config, the job row's edit (pencil) opens an editor pre-filled with the job's config. The TARGET (ip / origin / dns) is shown READ-ONLY and cannot be changed; the editable fields are paths, probe types, monitor agents, and frequency. Applying UPDATES THE SAME job in place (same job id and target identity, history preserved) and re-pushes config to the agents WITHOUT stopping monitoring (no gap for agents that stay). To monitor a different target, the operator deletes the job and creates a new one."
 ---
 
 ## Why
@@ -23,30 +23,38 @@ monitor keeps running.
 
 ## What to build
 
-**Backend (`internal/monitor/jobs.go`, `internal/panel/monitor.go`): an in-place job update.**
-1. A `Jobs.Update(id, spec, agentIDs)` (name the doer's choice) that re-applies a full spec to the EXISTING
-   job id: recompute `Targets` from the new origin/ip/paths/probe types across the new agent list, keep the
-   job id and `CreatedAt`, and validate exactly as `Create` does (agents online/monitor role, probe/origin
-   rules). It must **diff the agents**: agents that remain keep probing, **new** agents get config pushed,
-   **removed** agents get an empty config pushed (stop probing) — never tear down the whole job. Preserve
-   the frequency override where still applicable.
-2. New route `POST /api/monitor/jobs/{id}` (or `/{id}/update`) → handler mirroring `monCreateJob`
-   (`:710`) but calling `Update`; same request body shape as create (`url, ip, agents[], paths, probe_types,
-   dns_*, interval_ms`). Return the updated job. Reuse the create validation/error mapping. The single-active
-   lock is NOT triggered (we are editing the one active job, not creating a second).
+**The target identity (ip / origin / dns) is IMMUTABLE on edit (Option B, operator decision 2026-11-29).**
+A job = one target = one `history_key`/series. Editing never changes ip/origin/dns; to point at a different
+target the operator deletes the job and creates a new one. This keeps one job ↔ one target ↔ one history
+series, and makes the update simpler (no `history_key` recompute, no series/`setHistoryKey` switching).
 
-**Front-end (`MonitorPage.jsx`, `useMonitor.js`): full edit form.**
-3. The pencil opens the **same job form as create**, pre-filled from the job's current config (target,
-   paths, probe types, the multi-agent checkbox selection, frequency) in an "edit" mode with an **Apply**
-   button that calls the update endpoint (instead of create). Cancel leaves the job unchanged.
+**Backend (`internal/monitor/jobs.go`, `internal/panel/monitor.go`): an in-place job update.**
+1. A `Jobs.Update(id, spec, agentIDs)` (name the doer's choice) that re-applies the EDITABLE fields to the
+   EXISTING job — **keeping the existing ip / origin / dns / `HistoryKey` / id / `CreatedAt` unchanged**, and
+   recomputing `Targets` only from the new **paths / probe types** across the new **agent** list. It must
+   **reject** (or ignore with a clear error) any attempt to change ip/origin/dns — the handler should not
+   even accept a different target. Validate the editable fields as `Create` does. **Diff the agents**: agents
+   that remain keep probing, **new** agents get config pushed, **removed** agents get an empty config pushed
+   (stop probing) — never tear down the whole job. Preserve the frequency override where still applicable.
+2. New route `POST /api/monitor/jobs/{id}` (or `/{id}/update`) → handler mirroring `monCreateJob`
+   (`:710`) but calling `Update`; body carries the editable fields (`agents[], paths, probe_types, interval_ms`)
+   — the target fields, if sent, must match the existing job (reject a mismatch). Return the updated job.
+   Reuse the create validation/error mapping. The single-active lock is NOT triggered (editing the one job).
+
+**Front-end (`MonitorPage.jsx`, `useMonitor.js`): edit form.**
+3. The pencil opens the **same job form as create**, pre-filled from the job's current config, in an "edit"
+   mode. The **target fields (ip / origin / dns) are shown READ-ONLY / disabled** (so the operator sees what
+   is being edited but can't change identity); the editable inputs are **paths, probe types, the multi-agent
+   checkbox selection, and frequency**. An **Apply** button calls the update endpoint; **Cancel** leaves the
+   job unchanged.
 4. On apply success, the job row and Live/History reflect the new config; the monitor is not stopped.
 
 ## Design decisions to settle in review-1 (design-first)
 
-- **Changing the target identity (ip/origin → `history_key`).** Allowed per "change everything", but a new
-  target means a new `history_key`/series. Propose the behavior: keep the old series' history (it just stops
-  getting new points) and start the new one under the same job id — vs. restricting the edit to
-  paths/probes/agents/frequency and treating a target change as delete+create. Recommend one.
+- **Changing the target identity (ip/origin/dns → `history_key`) — DECIDED: NOT allowed (Option B).** The
+  target is immutable on edit; edit covers paths/probes/agents/frequency only; a target change is delete +
+  create. (This replaces the earlier "allow in place" direction — do not implement history_key recompute or
+  series switching.)
 - **Live reconfig semantics.** Confirm "the monitor should go on" = apply is a live re-push with no stop and
   no gap for unchanged agents; spell out the exact push sequence (add new → update existing → clear removed).
 - **Frequency override** handling when targets are recomputed (map the override onto the new target ids).
