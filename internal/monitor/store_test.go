@@ -376,9 +376,10 @@ func TestVMStoreValidation(t *testing.T) {
 }
 
 func TestQueryRangeAggWrapsSelectorOverTheStep(t *testing.T) {
-	var queries []string
+	var queries, offsets []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		queries = append(queries, r.URL.Query().Get("query"))
+		offsets = append(offsets, r.URL.Query().Get("latency_offset"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`))
 	}))
@@ -404,5 +405,11 @@ func TestQueryRangeAggWrapsSelectorOverTheStep(t *testing.T) {
 	}
 	if fmt.Sprint(queries) != fmt.Sprint(want) {
 		t.Errorf("queries = %q, want %q", queries, want)
+	}
+	// VictoriaMetrics rejects latency_offset=0 (allowed range starts at 1ms).
+	for i, off := range offsets {
+		if off != "1ms" {
+			t.Errorf("request %d latency_offset = %q, want %q (never 0/0s)", i, off, "1ms")
+		}
 	}
 }
