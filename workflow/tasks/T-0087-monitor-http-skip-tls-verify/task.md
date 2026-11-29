@@ -1,7 +1,7 @@
 ---
 id: T-0087
 title: monitor-http-skip-tls-verify
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/probe/http.go, internal/probe/http_test.go]
 tests: [server]
 after: []
