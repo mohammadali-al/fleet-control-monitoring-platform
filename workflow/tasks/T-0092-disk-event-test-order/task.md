@@ -1,7 +1,7 @@
 ---
 id: T-0092
 title: disk-event-test-order
-state: ready
+state: merged
 touches: [internal/fleet/fleet_test.go]
 tests: [server]
 after: []

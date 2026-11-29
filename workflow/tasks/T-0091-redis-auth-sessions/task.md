@@ -1,7 +1,7 @@
 ---
 id: T-0091
 title: redis-auth-sessions
-state: ready
+state: merged
 touches: [deploy/install-server.sh, deploy/upgrade-server.sh, deploy/uninstall-server.sh, deploy/authelia/configuration.yml, deploy/proxy/compose.yml, deploy/README.md, deploy/REQUIREMENTS.md, README.md]
 tests: [server, scripts/test-redis-auth.sh]
 after: [T-0067, T-0084]

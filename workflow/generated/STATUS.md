@@ -84,6 +84,8 @@ _none_
 - **T-0078** agent-resource-telemetry  `after: [T-0053, T-0059]`
 - **T-0079** resource-actual-values-version-col  `after: [T-0078]`
 - **T-0080** monitor-agent-per-job-selection  `after: [T-0058]`
+- **T-0091** redis-auth-sessions  `after: [T-0067, T-0084]`
+- **T-0092** disk-event-test-order  `after: []`
 
 ## Blocked
 _none_
