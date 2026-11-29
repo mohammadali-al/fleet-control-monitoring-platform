@@ -30,24 +30,32 @@ Two monitor-chart refinements requested by the operator, building on T-0083 and 
   Live/response-time view.)
 
 **Part B — response-time threshold coloring (reference `uptime-monitor`).**
-- Thresholds (ms): **< 1000 green · 1000–2000 orange · 2000–3000 darker orange · > 3000 red** (match the
-  reference's green/orange/dark-orange/red bands). Define as CSS variables in `components.css` (theme-aware).
-- **Data dots:** fill each point by its own response-time threshold color (currently dots are agent-colored
-  at `monitorChart.js:155`).
-- **Background:** faint horizontal **threshold zones** across the plot area (a green band up to 1s, amber
-  1–2s, …, red above 3s) so the severity scale is always visible behind the lines (a Chart.js background/zones
-  plugin or a CSS-layered backdrop aligned to `chartArea`).
-- **Legend:** add a **threshold key** (the four color swatches + their ranges) alongside the existing
-  agent-color and probe-style keys.
 
-## Design decision to settle in review-1 (design-first)
+**Encoding is LOCKED by the supervisor (do NOT re-decide it; implement exactly this).** Three dimensions,
+three channels, so nothing is lost with multiple agents:
+- **Agent → line stroke color** (`--agent-1..8`, unchanged from T-0083) **+ a thin agent-colored dot border**
+  (so each dot still ties to its line). Identity stays on the line.
+- **Probe type → line dash style** (HTTP solid, TCP dashed, ICMP dotted, DNS dash-dot; unchanged from T-0083).
+- **Response time → threshold color**, applied to:
+  - **Dot FILL:** each point filled by its band color (currently dots are agent-colored at `monitorChart.js:155` — change the FILL to threshold, keep the BORDER agent-colored).
+  - **Background ZONES:** faint horizontal bands across the plot area (green up to 1s, orange 1–2s,
+    dark-orange 2–3s, red above 3s) so the severity scale is always visible behind the lines — a Chart.js
+    background/zones plugin or a CSS-layered backdrop aligned to `chartArea`. Keep them **faint** (low
+    opacity) so saturated agent line strokes stay readable on top.
+  - **Legend THRESHOLD key:** four swatches + their ranges, alongside the existing agent-color and probe-style keys.
+- Thresholds (ms): **≤ 1000 green · 1000–2000 orange · 2000–3000 darker orange · > 3000 red** (match the
+  reference). Define as theme-aware CSS variables in `components.css`.
+- **Do NOT recolor the line stroke by threshold** (that would make two agents on the same probe
+  indistinguishable). The line stays agent-colored; only dots/background/legend carry threshold color.
+- Apply the threshold coloring to **both Live and History** charts (consistent); Part A's fixed floor is Live only.
 
-- **Encoding reconciliation (important):** T-0083 set **line color = agent**, **line style = probe**, with a
-  legend mapping colors→agents. Threshold coloring must not destroy agent identity. Recommended and to confirm:
-  keep the **line stroke = agent color** (identity), color only the **dots** by threshold, add the **background
-  zones** and a **threshold legend key**. Propose exactly how dots+zones read cleanly with multiple agents
-  (e.g. dot fill = threshold, thin dot border = agent color, or similar), and whether threshold coloring
-  applies to History too or Live only. Recommend one and show it.
+## Design-first scope (narrowed)
+
+The encoding above is decided — `review-1.md` does NOT re-open it. The design phase only needs to confirm the
+**rendering approach**: how the background threshold zones are drawn and kept aligned to `chartArea` across
+resize/zoom and both themes, how dot fill-vs-border is applied per point, exact threshold color values that
+stay clear of the reserved failed-red / non-2xx-amber markers, and the Part A axis-floor math. Write that to
+`review-1.md` and STOP for a quick supervisor confirm before coding.
 
 ## Out of scope
 
@@ -77,7 +85,8 @@ Two monitor-chart refinements requested by the operator, building on T-0083 and 
 
 ## Notes for the doer
 
-- **Design-first:** write `review-1.md` covering the fixed-axis floor, the threshold palette + where it's
-  applied (dots, background zones, legend), and the encoding-reconciliation decision above; STOP for
-  supervisor review before coding.
+- **Design-first (narrowed):** the encoding is LOCKED (see Part B) — do NOT re-decide it. `review-1.md` only
+  confirms the rendering approach (background-zone drawing + chartArea alignment across resize/zoom/theme,
+  dot fill-vs-border, exact threshold colors clear of the reserved markers, Part A axis-floor math); STOP for
+  a quick supervisor confirm before coding.
 - Keep the terminal/hacker skin; use the reference app for the exact threshold feel. Panel UI language English.
