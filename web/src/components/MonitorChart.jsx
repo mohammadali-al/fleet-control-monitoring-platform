@@ -3,6 +3,7 @@ import { ensureChartJs } from '../lib/chartjs';
 import { useTheme } from '../lib/theme';
 import {
   PROBE_ORDER,
+  RT_BANDS,
   agentCssVar,
   createMonitorChart,
   probeDash,
@@ -32,7 +33,7 @@ export function useChartPalette() {
  */
 export const MonitorChart = memo(
   forwardRef(function MonitorChart(
-    { datasets, palette, xMin, xMax, xFormat, xTitle, yTitle, yFormat, ySuggestedMax, yMax, fmt, onTip, label },
+    { datasets, palette, xMin, xMax, xFormat, xTitle, yTitle, yFormat, ySuggestedMax, yMax, thresholds, fmt, onTip, label },
     ref
   ) {
     const canvasRef = useRef(null);
@@ -79,11 +80,12 @@ export const MonitorChart = memo(
         yFormat,
         ySuggestedMax,
         yMax,
+        thresholds: !!thresholds,
         palette,
         fmt: { time: (ms) => fmtRef.current.time(ms), value: (v) => fmtRef.current.value(v), footer: (ms) => fmtRef.current.footer?.(ms) },
       };
       ctlRef.current.update(model);
-    }, [ready, datasets, palette, xMin, xMax, xFormat, xTitle, yTitle, yFormat, ySuggestedMax, yMax]);
+    }, [ready, datasets, palette, xMin, xMax, xFormat, xTitle, yTitle, yFormat, ySuggestedMax, yMax, thresholds]);
 
     return (
       <>
@@ -99,10 +101,10 @@ export const MonitorChart = memo(
 );
 
 /**
- * Top-right legend: colours -> agents, line styles -> probe types, plus the two
- * marker glyphs. Agent and probe entries are toggle buttons.
+ * Top-right legend: colours -> agents, line styles -> probe types, the response-time
+ * threshold key (when `thresholds`), plus the two marker glyphs. Agent and probe entries are toggle buttons.
  */
-export function ChartLegend({ agents, probes, hiddenAgents, hiddenProbes, onToggleAgent, onToggleProbe }) {
+export function ChartLegend({ agents, probes, hiddenAgents, hiddenProbes, onToggleAgent, onToggleProbe, thresholds }) {
   const orderedProbes = PROBE_ORDER.filter((p) => probes.includes(p)).concat(
     probes.filter((p) => !PROBE_ORDER.includes(p))
   );
@@ -153,6 +155,17 @@ export function ChartLegend({ agents, probes, hiddenAgents, hiddenProbes, onTogg
           </button>
         ))}
       </span>
+      {thresholds && (
+        <span className="mchart-legend__group" role="group" aria-label="Response time thresholds">
+          <span className="mchart-legend__title">Response time</span>
+          {RT_BANDS.map((b, i) => (
+            <span key={b.label} className="mchart-rt">
+              <span className="mchart-rt__dot" style={{ background: `var(--rt-${i + 1})` }} aria-hidden="true" />
+              {b.label}
+            </span>
+          ))}
+        </span>
+      )}
       <span className="mchart-legend__group">
         <span className="mchart-mark mchart-mark--fail">
           <b aria-hidden="true">{'✕'}</b> failed

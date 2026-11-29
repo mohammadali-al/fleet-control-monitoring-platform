@@ -23,6 +23,35 @@ export const PLOT_INSET_R = 10;
 /** Per-series point cap before the line is thinned (markers are never thinned). */
 const MAX_LINE_POINTS = 2000;
 
+/** Live Y axis never tops out below this (ms); it only grows once a value exceeds it. */
+export const LIVE_Y_FLOOR_MS = 3500;
+
+/**
+ * Live Y-axis suggested max: a fixed 3.5 s floor until a value exceeds it, then 1.15x headroom
+ * rounded UP to a 500 ms step (so the axis moves in coarse steps, not every tick).
+ */
+export function liveYSuggestedMax(rawMaxMs) {
+  if (!(rawMaxMs > LIVE_Y_FLOOR_MS)) return LIVE_Y_FLOOR_MS;
+  return Math.ceil((rawMaxMs * 1.15) / 500) * 500;
+}
+
+/** Response-time threshold bands (ms upper bounds; the last is open-ended). */
+export const RT_BANDS = [
+  { max: 1000, label: '≤ 1 s' },
+  { max: 2000, label: '1–2 s' },
+  { max: 3000, label: '2–3 s' },
+  { max: Infinity, label: '> 3 s' },
+];
+
+/** 0 (<= 1 s, green) .. 3 (> 3 s, red). Exactly 1000 ms stays green (reference: v > 1 s is orange). */
+export function rtBand(ms) {
+  return ms > 3000 ? 3 : ms > 2000 ? 2 : ms > 1000 ? 1 : 0;
+}
+
+/** Dot radius by series density: <= 24 pts r3, 25..150 r2.5, more: only non-green dots (see buildDatasets). */
+const DOTS_FULL = 24;
+const DOTS_MEDIUM = 150;
+
 export function probeLabel(type) {
   return PROBE_STYLES[type]?.label || String(type || 'probe').toUpperCase();
 }
@@ -56,8 +85,14 @@ export function readPalette() {
   const style = getComputedStyle(root);
   const agents = [];
   for (let i = 1; i <= AGENT_COLORS; i++) agents.push(cssVar(style, `--agent-${i}`, '#22d3ee'));
+  const rt = [];
+  const rtFallback = ['#3fb950', '#f3d34f', '#ef8b3c', '#d6453d'];
+  for (let i = 1; i <= 4; i++) rt.push(cssVar(style, `--rt-${i}`, rtFallback[i - 1]));
+  const rtAlpha = parseFloat(cssVar(style, '--rt-zone-alpha', '0.1'));
   return {
     agents,
+    rt,
+    rtAlpha: Number.isFinite(rtAlpha) ? rtAlpha : 0.1,
     text: cssVar(style, '--text', '#f4f4f0'),
     muted: cssVar(style, '--text-muted', '#9c9ca6'),
     grid: cssVar(style, '--grid-line', 'rgba(148,163,184,0.18)'),
@@ -96,11 +131,12 @@ function thin(data, max) {
 /**
  * series: [{ key, agent, probe, target, points: [{ x, y, ok, status, error, note }] }]
  *   x = epoch ms, y = metric value (ignored when the probe failed), ok = false for a failed probe.
- * opts: { hiddenAgents:Set, hiddenProbes:Set, agentIdx:{id:index}, palette, valueUnit }
+ * opts: { hiddenAgents:Set, hiddenProbes:Set, agentIdx:{id:index}, palette, valueUnit,
+ *         thresholds:boolean (dot FILL = response-time band colour; border stays the agent colour) }
  * Returns { datasets, lineCount, pointCount }.
  */
 export function buildDatasets(series, opts) {
-  const { hiddenAgents, hiddenProbes, agentIdx, palette } = opts;
+  const { hiddenAgents, hiddenProbes, agentIdx, palette, thresholds } = opts;
   const failed = [];
   const non2xx = [];
   const lines = [];
@@ -139,7 +175,16 @@ export function buildDatasets(series, opts) {
 
   const datasets = lines.map(({ s, data, idx }) => {
     const color = palette.agents[idx % AGENT_COLORS];
-    const dots = data.length <= 24;
+    // Dot FILL = response-time band, BORDER = agent colour (the line itself stays agent-coloured).
+    let fill = color;
+    let radius = data.length <= DOTS_FULL ? 2 : 0; // non-threshold metrics: unchanged behaviour
+    if (thresholds) {
+      radius = data.length <= DOTS_FULL ? 3 : data.length <= DOTS_MEDIUM ? 2.5 : 0;
+      const bands = data.map((d) => (d.y == null ? -1 : rtBand(d.y)));
+      fill = bands.map((b) => (b < 0 ? 'transparent' : palette.rt[b]));
+      // Dense series: show only the non-green (slow) dots so the chart stays readable.
+      if (data.length > DOTS_MEDIUM) radius = bands.map((b) => (b > 0 ? 2.5 : 0));
+    }
     return {
       type: 'line',
       label: `${s.agent} · ${probeLabel(s.probe)}`,
@@ -150,10 +195,13 @@ export function buildDatasets(series, opts) {
       backgroundColor: color,
       borderWidth: 1.6,
       borderDash: probeDash(s.probe),
-      pointRadius: dots ? 2 : 0,
+      pointRadius: radius,
       pointHoverRadius: 4,
-      pointBackgroundColor: color,
+      pointBackgroundColor: fill,
+      pointHoverBackgroundColor: fill,
       pointBorderColor: color,
+      pointBorderWidth: thresholds ? 1.25 : 1,
+      pointHoverBorderWidth: 2,
       tension: 0,
       spanGaps: false,
       order: 2,
@@ -232,9 +280,43 @@ function crosshairPlugin(getPalette) {
 }
 
 /**
+ * Faint horizontal response-time zones behind the plot (ms bands: <=1 s, 1-2 s, 2-3 s, >3 s).
+ * Drawn in beforeDraw from chartArea + the Y scale, so they stay aligned on every resize, rescale,
+ * zoom and theme change; they sit under the grid, the series and the markers.
+ */
+function thresholdZonesPlugin(getModel) {
+  return {
+    id: 'monThresholdZones',
+    beforeDraw(chart) {
+      const m = getModel();
+      const y = chart.scales?.y;
+      const a = chart.chartArea;
+      if (!m || !m.thresholds || !m.palette?.rt || !y || !a) return;
+      const { ctx } = chart;
+      let lo = 0;
+      RT_BANDS.forEach((band, i) => {
+        const hi = band.max;
+        const vLo = Math.max(lo, y.min);
+        const vHi = Math.min(hi, y.max);
+        lo = hi;
+        if (vHi <= vLo) return;
+        const top = Math.max(a.top, Math.min(a.bottom, y.getPixelForValue(vHi)));
+        const bottom = Math.max(a.top, Math.min(a.bottom, y.getPixelForValue(vLo)));
+        if (bottom - top <= 0) return;
+        ctx.save();
+        ctx.globalAlpha = m.palette.rtAlpha;
+        ctx.fillStyle = m.palette.rt[i];
+        ctx.fillRect(a.left, top, a.right - a.left, bottom - top);
+        ctx.restore();
+      });
+    },
+  };
+}
+
+/**
  * Creates a chart on `canvas`. handlers: { onTip({lines,x,y}|null) }.
  * Returns { update(model), area(), destroy() }.
- * model: { datasets, xMin, xMax, xFormat(ms), yTitle, yFormat(v), ySuggestedMax, yMax, palette, fmt }
+ * model: { datasets, xMin, xMax, xFormat(ms), yTitle, yFormat(v), ySuggestedMax, yMax, thresholds, palette, fmt }
  *   fmt: { time(ms), value(v), footer?(ms) }
  */
 export function createMonitorChart(Chart, canvas, handlers) {
@@ -244,7 +326,7 @@ export function createMonitorChart(Chart, canvas, handlers) {
   const chart = new Chart(canvas.getContext('2d'), {
     type: 'line',
     data: { datasets: [] },
-    plugins: [crosshairPlugin(getPalette)],
+    plugins: [thresholdZonesPlugin(() => model), crosshairPlugin(getPalette)],
     options: {
       responsive: true,
       maintainAspectRatio: false,
