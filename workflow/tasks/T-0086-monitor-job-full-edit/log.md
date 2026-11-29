@@ -10,3 +10,16 @@ Phase 1 design (`review-1.md`, `210c1fa`) approved by the supervisor with decisi
 - Self-checks: `gofmt -l .` clean, `go vet ./...` clean, `go build ./...` clean, `bash web/build.sh` clean, and `bash scripts/test.sh server` passed all packages.
 
 <!-- wf: commits=210c1fa,88a6135 left=- tests=server:pass blocked=no -->
+
+## 2026-11-29 — T-0086 monitor-job-full-edit (correction: target identity immutable, Option B)
+
+The operator reversed design decision 4.1 (Option A): a job's target identity (ip / origin / dns_name / dns_server) is now **immutable on edit**. Editing changes only paths, probe types, agents and frequency; to monitor a different target the operator deletes and re-creates. Everything else from the build is unchanged (agent add/remove diff, `POST /api/monitor/jobs/{id}`, ordered Added -> Kept -> Removed push, paths-precedence fix, frequency-override remapping).
+
+- `internal/monitor/jobs.go`: `Jobs.Update` keeps the existing `IP`, `Origin`, `DNSName`, `DNSServer` and `HistoryKey`; recomputes `Targets` only from the new paths / probe types across the new agents. A spec whose ip / origin / dns server / effective dns name differs from the job's returns the new `ErrTargetImmutable` and changes nothing. Removed the history-key recompute, the cross-job `ErrDuplicate` check and the `key=a->b` detail from the `updated` event. Added `effectiveDNSName` so toggling the dns probe type (which only derives the name from the origin when required) is not mistaken for a target change.
+- `internal/panel/monitor.go`: `monitorStatus` maps `ErrTargetImmutable` to HTTP 400, so `monUpdateJob` returns 400 when the body's target differs from the job's.
+- `web/src/pages/MonitorPage.jsx`: in edit mode the Origin/URL, IP, DNS name and DNS resolver inputs are disabled and pre-filled from the job (the DNS pair also shows when the job has DNS values even if the dns probe type is unticked); the edit submit always sends the unchanged target fields; removed the `setHistoryKey`-on-target-change logic; the edit hint now says the target cannot be changed; initial focus goes to the first editable input. Paths, probe types, agents, frequency, Apply/Cancel and the offline-agent chip are unchanged. `web/src/hooks/useMonitor.js` needed no change (it never held history-key logic). Rebuilt `web/assets/dist/app.js` and `app.css` with `web/build.sh`.
+- Tests: `TestUpdateJobInPlaceAndOverrideRemapping` now edits paths/probes/agents with the target unchanged and asserts `ID`, `CreatedAt`, `HistoryKey` and the single history series stay the same; new `TestUpdateJobRejectsTargetChange` (ip, origin, dns name, dns server each rejected with `ErrTargetImmutable`, nothing mutated or logged); `TestMonitorUpdateJobInPlaceAndOrderedPush` keeps the original ip/url on update and adds 400 cases for changed ip, origin, dns name and dns server.
+- Note: because `dns_server` is part of the immutable target, it cannot be added later by editing a job created without one; delete and re-create to set it.
+- Self-checks: `gofmt -l .` clean, `go vet ./...` clean, `go build ./...` clean, `scripts/test.sh server` all packages passed, `web/build.sh` clean.
+
+<!-- wf: commits=fe45667 left=- tests=server:pass blocked=no -->
