@@ -11,7 +11,10 @@ import {
   formatStepLabel,
   useMonitorHistory,
 } from '../hooks/useMonitorHistory';
-import { PLOT_INSET_L, PLOT_INSET_R, agentIndexMap, buildDatasets, liveYSuggestedMax } from '../lib/monitorChart';
+import {
+  PLOT_INSET_L, PLOT_INSET_R, agentIndexMap, buildDatasets, liveYSuggestedMax,
+  retainedExtent, liveViewport, panLiveViewport, freezeLiveView,
+} from '../lib/monitorChart';
 import { useTheme } from '../lib/theme';
 import { usePageTitle } from '../lib/title';
 
@@ -262,8 +265,8 @@ export function MonitorPage() {
   const histChartRef = useRef(null);
   const { summary: machinesSummary, machines } = useMachines();
   const {
-    win,
-    setWin,
+    win: fetchWin,
+    setWin: setFetchWin,
     paused,
     togglePause,
     noBackend,
@@ -281,6 +284,16 @@ export function MonitorPage() {
     updateJob,
     deleteJob,
   } = useMonitor();
+
+  const [win, setWin] = useState(60);
+  const [viewport, setViewport] = useState({ following: true, viewMax: null });
+  const [frozen, setFrozen] = useState(null);
+  // useMonitor owns polling; its window always retains ten minutes. Repair the
+  // initial 60s response if it races and arrives after the first 600s response.
+  useEffect(() => { setFetchWin(600); }, [setFetchWin]);
+  useEffect(() => {
+    if (fetchWin === 600 && liveSnapshot.snapNowMs && liveSnapshot.windowSec < 600) loadLive(600);
+  }, [fetchWin, liveSnapshot, loadLive]);
 
   const [activeTab, setActiveTab] = useState('live'); // 'live' | 'history' | 'grafana' | 'cfg'
   const tabRefs = useRef({});
@@ -375,13 +388,6 @@ export function MonitorPage() {
     });
   }, [config, editingDefaults]);
 
-  // Clear selectedKey if that job was deleted
-  useEffect(() => {
-    if (!selectedKey) return;
-    const exists = liveSnapshot.jobs.some((j) => j.key === selectedKey);
-    if (!exists) setSelectedKey('');
-  }, [liveSnapshot.jobs, selectedKey]);
-
   // Escape closes hover tooltip
   useEffect(() => {
     if (!tip) return undefined;
@@ -392,35 +398,75 @@ export function MonitorPage() {
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [tip]);
 
-  // Freeze render timestamp while paused so the window stays still
-  // The render clock only advances on a data tick (not on every re-render, e.g. a hover tooltip), so
-  // the chart datasets stay referentially stable between ticks and hovering cannot retrigger a chart update.
+  // Advance only on display ticks or explicit navigation, keeping tooltips stable.
   const nowRef = useRef({ key: '', now: Date.now() });
   const nowKey = `${renderTick}|${paused}|${win}`;
   if (!paused && nowRef.current.key !== nowKey) {
     nowRef.current = { key: nowKey, now: Date.now() };
   }
-  const renderNow = nowRef.current.now;
+  const renderNow = frozen ? frozen.now : nowRef.current.now;
+  const displaySnapshot = frozen ? frozen.snapshot : liveSnapshot;
+  const displayMap = frozen ? frozen.series : seriesMapRef.current;
+  const activeLiveKey = selectedKey ||
+    (displaySnapshot.jobs.length <= 1 && displaySnapshot.job ? displaySnapshot.job.key : '');
+  const extent = retainedExtent(displayMap, activeLiveKey, renderNow - 600000);
+  const liveBounds = liveViewport({ now: renderNow, earliest: extent.earliest, windowSec: win, ...viewport });
+
+  // Incoming metadata cannot change a paused job selection.
+  useEffect(() => {
+    if (selectedKey && !displaySnapshot.jobs.some((j) => j.key === selectedKey)) setSelectedKey('');
+  }, [displaySnapshot.jobs, selectedKey]);
+
+  // Job changes reset follow; arrivals/theme/legend changes preserve navigation.
+  useEffect(() => { setViewport({ following: true, viewMax: null }); }, [activeLiveKey]);
+  useEffect(() => {
+    if (!viewport.following && viewport.viewMax !== liveBounds.xMax) {
+      setViewport((previous) => previous.following ? previous : { ...previous, viewMax: liveBounds.xMax });
+    }
+  }, [viewport.following, viewport.viewMax, liveBounds.xMax]);
+
+  const handlePause = () => {
+    if (!paused) setFrozen(freezeLiveView(seriesMapRef.current, liveSnapshot, renderNow));
+    else {
+      setFrozen(null);
+      nowRef.current = { key: '', now: Date.now() };
+    }
+    setTip(null);
+    togglePause();
+  };
+  const returnLive = () => {
+    setFrozen(null);
+    nowRef.current = { key: '', now: Date.now() };
+    setViewport({ following: true, viewMax: null });
+    setTip(null);
+    if (paused) togglePause();
+  };
+  const panLive = useCallback((deltaMs, width) => {
+    setViewport((previous) => panLiveViewport({
+      now: renderNow, earliest: extent.earliest, windowSec: win, ...previous,
+    }, deltaMs, width));
+    setTip(null);
+  }, [renderNow, extent.earliest, win]);
 
   // Derived live chart, KPIs, overlay, hover columns, and data table
   const liveView = useMemo(() => {
     // renderTick is referenced so this memo recomputes on WS batches and 1s ticks.
     void renderTick;
     const now = renderNow;
+    const to = liveBounds.xMax;
     const winMs = win * 1000;
-    const from = now - winMs;
+    const from = liveBounds.xMin;
     const retainCutoff = now - 600000;
 
-    const activeKey =
-      selectedKey || (liveSnapshot.jobs.length <= 1 && liveSnapshot.job ? liveSnapshot.job.key : '');
-    const map = seriesMapRef.current;
+    const activeKey = activeLiveKey;
+    const map = displayMap;
     const sel = []; // visible (not toggled off in the legend)
     const selAll = []; // everything in the window, for the legend
     Object.keys(map).forEach((k) => {
       const s = map[k];
+      if (!frozen) s.points = s.points.filter((p) => p.t >= retainCutoff);
       if (activeKey && s.history_key !== activeKey) return;
-      s.points = s.points.filter((p) => p.t >= retainCutoff);
-      const pts = s.points.filter((p) => p.t >= from && p.t <= now + 2000);
+      const pts = s.points.filter((p) => p.t >= from && p.t <= to);
       if (!pts.length) return;
       selAll.push({ s, pts });
       if (hiddenAgents.has(s.agent) || hiddenProbes.has(s.type)) return;
@@ -443,7 +489,7 @@ export function MonitorPage() {
 
     // One line per (agent, probe type): colour = agent, line style = probe type.
     const agentIdx = agentIndexMap([
-      ...((liveSnapshot.job && liveSnapshot.job.agents) || []),
+      ...((displaySnapshot.job && displaySnapshot.job.agents) || []),
       ...selAll.map((x) => x.s.agent),
     ]);
     const chartSeries = selAll.map((x) => ({
@@ -459,7 +505,7 @@ export function MonitorPage() {
       .sort()
       .map((id) => ({ id, idx: agentIdx[id], hasData: selAll.some((x) => x.s.agent === id) }));
     const legendProbes = [];
-    ((liveSnapshot.job && liveSnapshot.job.probe_types) || []).forEach((t) => {
+    ((displaySnapshot.job && displaySnapshot.job.probe_types) || []).forEach((t) => {
       if (!legendProbes.includes(t)) legendProbes.push(t);
     });
     selAll.forEach((x) => {
@@ -467,8 +513,8 @@ export function MonitorPage() {
     });
 
     // Commands in live window
-    const cmds = liveSnapshot.commands.filter((c) => (c.endMs || now) >= from && c.startMs <= now);
-    const snapIvs = liveSnapshot.intervals || [];
+    const cmds = displaySnapshot.commands.filter((c) => (c.endMs || now) >= from && c.startMs <= to);
+    const snapIvs = displaySnapshot.intervals || [];
 
     // Hover columns (12 intervals) with per-interval packet counts (GAP-22)
     const colMs = winMs / NUM_COLS;
@@ -483,7 +529,7 @@ export function MonitorPage() {
       const matchedIdx = [];
       for (let j = 0; j < snapIvs.length; j++) {
         const mid = (snapIvs[j].startMs + snapIvs[j].endMs) / 2;
-        if (mid >= a && (i === NUM_COLS - 1 ? mid <= b + colMs : mid < b)) {
+        if (mid >= a && (i === NUM_COLS - 1 ? mid <= b : mid < b)) {
           matchedIdx.push(j);
         }
       }
@@ -520,20 +566,22 @@ export function MonitorPage() {
       }
 
       const tipLines = [
-        `${Math.round((a - now) / 1000)} s to ${i === NUM_COLS - 1 ? 'now' : `${Math.round((b - now) / 1000)} s`}`,
+        viewport.following
+          ? `${Math.round((a - now) / 1000)} s to ${i === NUM_COLS - 1 ? 'now' : `${Math.round((b - now) / 1000)} s`}`
+          : `${fmtHistFull(a)} to ${fmtHistFull(b)}`,
         inCol.length
           ? `Commands: ${inCol.map((c) => `${c.command.slice(0, 40)} (${c.machine})`).join(', ').slice(0, 160)}`
           : 'No commands in this interval',
         pktLine,
         vals.length ? `Median ${fmtMs(median(vals))}` : 'No results in this interval',
       ];
-      cols.push({ key: i, a, b, footer: [tipLines[1], tipLines[2]] });
+      cols.push({ key: i, a, b, footer: tipLines });
     }
 
     // Command overlay markers with session + per-interval packet counts (GAP-22)
     const markers = cmds.map((c) => {
       const a = Math.max(c.startMs, from);
-      const b = Math.min(c.endMs || now, now);
+      const b = Math.min(c.endMs || now, to);
       const left = ((a - from) / winMs) * 100;
       const width = Math.min(Math.max(0.8, ((b - a) / winMs) * 100), 100 - left);
       const dur = Math.max(0, Math.round(((c.endMs || now) - c.startMs) / 1000));
@@ -551,8 +599,9 @@ export function MonitorPage() {
         const parts = [];
         c.interval_packets.forEach((cnt, idx) => {
           if (cnt > 0 && snapIvs[idx]) {
-            const sA = Math.round((snapIvs[idx].startMs - now) / 1000);
-            const sB = idx === c.interval_packets.length - 1 ? 'now' : `${Math.round((snapIvs[idx].endMs - now) / 1000)} s`;
+            if (snapIvs[idx].endMs < from || snapIvs[idx].startMs > to) return;
+            const sA = fmtClock(snapIvs[idx].startMs);
+            const sB = fmtClock(snapIvs[idx].endMs);
             parts.push(`${sA}..${sB}: ${cnt}`);
           }
         });
@@ -572,7 +621,7 @@ export function MonitorPage() {
 
     // Agent table rows
     const rowMap = {};
-    liveSnapshot.agents.forEach((a) => {
+    displaySnapshot.agents.forEach((a) => {
       rowMap[a.id] = { id: a.id, state: a.state, last: null, types: {}, n: 0, ok: 0 };
     });
     sel.forEach((x) => {
@@ -603,20 +652,20 @@ export function MonitorPage() {
       typesText: String(typeKeys.length || '-'),
       typesNote: typeKeys.map((t) => t.toUpperCase()).join(', ') || '\u00a0',
       caption: `Response time per agent and probe type (max ${fmtMs(rawMaxMs)})`,
-      sub: `Live window ${win >= 120 ? `${win / 60} min` : `${win} s`} · ${built.lineCount} line${
+      sub: `${paused ? 'Paused' : viewport.following ? 'Live' : 'Detached'} window ${win >= 120 ? `${win / 60} min` : `${win} s`} · ${built.lineCount} line${
         built.lineCount === 1 ? '' : 's'
       }`,
       datasets: built.datasets,
       ySuggestedMax: liveYSuggestedMax(rawMaxMs),
       xMin: from,
-      xMax: now,
+      xMax: to,
       legendAgents,
       legendProbes,
       cols,
       markers,
       agentRows,
     };
-  }, [renderTick, renderNow, win, selectedKey, liveSnapshot, seriesMapRef, hiddenAgents, hiddenProbes, palette]);
+  }, [renderTick, renderNow, win, activeLiveKey, displaySnapshot, displayMap, frozen, liveBounds.xMin, liveBounds.xMax, viewport.following, paused, hiddenAgents, hiddenProbes, palette]);
 
   const brushRef = useRef(null);
   brushRef.current = brush;
@@ -1326,7 +1375,7 @@ export function MonitorPage() {
           <div className="stack">
             <div className="row row--between">
               <div className="row">
-                {liveSnapshot.jobs.length > 1 && (
+                {displaySnapshot.jobs.length > 1 && (
                   <>
                     <label className="sr-only" htmlFor="m-target">
                       Target
@@ -1339,7 +1388,7 @@ export function MonitorPage() {
                       onChange={(e) => setSelectedKey(e.target.value)}
                     >
                       <option value="">All targets</option>
-                      {liveSnapshot.jobs.map((j) => (
+                      {displaySnapshot.jobs.map((j) => (
                         <option key={j.key} value={j.key}>
                           {j.label}
                         </option>
@@ -1348,8 +1397,8 @@ export function MonitorPage() {
                   </>
                 )}
                 <span className="muted" id="m-job">
-                  {liveSnapshot.job
-                    ? `Active job ${liveSnapshot.job.id}: ${liveSnapshot.job.label}`
+                  {displaySnapshot.job
+                    ? `Active job ${displaySnapshot.job.id}: ${displaySnapshot.job.label}`
                     : 'No active monitor job'}
                 </span>
               </div>
@@ -1365,14 +1414,13 @@ export function MonitorPage() {
                   onChange={(e) => {
                     const nextWin = parseInt(e.target.value, 10) || 60;
                     setWin(nextWin);
-                    loadLive(nextWin);
                   }}
                 >
                   <option value="60">Last 60 s (default)</option>
-                  <option value="120">Last 2 min</option>
                   <option value="300">Last 5 min</option>
+                  <option value="600">Last 10 min</option>
                 </select>
-                <button className="btn" type="button" id="m-pause" onClick={togglePause}>
+                <button className="btn" type="button" id="m-pause" onClick={handlePause}>
                   <svg className="icon" aria-hidden="true">
                     <use href={`#i-${paused ? 'play' : 'pause'}`} />
                   </svg>
@@ -1439,8 +1487,16 @@ export function MonitorPage() {
                 />
               </figcaption>
               <div className="mchart" id="mon-plot">
+                <div className="mchart-live-controls">
+                  {(!viewport.following || paused) && (
+                    <button className="btn mchart-live" type="button" id="m-live" onClick={returnLive}
+                      aria-label={paused ? 'Resume and return to live' : 'Return to live'}>Live</button>
+                  )}
+                </div>
                 <MonitorChart
                   ref={liveChartRef}
+                  onPan={extent.earliest == null ? undefined : panLive}
+                  navigationDescription="mon-navigation"
                   datasets={liveView.datasets}
                   palette={palette}
                   xMin={liveView.xMin}
@@ -1464,6 +1520,10 @@ export function MonitorPage() {
                   </span>
                 </div>
               </div>
+              <p className="mchart-note" id="mon-navigation">
+                Drag horizontally, scroll horizontally or Shift+scroll to pan. Focus the chart and use Left/Right.
+                {' '}Live retains up to 10 min; choose History for earlier data.
+              </p>
               <div
                 className="ovl"
                 style={{ marginLeft: `${PLOT_INSET_L}px`, marginRight: `${PLOT_INSET_R}px` }}

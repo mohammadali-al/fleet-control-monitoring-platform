@@ -407,8 +407,61 @@ export function createMonitorChart(Chart, canvas, handlers) {
       const a = chart.chartArea;
       return a ? { left: a.left, right: a.right, top: a.top, bottom: a.bottom, width: a.right - a.left } : null;
     },
+    hideTip() {
+      chart.tooltip?.setActiveElements([], { x: 0, y: 0 });
+      chart.setActiveElements([]);
+      handlers.onTip?.(null);
+      chart.draw();
+    },
     destroy() {
       chart.destroy();
     },
   };
+}
+
+/** Bounds use every retained sample, independently of legend visibility or OK. */
+export function retainedExtent(map, activeKey, cutoff) {
+  let earliest = null;
+  let latest = null;
+  Object.values(map).forEach((s) => {
+    if (activeKey && s.history_key !== activeKey) return;
+    s.points.forEach((p) => {
+      if (!Number.isFinite(p.t) || p.t < cutoff) return;
+      earliest = earliest == null ? p.t : Math.min(earliest, p.t);
+      latest = latest == null ? p.t : Math.max(latest, p.t);
+    });
+  });
+  return { earliest, latest };
+}
+
+/** Clamping alone never reattaches: arrivals and retention expiry preserve intent. */
+export function liveViewport({ now, earliest, windowSec, following, viewMax }) {
+  const span = windowSec * 1000;
+  const lower = earliest == null ? now : Math.min(now, earliest + span);
+  const xMax = following ? now : Math.max(lower, Math.min(now, viewMax ?? now));
+  return { xMin: xMax - span, xMax, lower, following };
+}
+
+/** Navigation alone can snap back to follow, within one plot CSS pixel. */
+export function panLiveViewport(options, deltaMs, width) {
+  const current = liveViewport(options);
+  const next = liveViewport({ ...options, following: false, viewMax: current.xMax + deltaMs });
+  const tolerance = options.windowSec * 1000 / Math.max(1, width);
+  const following = next.xMax >= options.now - tolerance;
+  return { following, viewMax: following ? null : next.xMax };
+}
+
+export function wheelPanPixels(event, pageWidth) {
+  const delta = event.shiftKey && !event.deltaX ? event.deltaY : event.deltaX;
+  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? pageWidth : 1;
+  return delta * unit;
+}
+
+/** A bounded, independent Pause copy, including command/interval metadata. */
+export function freezeLiveView(map, snapshot, now) {
+  const series = {};
+  Object.entries(map).forEach(([key, s]) => {
+    series[key] = { ...s, points: s.points.filter((p) => p.t >= now - 600000).map((p) => ({ ...p })) };
+  });
+  return { now, series, snapshot: structuredClone(snapshot) };
 }
