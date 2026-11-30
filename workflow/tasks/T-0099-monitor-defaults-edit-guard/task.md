@@ -1,7 +1,7 @@
 ---
 id: T-0099
 title: monitor-defaults-edit-guard
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/pages/MonitorPage.jsx, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
 after: []
