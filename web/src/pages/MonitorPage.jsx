@@ -327,7 +327,10 @@ export function MonitorPage() {
     icmp: '',
     dns: '',
   });
+  const [editingDefaults, setEditingDefaults] = useState(false);
+  const [initialDefaults, setInitialDefaults] = useState(defForm);
   const [savingDefs, setSavingDefs] = useState(false);
+  const defaultsDirty = editingDefaults && Object.keys(defForm).some((key) => defForm[key] !== initialDefaults[key]);
 
   // Create / edit job form state
   const [jobForm, setJobForm] = useState({
@@ -358,9 +361,9 @@ export function MonitorPage() {
     }
   }, [liveSnapshot.job, history.historyKey, setHistoryKey]);
 
-  // Sync defaults form when config loads
+  // Sync defaults when config loads or editing ends; live refreshes must preserve edits.
   useEffect(() => {
-    if (!config || !config.settings) return;
+    if (editingDefaults || !config || !config.settings) return;
     const st = config.settings;
     const to = st.timeout_ms || {};
     setDefForm({
@@ -370,7 +373,7 @@ export function MonitorPage() {
       icmp: to.icmp ? String(to.icmp) : '',
       dns: to.dns ? String(to.dns) : '',
     });
-  }, [config]);
+  }, [config, editingDefaults]);
 
   // Clear selectedKey if that job was deleted
   useEffect(() => {
@@ -663,6 +666,7 @@ export function MonitorPage() {
 
   const handleSaveDefaults = async (e) => {
     e.preventDefault();
+    if (!editingDefaults || !defaultsDirty || savingDefs || noBackend) return;
     setSavingDefs(true);
     const to = {};
     ['http', 'tcp', 'icmp', 'dns'].forEach((t) => {
@@ -674,6 +678,8 @@ export function MonitorPage() {
       timeout_ms: to,
     });
     setSavingDefs(false);
+    // saveSettings reloads config before returning; leaving edit mode seeds the saved values.
+    if (r.ok) setEditingDefaults(false);
     setStatus(
       r.ok
         ? { kind: 'ok', msg: 'Defaults saved and pushed to the connected monitor agents.' }
@@ -2203,6 +2209,7 @@ export function MonitorPage() {
                       name="interval_ms"
                       inputMode="numeric"
                       required
+                      readOnly={!editingDefaults || savingDefs}
                       value={defForm.interval_ms}
                       onChange={(e) => setDefForm((p) => ({ ...p, interval_ms: e.target.value }))}
                     />
@@ -2217,6 +2224,7 @@ export function MonitorPage() {
                       id="d-to-http"
                       name="http"
                       inputMode="numeric"
+                      readOnly={!editingDefaults || savingDefs}
                       value={defForm.http}
                       onChange={(e) => setDefForm((p) => ({ ...p, http: e.target.value }))}
                     />
@@ -2228,6 +2236,7 @@ export function MonitorPage() {
                       id="d-to-tcp"
                       name="tcp"
                       inputMode="numeric"
+                      readOnly={!editingDefaults || savingDefs}
                       value={defForm.tcp}
                       onChange={(e) => setDefForm((p) => ({ ...p, tcp: e.target.value }))}
                     />
@@ -2239,6 +2248,7 @@ export function MonitorPage() {
                       id="d-to-icmp"
                       name="icmp"
                       inputMode="numeric"
+                      readOnly={!editingDefaults || savingDefs}
                       value={defForm.icmp}
                       onChange={(e) => setDefForm((p) => ({ ...p, icmp: e.target.value }))}
                     />
@@ -2250,15 +2260,34 @@ export function MonitorPage() {
                       id="d-to-dns"
                       name="dns"
                       inputMode="numeric"
+                      readOnly={!editingDefaults || savingDefs}
                       value={defForm.dns}
                       onChange={(e) => setDefForm((p) => ({ ...p, dns: e.target.value }))}
                     />
                   </div>
                 </div>
                 <div className="row">
-                  <button className="btn btn--primary" type="submit" disabled={savingDefs || noBackend}>
+                  {!editingDefaults && (
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={noBackend || !config?.settings}
+                      onClick={() => {
+                        setInitialDefaults(defForm);
+                        setEditingDefaults(true);
+                      }}
+                    >
+                      Edit
+                    </button>
+                  )}
+                  <button className="btn btn--primary" type="submit" disabled={!defaultsDirty || savingDefs || noBackend}>
                     Save defaults and push
                   </button>
+                  {editingDefaults && (
+                    <button className="btn" type="button" disabled={savingDefs} onClick={() => setEditingDefaults(false)}>
+                      Cancel
+                    </button>
+                  )}
                   <span className="muted">The live window is chosen on the Live tab.</span>
                 </div>
               </form>
