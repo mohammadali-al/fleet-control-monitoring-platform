@@ -1,7 +1,7 @@
 ---
 id: T-0094
 title: monitor-flush-1s
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/monitor/ingest.go, internal/monitor/ingest_test.go, internal/agent/monitor.go,
           web/src/pages/MonitorPage.jsx, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
