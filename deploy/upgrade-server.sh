@@ -590,12 +590,12 @@ REDIS_UNIT_EXISTED=0
 # shellcheck disable=SC2034
 REDIS_CONF_EXISTED=0
 
-# Verify free disk space for data dir backup (excluding evidence) before stopping anything.
+# Verify free disk space for data dir backup (excluding archive) before stopping anything.
 if [ -d "$FLEET_DATA_DIR" ]; then
   data_kb="$(du -sk "$FLEET_DATA_DIR" | awk '{print $1}')"
-  if [ -d "$FLEET_DATA_DIR/evidence" ]; then
-    evidence_kb="$(du -sk "$FLEET_DATA_DIR/evidence" | awk '{print $1}')"
-    data_kb=$((data_kb - evidence_kb))
+  if [ -d "$FLEET_DATA_DIR/archive" ]; then
+    archive_kb="$(du -sk "$FLEET_DATA_DIR/archive" | awk '{print $1}')"
+    data_kb=$((data_kb - archive_kb))
   fi
   avail_kb="$(df -Pk "$(dirname "$FLEET_DATA_DIR")" | awk 'NR==2 {print $4}')"
   [ "$avail_kb" -gt $((data_kb + 102400)) ] || die "insufficient disk space in $(dirname "$FLEET_DATA_DIR") to back up $FLEET_DATA_DIR"
@@ -632,13 +632,13 @@ fi
 say "stopping fleet-server.service..."
 systemctl stop fleet-server.service || true
 
-# Back up non-evidence data (preserving CA, permissions, ownership).
+# Back up non-archive data (preserving CA, permissions, ownership).
 if [ -d "$FLEET_DATA_DIR" ]; then
   say "backing up $FLEET_DATA_DIR -> $BACKUP_DIR/data ..."
   mkdir -p "$BACKUP_DIR/data"
   for data_entry in "$FLEET_DATA_DIR"/* "$FLEET_DATA_DIR"/.[!.]* "$FLEET_DATA_DIR"/..?*; do
     [ -e "$data_entry" ] || [ -L "$data_entry" ] || continue
-    [ "${data_entry##*/}" = evidence ] && continue
+    [ "${data_entry##*/}" = archive ] && continue
     cp -a "$data_entry" "$BACKUP_DIR/data/"
   done
   chown --reference="$FLEET_DATA_DIR" "$BACKUP_DIR/data"
@@ -700,19 +700,19 @@ rollback() {
 
   if [ -d "$BACKUP_DIR/data" ]; then
     local data_entry
-    # Keep the live evidence archive in place; set aside only failed non-evidence data.
+    # Keep the live evidence archive in place; set aside only failed non-archive data.
     if [ -d "$FLEET_DATA_DIR" ]; then
       mkdir -p "${FLEET_DATA_DIR}.failed-${TS}"
       for data_entry in "$FLEET_DATA_DIR"/* "$FLEET_DATA_DIR"/.[!.]* "$FLEET_DATA_DIR"/..?*; do
         [ -e "$data_entry" ] || [ -L "$data_entry" ] || continue
-        [ "${data_entry##*/}" = evidence ] && continue
+        [ "${data_entry##*/}" = archive ] && continue
         mv "$data_entry" "${FLEET_DATA_DIR}.failed-${TS}/"
       done
     fi
     mkdir -p "$FLEET_DATA_DIR"
     for data_entry in "$BACKUP_DIR/data"/* "$BACKUP_DIR/data"/.[!.]* "$BACKUP_DIR/data"/..?*; do
       [ -e "$data_entry" ] || [ -L "$data_entry" ] || continue
-      [ "${data_entry##*/}" = evidence ] && continue
+      [ "${data_entry##*/}" = archive ] && continue
       cp -a "$data_entry" "$FLEET_DATA_DIR/"
       chown -R "$SVC_USER:$SVC_USER" "$FLEET_DATA_DIR/${data_entry##*/}"
     done

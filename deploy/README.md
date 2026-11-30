@@ -107,7 +107,7 @@ The upgrader:
 1. Queries the GitHub Releases API (pass `--token` or `GH_TOKEN` if private) and compares versions.
 2. Reuses `/etc/fleet-server/install-answers.env` without re-prompting (only asking for genuinely new keys).
 3. Stops `fleet-server`, backs up `/var/lib/fleet-server` + binaries + `config.json` + existing proxy configs & systemd units under `/var/backups/fleet-server/`.
-   The pre-upgrade backup excludes the append-only evidence archive (`<FLEET_DATA_DIR>/evidence/`), which is preserved in place and not rolled back.
+   The pre-upgrade backup excludes the append-only evidence archive (`<FLEET_DATA_DIR>/archive/`), which is preserved in place and not rolled back.
 4. Swaps binaries, updates `*.example` templates without clobbering live `config.json` or `grafana.ini`, and runs `fleet-server migrate`.
 5. Restarts `fleet-server` and verifies health (`http://127.0.0.1:6789/` + CA intact); **automatically rolls back** binary + config + data backup on any failure.
 6. Converges newly-bundled native services (`fleet-victoriametrics` on `:8428` and `fleet-grafana` on `:3000` with provisioned VictoriaMetrics datasource + default dashboards) and `fleet-server.service` (`FLEET_MONITOR_STORE_ADDR`) idempotently using the pinned versions and SHA-256 checksums shared from `install-server.sh`.
