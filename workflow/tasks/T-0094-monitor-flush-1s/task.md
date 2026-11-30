@@ -3,8 +3,7 @@ id: T-0094
 title: monitor-flush-1s
 state: ready            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/monitor/ingest.go, internal/monitor/ingest_test.go, internal/agent/monitor.go,
-          web/src/pages/MonitorPage.jsx, web/assets/dist/app.js, web/assets/dist/app.css,
-          Fleet_Control_Monitoring_Platform_Architecture.md]
+          web/src/pages/MonitorPage.jsx, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
 after: []
 shares: {}
@@ -30,8 +29,9 @@ operator wants it **more real-time: 1 s**. Lower the flush cadence to 1 second.
 3. **UI copy** (`web/src/pages/MonitorPage.jsx:1402`): change the KPI note "Monitors flush every 2-3 s" to
    "Monitors flush every 1 s". (Do NOT touch the unrelated response-time band label "2–3 s" in
    `monitorChart.js:42`.)
-4. **Architecture doc:** update the flush-cadence references in `Fleet_Control_Monitoring_Platform_Architecture.md`
-   (chapter 8 / the "returns every 2–3 s" line) to 1 s.
+
+(The master design doc `Fleet_Control_Monitoring_Platform_Architecture.md` lives OUTSIDE this repo and is
+NOT part of this task — the supervisor updates its flush-cadence reference separately. Do not look for it.)
 
 ## Out of scope
 
@@ -42,7 +42,7 @@ operator wants it **more real-time: 1 s**. Lower the flush cadence to 1 second.
 ## Done means
 
 - Default + floor flush interval is 1 s; a configured value is clamped to [1 s, 3 s]; Live updates ~1/s.
-- The panel note and the architecture doc say 1 s; comments updated.
+- The panel note says 1 s; comments updated.
 - No regression to T-0090 delivery (acks still work at the faster cadence).
 - `gofmt`/`go vet`/`go build`/`scripts/test.sh server` green (update any test asserting the 2–3 s
   clamp/default); bundle rebuilt (`web/build.sh`).
