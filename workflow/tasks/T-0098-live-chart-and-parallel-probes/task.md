@@ -39,8 +39,10 @@ window handling).
 2. **Scroll / pan back in time + Live button:** let the operator pan the Live chart back through history
    (drag/scroll), which detaches it from the now-anchored follow. Show a **Live** button (reference-style)
    when detached; clicking it re-attaches to live-following (min = now − window, max = now). The existing
-   window selector (60 s / 5 min / 10 min) must keep working in both follow and panned modes. Reconcile with
-   the existing **Pause** control and the threshold-zone/axis logic from T-0088.
+   window selector must keep working in both follow and panned modes. **Also change the window options to
+   60 s / 5 min / 10 min** (the operator's requested set) — they are currently **60 s / 2 min / 5 min**
+   (`MonitorPage.jsx:1365`). Reconcile with the existing **Pause** control and the threshold-zone/axis logic
+   from T-0088.
 
 **Back-end (`internal/probe/probe.go`) — parallel / fire-and-forget probing:**
 3. Make each target's probe fire on its interval **without waiting for the previous probe to finish**: a probe
