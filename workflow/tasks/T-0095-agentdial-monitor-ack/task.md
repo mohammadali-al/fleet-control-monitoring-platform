@@ -1,7 +1,7 @@
 ---
 id: T-0095
 title: agentdial-monitor-ack
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/agent/agentdial.go, internal/agent/agentdial_test.go]
 tests: [server]
 after: []
