@@ -745,19 +745,24 @@ func TestFlusherMemoryCeilingStallsInsteadOfDroppingSilently(t *testing.T) {
 	}
 }
 
-func TestFlushIntervalIsTwoToThreeSeconds(t *testing.T) {
+func TestFlushIntervalDefaultsToOneSecondAndClampsToOneToThreeSeconds(t *testing.T) {
 	for in, want := range map[time.Duration]time.Duration{
-		0:                       DefaultFlushInterval,
-		100 * time.Millisecond:  MinFlushInterval,
-		10 * time.Second:        MaxFlushInterval,
+		-time.Second:            time.Second,
+		0:                       time.Second,
+		100 * time.Millisecond:  time.Second,
+		999 * time.Millisecond:  time.Second,
+		time.Second:             time.Second,
+		1500 * time.Millisecond: 1500 * time.Millisecond,
 		2200 * time.Millisecond: 2200 * time.Millisecond,
+		3 * time.Second:         3 * time.Second,
+		10 * time.Second:        3 * time.Second,
 	} {
 		if got := NewFlusher(nil, FlusherOptions{Interval: in}).Interval(); got != want {
 			t.Errorf("interval(%v) = %v, want %v", in, got, want)
 		}
 	}
-	if DefaultFlushInterval < 2*time.Second || DefaultFlushInterval > 3*time.Second {
-		t.Errorf("default flush interval %v outside 2-3s", DefaultFlushInterval)
+	if DefaultFlushInterval != time.Second || MinFlushInterval != time.Second || MaxFlushInterval != 3*time.Second {
+		t.Errorf("flush default/min/max = %v/%v/%v, want 1s/1s/3s", DefaultFlushInterval, MinFlushInterval, MaxFlushInterval)
 	}
 }
 

@@ -1399,7 +1399,7 @@ export function MonitorPage() {
                 <div className="stat__value" id="mon-last">
                   {liveView.lastText}
                 </div>
-                <div className="stat__note">Monitors flush every 2-3 s</div>
+                <div className="stat__note">Monitors flush every 1 s</div>
               </div>
               <div className="card stat col-3 col-3--md-6">
                 <div className="stat__label">Probe types</div>

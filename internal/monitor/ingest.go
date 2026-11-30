@@ -22,11 +22,11 @@ import (
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/probe"
 )
 
-// Flush timing (architecture 8.4: every 2-3 s) and delivery bounds (T-0090).
+// Flush timing (1 s default, clamped to 1-3 s) and delivery bounds (T-0090).
 const (
-	MinFlushInterval     = 2 * time.Second
+	MinFlushInterval     = 1 * time.Second
 	MaxFlushInterval     = 3 * time.Second
-	DefaultFlushInterval = 2500 * time.Millisecond
+	DefaultFlushInterval = 1 * time.Second
 
 	// DefaultMaxUnackedAge is the delivery time cap: when the oldest sample the
 	// server has not confirmed (ACK) is older than this, the agent stops
@@ -98,7 +98,7 @@ type State struct {
 
 // FlusherOptions tunes a Flusher; zero values select the defaults.
 type FlusherOptions struct {
-	Interval time.Duration // flush period, clamped to 2-3 s
+	Interval time.Duration // flush period, clamped to 1-3 s; default 1 s
 	// MaxBuffered is the absolute memory ceiling on un-acked results (a safety
 	// net; the time cap is the primary rule).
 	MaxBuffered int
@@ -137,11 +137,12 @@ type inflight struct {
 
 // Flusher is the monitor-agent half of the data flow. It collects probe
 // results (Add is the probe engine's out callback) and sends them to the
-// server every 2-3 s, oldest first. A batch is retained until the server
-// acknowledges it with a matching (Seq, Session, checksum) ACK, sent only after
-// the batch is durably persisted: a successful channel send alone drops
-// nothing. Unacknowledged batches are re-sent oldest-first on the next flush
-// (and promptly after a reconnect); the server's Seq-skip and the sinks'
+// server every 1 s by default (clamped to 1-3 s), oldest first. A batch is
+// retained until the server acknowledges it with a matching (Seq, Session,
+// checksum) ACK, sent only after the batch is durably persisted: a successful
+// channel send alone drops nothing. Unacknowledged batches are re-sent
+// oldest-first on the next flush (and promptly after a reconnect); the server's
+// Seq-skip and the sinks'
 // capture-timestamp keys make re-sends idempotent.
 //
 // The backlog is bounded by time, not count: when the oldest un-acked sample is
