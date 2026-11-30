@@ -31,7 +31,7 @@ type MonitorConfig struct {
 	// TLS is the listener's TLS config (pki.ServerTLSConfig). Required.
 	TLS *tls.Config
 	// FlushInterval is how often probe results are sent to the main server;
-	// it is clamped to 2-3 s (monitor.Flusher). Zero means the default.
+	// it is clamped to 1-3 s (monitor.Flusher). Zero means the 1 s default.
 	FlushInterval time.Duration
 	// MaxBuffered is the absolute memory ceiling on results the server has not
 	// confirmed (a safety net: reaching it stalls the monitor, see
@@ -64,10 +64,11 @@ type MonitorConfig struct {
 // Monitor is a running monitor agent: it listens for the main server on the
 // mTLS channel (server_dial, like the worker), runs the probe engine for the
 // targets the server pushes (mon-config), and flushes the results to the server
-// every 2-3 s (mon-data). Each batch is kept until the server acknowledges that
-// it persisted it (mon-data-ack, checksum-verified); while the channel is down,
-// or the server cannot persist, results stay buffered and go out, oldest first,
-// when it returns. If the oldest unconfirmed result gets older than the 10-minute
+// every 1 s by default (mon-data, clamped to 1-3 s). Each batch is kept until the
+// server acknowledges that it persisted it (mon-data-ack, checksum-verified);
+// while the channel is down or the server cannot persist, results stay buffered
+// and go out, oldest first, when it returns. If the oldest unconfirmed result
+// gets older than the 10-minute
 // delivery cap the monitor stops probing and reports itself stalled (mon-state)
 // until the backlog is confirmed; it resumes by itself then. A monitor agent has
 // no shell, no executor and no evidence capture.
