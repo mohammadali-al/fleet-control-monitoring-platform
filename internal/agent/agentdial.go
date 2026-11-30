@@ -10,6 +10,7 @@ package agent
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -244,6 +245,7 @@ func (m *DialingMonitor) onConnect(peer string) {
 	if err != nil {
 		m.log.Warn("request config", "component", "fleet-agent", "err", err)
 	}
+	m.fl.Reconnected() // re-send the oldest un-acked batch now
 	reportAgentVersion(m.baseCtx(), serviceSenderFunc(m.send), m.log, m.agentVersion)
 	m.upd.onConnect()
 	m.pip.reportOnConnect()
@@ -267,6 +269,14 @@ func (m *DialingMonitor) handle(ctx context.Context, env channel.Envelope) {
 		return
 	case channel.TypeAgentUpdate, channel.TypeAgentUpdateChunk:
 		m.upd.handleEnvelope(ctx, env)
+		return
+	case channel.TypeMonDataAck:
+		var ack channel.MonDataAckPayload
+		if err := json.Unmarshal(env.Payload, &ack); err != nil {
+			m.log.Warn("bad mon-data-ack", "component", "fleet-agent", "err", err)
+			return
+		}
+		m.fl.HandleAck(ack)
 		return
 	case channel.TypeMonConfig:
 	default:
