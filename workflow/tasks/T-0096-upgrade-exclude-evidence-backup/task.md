@@ -1,7 +1,7 @@
 ---
 id: T-0096
 title: upgrade-exclude-evidence-backup
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [deploy/upgrade-server.sh, deploy/README.md]
 tests: []
 after: []
