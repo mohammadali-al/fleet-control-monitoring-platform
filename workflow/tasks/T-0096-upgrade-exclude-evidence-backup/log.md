@@ -1,0 +1,12 @@
+## 2026-11-30 — T-0096 implementation and self-check
+
+- Started with `scripts/wf start T-0096`; branch `task/T-0096`, hooks wired, no refusals. Verified the brief's backup, disk precheck, CA check and evidence-layout facts against the code.
+- Backup now recreates the data directory and uses `cp -a` for every top-level entry except `evidence`, including hidden entries and dangling symlinks. Preserves entry permissions/ownership and the backup root's mode/ownership; the existing CA-key safety check is unchanged. No rsync dependency.
+- Disk precheck subtracts `du -sk "$FLEET_DATA_DIR/evidence"` when the archive directory exists and retains the existing 102400 KiB safety margin. Absent evidence uses the original data size; empty evidence contributes only its directory allocation; large evidence no longer contributes to required backup space.
+- Rollback keeps the live data directory and evidence archive in place, moves only non-evidence entries into the failed-state directory, then restores only non-evidence backup entries. This removes upgrade-created non-evidence state from the live path, preserves failed state for inspection, and retains the previous service-user ownership handling without recursively touching evidence. Added the one-line README note.
+- `bash -n deploy/upgrade-server.sh`: PASS (exit 0).
+- `shellcheck deploy/upgrade-server.sh`: unavailable (`command not found`, exit 127); ShellCheck is not installed, so baseline/new-warning comparison could not be performed.
+- Isolated temporary fixtures executed only the extracted backup, precheck and data-restore blocks: PASS for absent evidence, empty evidence, a 16 MiB archive and an empty data directory. Checked synthetic CA/config restoration, hidden files, dangling symlinks, names with spaces/newlines, modes/ownership, failed-state retention, and evidence content/inode/mode/ownership/mtime/ctime preservation. The large-archive precheck passed with space that the previous whole-data calculation would reject. This checks the data paths, not full systemd upgrade integration.
+- `git diff --check`: PASS. No GitHub requests or real upgrade; fixtures automatically removed, no background processes or temporary directories left. Implementation commit: `8f8696949d29efbd864d84b9fb9d4ca35e99cc74`.
+
+<!-- wf: commits=8f8696949d29efbd864d84b9fb9d4ca35e99cc74 left=- tests=bash-n:pass,isolated-fixtures:pass blocked=no -->
