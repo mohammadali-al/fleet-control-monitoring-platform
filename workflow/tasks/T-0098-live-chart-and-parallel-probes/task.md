@@ -1,7 +1,7 @@
 ---
 id: T-0098
 title: live-chart-and-parallel-probes
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/probe/probe.go, internal/probe/probe_test.go, web/src/components/MonitorChart.jsx,
           web/src/lib/monitorChart.js, web/src/pages/MonitorPage.jsx, web/assets/css/components.css,
           web/assets/dist/app.js, web/assets/dist/app.css]
