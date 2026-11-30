@@ -166,9 +166,20 @@ type Engine struct {
 	wg      sync.WaitGroup
 }
 
+// loop owns an ID until its cancelled generation has fully drained. All fields
+// except done are protected by Engine.mu; next coalesces reconfiguration.
 type loop struct {
-	key    string
-	cancel context.CancelFunc
+	key      string
+	cancel   context.CancelFunc
+	retiring bool
+	next     *loopConfig
+	done     chan struct{}
+}
+
+type loopConfig struct {
+	target            Target
+	interval, timeout time.Duration
+	key               string
 }
 
 // NewEngine returns an engine with the four built-in probers registered. out
@@ -220,9 +231,10 @@ func (e *Engine) Run(ctx context.Context) {
 	<-ctx.Done()
 
 	e.mu.Lock()
-	for id, l := range e.loops {
+	for _, l := range e.loops {
+		l.next = nil
+		l.retiring = true
 		l.cancel()
-		delete(e.loops, id)
 	}
 	e.ctx = nil
 	e.mu.Unlock()
@@ -230,74 +242,178 @@ func (e *Engine) Run(ctx context.Context) {
 }
 
 func (e *Engine) reconcileLocked() {
-	if e.ctx == nil {
+	if e.ctx == nil || e.ctx.Err() != nil {
 		return
 	}
-	want := map[string]Target{}
+	want := map[string]*loopConfig{}
 	for _, t := range e.cfg.Targets {
-		if t.ID != "" {
-			want[t.ID] = t
+		if t.ID == "" {
+			continue
 		}
+		interval, timeout := e.cfg.Interval(t), e.cfg.Timeout(t)
+		key := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s", t.Type, t.Address, t.IP, t.Server, t.Count, interval, timeout)
+		want[t.ID] = &loopConfig{target: t, interval: interval, timeout: timeout, key: key}
 	}
 	for id, l := range e.loops {
-		if _, ok := want[id]; !ok {
-			l.cancel()
-			delete(e.loops, id)
+		next := want[id]
+		delete(want, id)
+		if !l.retiring && next != nil && next.key == l.key {
+			continue
 		}
+		l.next = next
+		l.retiring = true
+		l.cancel()
 	}
-	for id, t := range want {
-		interval, timeout := e.cfg.Interval(t), e.cfg.Timeout(t)
-		// Everything that, if changed, restarts the target's loop.
-		key := fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s", t.Type, t.Address, t.IP, t.Server, t.Count, interval, timeout)
-		if old, ok := e.loops[id]; ok {
-			if old.key == key {
-				continue
-			}
-			old.cancel()
-		}
-		lctx, cancel := context.WithCancel(e.ctx)
-		e.loops[id] = &loop{key: key, cancel: cancel}
+	for id, cfg := range want {
+		ctx, cancel := context.WithCancel(e.ctx)
+		l := &loop{key: cfg.key, cancel: cancel, done: make(chan struct{})}
+		e.loops[id] = l
 		e.wg.Add(1)
-		go e.runLoop(lctx, t, interval, timeout)
+		go e.ownLoop(ctx, l, cfg)
 	}
+}
+
+// One owner per ID serializes retirement/replacement without blocking Apply or
+// holding mu during a probe, callback or join. Removed IDs keep retiring ownership.
+func (e *Engine) ownLoop(ctx context.Context, l *loop, cfg *loopConfig) {
+	defer e.wg.Done()
+	defer close(l.done)
+	for {
+		e.runLoop(ctx, cfg.target, cfg.interval, cfg.timeout)
+		e.mu.Lock()
+		next := l.next
+		if e.ctx == nil || e.ctx.Err() != nil || next == nil {
+			delete(e.loops, cfg.target.ID)
+			e.mu.Unlock()
+			return
+		}
+		ctx, l.cancel = context.WithCancel(e.ctx)
+		l.key, l.retiring, l.next = next.key, false, nil
+		cfg = next
+		e.mu.Unlock()
+	}
+}
+
+// outstandingLimit includes running workers, queued completions and callbacks.
+// Quotient/remainder avoids overflowing timeout+interval-1 for the ceiling.
+func outstandingLimit(interval, timeout time.Duration) int {
+	n := timeout / interval
+	if timeout%interval != 0 {
+		n++
+	}
+	return int(n) + 2
+}
+
+type completion struct {
+	sequence uint64
+	start    time.Time
+	result   Result
 }
 
 func (e *Engine) runLoop(ctx context.Context, t Target, interval, timeout time.Duration) {
-	defer e.wg.Done()
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
+	n := outstandingLimit(interval, timeout)
+	slots := make(chan struct{}, n)
+	completed := make(chan completion, n)
+	var workers sync.WaitGroup
+	emitted := make(chan struct{})
+	go func() {
+		defer close(emitted)
+		pending := make(map[uint64]completion)
+		defer func() {
+			for range pending {
+				<-slots
+			}
+		}()
+		next := uint64(0)
+		for c := range completed {
+			pending[c.sequence] = c
+			for {
+				c, ok := pending[next]
+				if !ok {
+					break
+				}
+				delete(pending, next)
+				if ctx.Err() == nil && e.out != nil {
+					c.result.Time = c.start
+					e.out(c.result)
+				}
+				<-slots
+				next++
+			}
+			if ctx.Err() != nil {
+				// Workers may drop their completion on cancellation. Drain every delivered
+				// envelope; workers release their own slot if they did not deliver it.
+				for range completed {
+					<-slots
+				}
+				return
+			}
+		}
+	}()
+	var startMu sync.Mutex
+	var sequence uint64
+	dispatch := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			return // abnormal output/scheduler stall: skip, never queue or catch up
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			delivered := false
+			defer func() {
+				if !delivered {
+					<-slots
+				}
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			e.mu.Lock()
+			p := e.probers[t.Type]
+			e.mu.Unlock()
+			// Assign identity at actual worker start, rather than goroutine creation:
+			// a descheduled worker must not get an earlier sequence/later timestamp.
+			startMu.Lock()
+			seq := sequence
+			sequence++
+			start := e.now()
+			startMu.Unlock()
+			pctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			var r Result
+			if p == nil {
+				r.Error = "no prober for type " + string(t.Type)
+			} else {
+				r = p.Probe(pctx, t, timeout)
+			}
+			r.TargetID, r.Type, r.Time = t.ID, t.Type, start
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case completed <- completion{sequence: seq, start: start, result: r}:
+				delivered = true
+			case <-ctx.Done():
+			}
+		}()
+	}
+	dispatch() // preserve the immediate first probe
 	for {
-		e.probeOnce(ctx, t, timeout)
 		select {
 		case <-ctx.Done():
+			workers.Wait()
+			close(completed)
+			<-emitted
 			return
 		case <-tick.C:
+			dispatch()
 		}
-	}
-}
-
-func (e *Engine) probeOnce(ctx context.Context, t Target, timeout time.Duration) {
-	e.mu.Lock()
-	p := e.probers[t.Type]
-	e.mu.Unlock()
-	start := e.now()
-	var r Result
-	if p == nil {
-		r = Result{OK: false, Error: "no prober for type " + string(t.Type)}
-	} else {
-		pctx, cancel := context.WithTimeout(ctx, timeout)
-		r = p.Probe(pctx, t, timeout)
-		cancel()
-	}
-	if ctx.Err() != nil {
-		return // cancelled mid-probe: not a real measurement
-	}
-	r.TargetID = t.ID
-	r.Type = t.Type
-	if r.Time.IsZero() {
-		r.Time = start
-	}
-	if e.out != nil {
-		e.out(r)
 	}
 }

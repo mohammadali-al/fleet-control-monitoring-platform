@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -403,5 +404,334 @@ func TestEngineNeverStopsOnFailingTargets(t *testing.T) {
 		if r.OK {
 			t.Errorf("closed port result OK: %+v", r)
 		}
+	}
+}
+
+// functionProber keeps lifecycle tests independent of real network timing.
+type functionProber struct {
+	kind  Type
+	probe func(context.Context, Target, time.Duration) Result
+}
+
+func (p functionProber) Type() Type { return p.kind }
+func (p functionProber) Probe(ctx context.Context, t Target, timeout time.Duration) Result {
+	return p.probe(ctx, t, timeout)
+}
+
+func TestEngineParallelCadenceAndStartTime(t *testing.T) {
+	for _, fullTimeout := range []bool{false, true} {
+		t.Run(fmt.Sprint("fullTimeout=", fullTimeout), func(t *testing.T) {
+			var mu sync.Mutex
+			starts := map[Type][]time.Time{}
+			active, peak := 0, 0
+			var col collector
+			e := startEngine(t, col.add)
+			for _, kind := range []Type{TypeHTTP, TypeTCP, TypeDNS} {
+				e.Register(functionProber{kind, func(ctx context.Context, target Target, timeout time.Duration) Result {
+					start := time.Now()
+					mu.Lock()
+					starts[target.Type] = append(starts[target.Type], start)
+					if target.Type == TypeHTTP {
+						active++
+						peak = max(peak, active)
+					}
+					mu.Unlock()
+					if target.Type == TypeHTTP {
+						defer func() { mu.Lock(); active--; mu.Unlock() }()
+						delay := timeout - 30*time.Millisecond
+						if fullTimeout {
+							delay = timeout + time.Second
+						}
+						timer := time.NewTimer(delay)
+						defer timer.Stop()
+						select {
+						case <-ctx.Done():
+							return Result{Error: ctx.Err().Error(), Time: time.Now().Add(time.Hour)}
+						case <-timer.C:
+						}
+					}
+					return Result{OK: true, Time: time.Now().Add(time.Hour), Latency: time.Since(start)}
+				}})
+			}
+			e.Apply(Config{IntervalMS: 300, Targets: []Target{
+				{ID: "slow", Type: TypeHTTP, TimeoutMS: 850}, {ID: "tcp", Type: TypeTCP}, {ID: "dns", Type: TypeDNS},
+			}})
+			waitFor(t, "overlapping results", func() bool { return len(col.forTarget("slow")) >= 4 })
+			mu.Lock()
+			defer mu.Unlock()
+			if peak < 3 {
+				t.Errorf("peak HTTP concurrency = %d, want >=3", peak)
+			}
+			for _, kind := range []Type{TypeHTTP, TypeTCP, TypeDNS} {
+				times := starts[kind]
+				if len(times) < 6 {
+					t.Errorf("%s only started %d probes", kind, len(times))
+					continue
+				}
+				for i := 1; i < 6; i++ {
+					if gap := times[i].Sub(times[i-1]); gap < 180*time.Millisecond || gap > 450*time.Millisecond {
+						t.Errorf("%s cadence gap = %v", kind, gap)
+					}
+				}
+			}
+			for i, r := range col.forTarget("slow") {
+				if delta := r.Time.Sub(starts[TypeHTTP][i]); delta > 0 || delta < -100*time.Millisecond {
+					t.Errorf("result %d Time = %v, actual entry = %v", i, r.Time, starts[TypeHTTP][i])
+				}
+				if r.OK == fullTimeout {
+					t.Errorf("result OK=%v with fullTimeout=%v", r.OK, fullTimeout)
+				}
+			}
+		})
+	}
+}
+
+func TestEngineOrderedEmitterDoesNotBlockDispatch(t *testing.T) {
+	var mu sync.Mutex
+	count := 0
+	first := make(chan struct{})
+	var col collector
+	e := startEngine(t, col.add)
+	e.Register(functionProber{TypeHTTP, func(ctx context.Context, _ Target, _ time.Duration) Result {
+		mu.Lock()
+		count++
+		n := count
+		mu.Unlock()
+		if n == 1 {
+			select {
+			case <-first:
+			case <-ctx.Done():
+			}
+		}
+		return Result{OK: true, Status: n, Time: time.Now().Add(time.Hour)}
+	}})
+	e.Apply(Config{IntervalMS: 300, Targets: []Target{{ID: "h", Type: TypeHTTP, TimeoutMS: 2000}}})
+	waitFor(t, "three launches before first completion", func() bool { mu.Lock(); defer mu.Unlock(); return count >= 3 })
+	if rs := col.forTarget("h"); len(rs) != 0 {
+		t.Fatalf("out-of-order emission: %+v", rs)
+	}
+	close(first)
+	waitFor(t, "ordered completions", func() bool { return len(col.forTarget("h")) >= 3 })
+	rs := col.forTarget("h")
+	for i, r := range rs {
+		if r.Status != i+1 {
+			t.Errorf("result %d has launch %d", i, r.Status)
+		}
+		if r.Time.After(time.Now()) {
+			t.Errorf("prober completion timestamp was retained: %v", r.Time)
+		}
+		if i > 0 && r.Time.Before(rs[i-1].Time) {
+			t.Error("start times out of order")
+		}
+	}
+}
+
+func TestEngineOutstandingBoundAndRetirement(t *testing.T) {
+	for _, tc := range []struct {
+		timeout, interval time.Duration
+		want              int
+	}{
+		{2 * time.Second, time.Second, 4}, {850 * time.Millisecond, 300 * time.Millisecond, 5},
+		{60 * time.Second, MinInterval, 202}, {time.Duration(1<<63 - 1), time.Duration(1 << 62), 4},
+	} {
+		if got := outstandingLimit(tc.interval, tc.timeout); got != tc.want {
+			t.Errorf("limit = %d, want %d", got, tc.want)
+		}
+	}
+	blocked, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	var once sync.Once
+	var mu sync.Mutex
+	starts := []string{}
+	var col collector
+	e := startEngine(t, func(r Result) {
+		if r.TargetID == "h" && r.Error == "old" {
+			once.Do(func() { close(blocked); <-release })
+		}
+		col.add(r)
+	})
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	e.Register(functionProber{TypeHTTP, func(ctx context.Context, target Target, _ time.Duration) Result {
+		mu.Lock()
+		starts = append(starts, target.Address)
+		mu.Unlock()
+		return Result{OK: true, Error: target.Address}
+	}})
+	cfg := func(address string) Config {
+		return Config{IntervalMS: 300, Targets: []Target{{ID: "h", Type: TypeHTTP, Address: address, TimeoutMS: 100}}}
+	}
+	e.Apply(cfg("old"))
+	select {
+	case <-blocked:
+	case <-time.After(time.Second):
+		t.Fatal("output did not start")
+	}
+	e.mu.Lock()
+	owner := e.loops["h"]
+	e.mu.Unlock()
+	// N=3 includes the callback. A permanently stalled output admits no more.
+	time.Sleep(1100 * time.Millisecond)
+	mu.Lock()
+	n := len(starts)
+	mu.Unlock()
+	if n != 3 {
+		t.Errorf("admitted %d samples with stalled output, want 3", n)
+	}
+	e.Apply(cfg("changed"))
+	e.Apply(Config{})
+	e.Apply(cfg("replacement"))
+	e.mu.Lock()
+	if e.loops["h"] != owner || owner.next.target.Address != "replacement" {
+		t.Error("retiring ownership or coalesced replacement lost")
+	}
+	e.mu.Unlock()
+	mu.Lock()
+	n = len(starts)
+	mu.Unlock()
+	if n != 3 {
+		t.Error("replacement launched before callback drained")
+	}
+	releaseOnce.Do(func() { close(release) })
+	waitFor(t, "replacement after drain", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(starts) > 3
+	})
+	mu.Lock()
+	if starts[3] != "replacement" {
+		t.Errorf("intermediate replacement started: %v", starts)
+	}
+	mu.Unlock()
+	waitFor(t, "replacement output", func() bool { return len(col.forTarget("h")) >= 2 })
+	for _, r := range col.forTarget("h")[1:] {
+		if r.Error != "replacement" {
+			t.Errorf("obsolete queued result emitted: %+v", r)
+		}
+	}
+	e.Apply(Config{})
+	select {
+	case <-owner.done:
+	case <-time.After(time.Second):
+		t.Fatal("owner did not drain")
+	}
+}
+
+func TestEngineReconfigureAndShutdownDrainWorkers(t *testing.T) {
+	var mu sync.Mutex
+	active := map[string]int{}
+	starts := map[string]int{}
+	var col collector
+	e := startEngine(t, col.add)
+	e.Register(functionProber{TypeHTTP, func(ctx context.Context, target Target, _ time.Duration) Result {
+		mu.Lock()
+		active[target.ID]++
+		starts[target.ID]++
+		mu.Unlock()
+		defer func() { mu.Lock(); active[target.ID]--; mu.Unlock() }()
+		<-ctx.Done()
+		return Result{Error: ctx.Err().Error()}
+	}})
+	stable := Target{ID: "stable", Type: TypeHTTP, TimeoutMS: 100}
+	var owners []*loop
+	for i := 0; i < 12; i++ {
+		target := Target{ID: "changing", Type: TypeHTTP, Address: fmt.Sprint(i), TimeoutMS: 1000 + i, IntervalMS: 300 + i}
+		e.Apply(Config{IntervalMS: 300, Targets: []Target{target, stable}})
+		waitFor(t, "changed generation start", func() bool { mu.Lock(); defer mu.Unlock(); return starts["changing"] >= i+1 })
+		e.mu.Lock()
+		owners = append(owners, e.loops["changing"])
+		stableOwner := e.loops["stable"]
+		e.mu.Unlock()
+		e.Apply(Config{IntervalMS: 300, Targets: []Target{stable}})
+		e.mu.Lock()
+		if e.loops["stable"] != stableOwner {
+			t.Error("unchanged target restarted")
+		}
+		e.mu.Unlock()
+	}
+	e.Apply(Config{})
+	for _, owner := range owners {
+		select {
+		case <-owner.done:
+		case <-time.After(time.Second):
+			t.Fatal("generation owner leaked")
+		}
+	}
+	waitFor(t, "workers drained", func() bool { mu.Lock(); defer mu.Unlock(); return active["changing"] == 0 && active["stable"] == 0 })
+	if len(col.forTarget("changing")) != 0 {
+		t.Error("cancelled generations published measurements")
+	}
+}
+
+func TestEngineShutdownJoinsInflightAndPendingReplacement(t *testing.T) {
+	var col collector
+	e := NewEngine(col.add)
+	entered, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var enteredOnce, cancelledOnce, releaseOnce sync.Once
+	e.Register(functionProber{TypeHTTP, func(ctx context.Context, _ Target, _ time.Duration) Result {
+		enteredOnce.Do(func() { close(entered) })
+		<-ctx.Done()
+		cancelledOnce.Do(func() { close(cancelled) })
+		<-release // simulate cancellation cleanup before the prober returns
+		return Result{OK: true}
+	}})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); releaseOnce.Do(func() { close(release) }); <-done })
+	e.Apply(Config{IntervalMS: 300, Targets: []Target{{ID: "h", Type: TypeHTTP, TimeoutMS: 5000}}})
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start")
+	}
+	e.mu.Lock()
+	owner := e.loops["h"]
+	e.mu.Unlock()
+	e.Apply(Config{})
+	e.Apply(Config{Targets: []Target{{ID: "h", Type: TypeHTTP, Address: "replacement"}}})
+	cancel()
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("generation not cancelled")
+	}
+	select {
+	case <-done:
+		t.Fatal("Run returned before worker drained")
+	default:
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Run leaked workers/emitter")
+	}
+	select {
+	case <-owner.done:
+	default:
+		t.Error("owner was not joined")
+	}
+	e.mu.Lock()
+	remaining := len(e.loops)
+	e.mu.Unlock()
+	if remaining != 0 || len(col.forTarget("h")) != 0 {
+		t.Error("shutdown retained ownership or published obsolete work")
+	}
+}
+
+func TestEngineUnknownProberUsesStartTime(t *testing.T) {
+	var col collector
+	e := NewEngine(col.add)
+	start := time.Unix(123, 456)
+	e.now = func() time.Time { return start }
+	e.Apply(Config{Targets: []Target{{ID: "unknown", Type: "unknown"}}})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	waitFor(t, "unknown prober result", func() bool { return len(col.forTarget("unknown")) > 0 })
+	r := col.forTarget("unknown")[0]
+	if r.Time != start || r.OK || r.Type != "unknown" || r.Error == "" {
+		t.Fatalf("unknown result = %+v", r)
 	}
 }

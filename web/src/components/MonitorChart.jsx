@@ -9,6 +9,7 @@ import {
   probeDash,
   probeLabel,
   readPalette,
+  wheelPanPixels,
 } from '../lib/monitorChart';
 
 /**
@@ -33,13 +34,15 @@ export function useChartPalette() {
  */
 export const MonitorChart = memo(
   forwardRef(function MonitorChart(
-    { datasets, palette, xMin, xMax, xFormat, xTitle, yTitle, yFormat, ySuggestedMax, yMax, thresholds, fmt, onTip, label },
+    { datasets, palette, xMin, xMax, xFormat, xTitle, yTitle, yFormat, ySuggestedMax, yMax, thresholds, fmt, onTip, label, onPan, navigationDescription },
     ref
   ) {
     const canvasRef = useRef(null);
     const ctlRef = useRef(null);
     const onTipRef = useRef(onTip);
     const fmtRef = useRef(fmt);
+    const navigationRef = useRef(null);
+    navigationRef.current = { onPan, xMin, xMax };
     const [ready, setReady] = useState(false);
     const [loadError, setLoadError] = useState('');
     onTipRef.current = onTip;
@@ -53,7 +56,10 @@ export const MonitorChart = memo(
         .then((Chart) => {
           if (cancelled || !canvasRef.current) return;
           ctlRef.current = createMonitorChart(Chart, canvasRef.current, {
-            onTip: (t) => onTipRef.current?.(t),
+            onTip: (t) => {
+              if (t && canvasRef.current?.dataset.dragging) return;
+              onTipRef.current?.(t);
+            },
           });
           setReady(true);
         })
@@ -87,9 +93,94 @@ export const MonitorChart = memo(
       ctlRef.current.update(model);
     }, [ready, datasets, palette, xMin, xMax, xFormat, xTitle, yTitle, yFormat, ySuggestedMax, yMax, thresholds]);
 
+    // Live opts into navigation. History keeps its own semantic zoom handlers.
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!ready || !canvas || !onPan) return undefined;
+      let drag = null;
+      let frame = 0;
+      let pendingMs = 0;
+      const width = () => ctlRef.current?.area()?.width || 0;
+      const queue = (deltaMs) => {
+        pendingMs += deltaMs;
+        if (frame) return;
+        frame = window.requestAnimationFrame(() => {
+          frame = 0;
+          const delta = pendingMs;
+          pendingMs = 0;
+          navigationRef.current.onPan?.(delta, width());
+        });
+      };
+      const hideTip = () => ctlRef.current?.hideTip();
+      const down = (e) => {
+        if (!e.isPrimary || e.button !== 0 || !width()) return;
+        const a = ctlRef.current.area();
+        const rect = canvas.getBoundingClientRect();
+        if (e.clientX - rect.left < a.left || e.clientX - rect.left > a.right ||
+            e.clientY - rect.top < a.top || e.clientY - rect.top > a.bottom) return;
+        drag = { id: e.pointerId, x: e.clientX, y: e.clientY, lastX: e.clientX, moving: false };
+        canvas.setPointerCapture(e.pointerId);
+      };
+      const move = (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        if (!drag.moving) {
+          const dx = Math.abs(e.clientX - drag.x);
+          const dy = Math.abs(e.clientY - drag.y);
+          if (dx < 5 || dx < dy) return;
+          drag.moving = true;
+          canvas.dataset.dragging = '1';
+        }
+        hideTip();
+        const nav = navigationRef.current;
+        queue(-(e.clientX - drag.lastX) * (nav.xMax - nav.xMin) / width());
+        drag.lastX = e.clientX;
+      };
+      const end = (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const id = drag.id;
+        drag = null;
+        delete canvas.dataset.dragging;
+        if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+      };
+      const wheel = (e) => {
+        const pixels = wheelPanPixels(e, width());
+        if (!pixels || !width()) return;
+        e.preventDefault();
+        hideTip();
+        const nav = navigationRef.current;
+        queue(pixels * (nav.xMax - nav.xMin) / width());
+      };
+      const key = (e) => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        e.preventDefault();
+        hideTip();
+        const nav = navigationRef.current;
+        queue((nav.xMax - nav.xMin) * (e.key === 'ArrowLeft' ? -0.25 : 0.25));
+      };
+      canvas.addEventListener('pointerdown', down);
+      canvas.addEventListener('pointermove', move);
+      canvas.addEventListener('pointerup', end);
+      canvas.addEventListener('pointercancel', end);
+      canvas.addEventListener('lostpointercapture', end);
+      canvas.addEventListener('wheel', wheel, { passive: false });
+      canvas.addEventListener('keydown', key);
+      return () => {
+        if (frame) window.cancelAnimationFrame(frame);
+        if (drag) end({ pointerId: drag.id });
+        canvas.removeEventListener('pointerdown', down);
+        canvas.removeEventListener('pointermove', move);
+        canvas.removeEventListener('pointerup', end);
+        canvas.removeEventListener('pointercancel', end);
+        canvas.removeEventListener('lostpointercapture', end);
+        canvas.removeEventListener('wheel', wheel);
+        canvas.removeEventListener('keydown', key);
+      };
+    }, [ready, !!onPan]);
+
     return (
       <>
-        <canvas ref={canvasRef} role="img" aria-label={label} />
+        <canvas ref={canvasRef} role="img" aria-label={label} tabIndex={onPan ? 0 : undefined}
+          aria-describedby={onPan ? navigationDescription : undefined} data-navigable={onPan ? '1' : undefined} />
         {loadError && (
           <div className="chart-ph__label">
             <span>{loadError}</span>
