@@ -1,7 +1,7 @@
 ---
 id: T-0100
 title: evidence-session-manifest-and-command
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/capture/capture.go, internal/capture/manifest.go, internal/capture/segments.go, internal/capture/records.go, internal/agent/worker.go]
 tests: [agent]
 after: []

@@ -1,7 +1,7 @@
 ---
 id: T-0101
 title: worker-resource-logging
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/agent/resource.go, internal/channel/envelope.go, internal/fleet/fleet.go, internal/fleet/observe.go, internal/monitor/store.go, internal/watchdog/metrics.go]
 tests: [agent, server]
 after: []
