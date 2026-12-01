@@ -7,7 +7,7 @@ tests: [agent]
 after: []
 shares: {}
 model: {claude: "sonnet high"}
-operator_check: "On each worker, a completed capture session now writes a durable per-session record beside its evidence: the command that produced it, user/host/mode, ids, target, agent-clock start/end, packet/drop counts, the ordered segment SHA-256s and a session-root hash — and every segment is tagged with its session_id. This is the forever record that survives after raw packets are pruned. (Carrying it to the server and showing the command in exports is the follow-up task T-0102.)"
+operator_check: "On each worker, a completed capture session now writes a durable per-session record beside its evidence: the command that produced it, user/host/mode, ids, agent-clock start/end, packet/drop counts, the ordered segment SHA-256s and a session-root hash — and every segment is tagged with its session_id. This is the forever record that survives after raw packets are pruned. (Carrying it to the server and showing the command in exports is the follow-up task T-0102.)"
 ---
 
 ## Why
@@ -47,11 +47,17 @@ new session record does not reach the server without protocol changes. This task
    (`internal/capture/capture.go:73`) that only carries Mode/ManeuverID/RunID/ItemID/Replica, and **only for
    maneuver/replica sessions** (the `else` branch uses `c.Capture(s.ID, cg)` with empty meta). To stamp the
    command into the archive for **every** session:
-   - **Extend `capture.SessionMeta`** with `Command`, `User`, `Host`, `Target`, and the session **StartTime**
-     (agent clock). (Keep the existing fields.)
-   - **In `worker.go` (`:316-326`)** populate those from `s` and pass the meta for **all** captured sessions,
-     not just maneuver/replica (route the normal path through `CaptureWithMeta` too). `liveCapturer`/
-     `metaCapturer` already forward meta (`internal/agent/config_apply.go:191`) — no new interface needed.
+   - **Extend `capture.SessionMeta`** with `Command`, `User`, `Host`, and the session **StartTime**
+     (agent clock). (Keep the existing fields: Mode/ManeuverID/RunID/ItemID/Replica.) There is **no** separate
+     "target" field on the session — the target is implicit in the command text; do not add one.
+   - **In `worker.go` `sessionStart(s *exec.Session)` (`:298`, capture-start at `:313-326`)** build the meta
+     from the **exported** session fields — `s.Command`, `s.User`, `s.Host`, `s.Mode`, `s.ManeuverID`, `s.RunID`,
+     `s.ItemID`, `s.Replica` — and set `StartTime` to `s.Info().Start` if non-zero, else `time.Now()`
+     (`s.Info()` returns `SessionInfo`, `internal/exec/session.go:67`). Pass this meta for **all** captured
+     sessions, not just maneuver/replica: when the capturer is a `metaCapturer`, always go through
+     `CaptureWithMeta` (drop the `s.ManeuverID != "" || s.Mode == exec.ModeReplica` restriction); fall back to
+     `c.Capture(s.ID, cg)` only when the capturer is not a `metaCapturer`. `liveCapturer.CaptureWithMeta`
+     already forwards meta (`internal/agent/config_apply.go:191`) — no new interface needed.
 
 3. **Write a per-session manifest record** at session **Stop**, when the segment list is final.
    `SessionCapture.Stop` (`internal/capture/capture.go:343`) finalizes — it calls `sc.sw.Close()` then reads
@@ -61,7 +67,7 @@ new session record does not reach the server without protocol changes. This task
    in the **machine evidence dir** (a `sessions.json` alongside `manifest.json`, or a `session_id`-keyed file;
    doer picks the shape, but it MUST be additive, loadable and rebuildable). Each record holds:
    - ids: `session_id` + maneuver/run/item/replica (from `SessionMeta`);
-   - `command`, `user`, `host`, `mode`, `target` (from the extended `SessionMeta`);
+   - `command`, `user`, `host`, `mode` (from the extended `SessionMeta`);
    - times: **start (agent clock)** from `SessionMeta.StartTime`, **end** = Stop time; leave explicit **unset**
      fields `server_time`/`clock_offset_ns` for later correlation (do NOT invent an offset);
    - counts: total records and total dropped for the session (sum of its `Entries()`);
@@ -91,7 +97,7 @@ new session record does not reach the server without protocol changes. This task
 
 - `SegmentEntry` has `session_id`; `manifest.json` loads old (field-less) and new manifests; `SchemaVersion`
   bumped.
-- A completed capture session produces a session manifest record with command + ids + target + agent-clock
+- A completed capture session produces a session manifest record with command + ids + agent-clock
   start/end + (server_time/clock_offset fields present but unset) + packet/drop counts + ordered segment hashes
   + a session-root hash, and the record round-trips (write → load → equal). All captured sessions get a record
   (not just maneuver/replica).
