@@ -38,6 +38,8 @@ type Observe struct {
 	Jobs   *monitor.Jobs
 	Series *Series
 	Store  monitor.HistoryStore
+	// Resources shares Store's client when it supports resource writes.
+	Resources monitor.ResourceSink
 	// Profile is the stored watchdog policy profile.
 	Profile *PolicyStore
 	// Log receives errors of background runs.
@@ -77,6 +79,7 @@ func OpenObserveWithOptions(dataDir string, opt ObserveOptions) (*Observe, error
 		return nil, err
 	}
 	var tsdb monitor.HistoryStore
+	var resources monitor.ResourceSink
 	if opt.MonitorStore.Addr != "" {
 		vm, err := monitor.NewVMStore(monitor.VMStoreConfig{
 			Addr:      opt.MonitorStore.Addr,
@@ -86,8 +89,9 @@ func OpenObserveWithOptions(dataDir string, opt ObserveOptions) (*Observe, error
 			return nil, err
 		}
 		tsdb = vm
+		resources = vm
 	}
-	return &Observe{Archive: arch, Backup: bk, Jobs: jobs, Series: NewSeries(0), Store: tsdb, Profile: NewPolicyStore(dataDir), Log: log}, nil
+	return &Observe{Archive: arch, Backup: bk, Jobs: jobs, Series: NewSeries(0), Store: tsdb, Resources: resources, Profile: NewPolicyStore(dataDir), Log: log}, nil
 }
 
 // SetObserve binds the Observe backends: it routes evidence sync traffic,
@@ -104,6 +108,13 @@ func (m *Manager) SetObserve(o *Observe) {
 	m.omx.Lock()
 	m.obs = o
 	m.omx.Unlock()
+	resources := o.Resources
+	if resources == nil {
+		resources, _ = o.Store.(monitor.ResourceSink)
+	}
+	m.resMu.Lock()
+	m.resourceSink = resources
+	m.resMu.Unlock()
 
 	if o.Jobs != nil {
 		src := MonitorSource{ConfigFor: o.Jobs.ConfigFor}

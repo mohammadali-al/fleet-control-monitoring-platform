@@ -31,6 +31,7 @@ import (
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/config"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/exec"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/maneuver"
+	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/monitor"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/onboard"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/probe"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/project"
@@ -185,7 +186,7 @@ type MachineInfo struct {
 }
 
 // ResourceState is the latest live machine-level resource telemetry reported by
-// a worker agent (in-memory only, not persisted to the registry).
+// a worker agent (in-memory, not persisted to the registry; history goes to the resource sink).
 type ResourceState struct {
 	CPUPercent float64   `json:"cpu_percent"`
 	MemPercent float64   `json:"mem_percent"`
@@ -301,9 +302,10 @@ type Manager struct {
 	reboots map[string]*rebootEntry
 	rbNow   func() time.Time // test clock; nil means time.Now
 
-	resMu     sync.Mutex // guards resources
-	resources map[string]*ResourceState
-	monHealth map[string]*MonitorHealth // guarded by resMu
+	resMu        sync.Mutex // guards resources and resourceSink
+	resources    map[string]*ResourceState
+	resourceSink monitor.ResourceSink
+	monHealth    map[string]*MonitorHealth // guarded by resMu
 
 	observeState // the Observe/Admin backends (observe.go)
 	maneuverState
@@ -662,7 +664,7 @@ func (m *Manager) agentHandler(n *node, role string, next channel.Handler) chann
 		case channel.TypeDiskState:
 			m.recordDiskState(n, env)
 		case channel.TypeResourceState:
-			m.recordResourceState(n, env)
+			m.recordResourceState(ctx, n, env)
 		case channel.TypeAgentVersion:
 			m.recordAgentVersion(n, env)
 		case channel.TypeAgentUpdateResult:
@@ -2093,7 +2095,7 @@ func invalidNonNegative(v float64) bool {
 	return math.IsNaN(v) || math.IsInf(v, 0) || v < 0
 }
 
-func (m *Manager) recordResourceState(n *node, env channel.Envelope) {
+func (m *Manager) recordResourceState(ctx context.Context, n *node, env channel.Envelope) {
 	var p channel.ResourceStatePayload
 	if err := json.Unmarshal(env.Payload, &p); err != nil {
 		m.log.Warn("bad resource-state payload", "component", "fleet", "machine", n.id, "err", err)
@@ -2117,8 +2119,20 @@ func (m *Manager) recordResourceState(n *node, env channel.Envelope) {
 	}
 	m.resMu.Lock()
 	m.resources[n.id] = &st
+	sink := m.resourceSink
 	m.resMu.Unlock()
 	m.publishMachine(n.id)
+	if sink != nil {
+		if err := sink.WriteResource(ctx, n.id, at, monitor.ResourceMetrics{
+			CPUBusyJiffiesTotal: p.CPUBusyJiffiesTotal,
+			EgressBytesTotal:    p.EgressBytesTotal,
+			MemPercent:          p.MemPercent,
+			LoadPerCPU:          p.LoadPerCPU,
+			CPUPercent:          p.CPUPercent,
+		}); err != nil {
+			m.log.Warn("persist resource state", "component", "fleet", "machine", n.id, "err", err)
+		}
+	}
 }
 
 // --- agent version -----------------------------------------------------------

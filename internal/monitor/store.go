@@ -24,6 +24,12 @@ const (
 	MetricOK        = "fleet_probe_ok"
 	MetricStatus    = "fleet_probe_status_code"
 	MetricLoss      = "fleet_probe_loss_ratio"
+
+	MetricWorkerCPUBusyJiffiesTotal = "fleet_worker_cpu_busy_jiffies_total"
+	MetricWorkerEgressBytesTotal    = "fleet_worker_egress_bytes_total"
+	MetricWorkerMemPercent          = "fleet_worker_mem_percent"
+	MetricWorkerLoadPerCPU          = "fleet_worker_load_per_cpu"
+	MetricWorkerCPUPercent          = "fleet_worker_cpu_percent"
 )
 
 const (
@@ -120,6 +126,20 @@ type HistoryReader interface {
 type HistoryStore interface {
 	Sink
 	HistoryReader
+}
+
+// ResourceMetrics holds machine-level counters and gauges, independent of probe samples.
+type ResourceMetrics struct {
+	CPUBusyJiffiesTotal uint64 // busy CPU jiffies (USER_HZ), not microseconds
+	EgressBytesTotal    uint64 // all non-loopback interfaces; may include veth/bridges
+	MemPercent          float64
+	LoadPerCPU          float64
+	CPUPercent          float64
+}
+
+// ResourceSink persists machine resources with only an agent label.
+type ResourceSink interface {
+	WriteResource(ctx context.Context, agent string, at time.Time, metrics ResourceMetrics) error
 }
 
 // MultiSink fans every Write out to multiple Sinks. All non-nil sinks are
@@ -294,11 +314,46 @@ func (s *VMStore) Write(ctx context.Context, samples []Sample) error {
 		}
 	}
 
+	lines := make([]*vmImportLine, 0, len(order))
+	for _, k := range order {
+		lines = append(lines, grouped[k])
+	}
+	return s.writeImport(ctx, lines)
+}
+
+// WriteResource persists cumulative counters and compatibility gauges.
+// OSS retention uses raw + vmagent 1-min aggregation; VM downsampling is Enterprise-only (workflow/design/evidence-timeline-and-prune.md §8).
+func (s *VMStore) WriteResource(ctx context.Context, agent string, at time.Time, metrics ResourceMetrics) error {
+	if at.IsZero() {
+		at = s.now()
+	}
+	points := []struct {
+		name  string
+		value float64
+	}{
+		{MetricWorkerCPUBusyJiffiesTotal, float64(metrics.CPUBusyJiffiesTotal)},
+		{MetricWorkerEgressBytesTotal, float64(metrics.EgressBytesTotal)},
+		{MetricWorkerMemPercent, metrics.MemPercent},
+		{MetricWorkerLoadPerCPU, metrics.LoadPerCPU},
+		{MetricWorkerCPUPercent, metrics.CPUPercent},
+	}
+	lines := make([]*vmImportLine, 0, len(points))
+	for _, p := range points {
+		lines = append(lines, &vmImportLine{
+			Metric:     map[string]string{"__name__": p.name, "agent": agent},
+			Values:     []float64{p.value},
+			Timestamps: []int64{at.UnixMilli()},
+		})
+	}
+	return s.writeImport(ctx, lines)
+}
+
+func (s *VMStore) writeImport(ctx context.Context, lines []*vmImportLine) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	for _, k := range order {
-		if err := enc.Encode(grouped[k]); err != nil {
+	for _, line := range lines {
+		if err := enc.Encode(line); err != nil {
 			return fmt.Errorf("encode metrics: %w", err)
 		}
 	}
