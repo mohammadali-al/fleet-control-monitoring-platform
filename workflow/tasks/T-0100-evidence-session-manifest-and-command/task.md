@@ -2,7 +2,7 @@
 id: T-0100
 title: evidence-session-manifest-and-command
 state: ready            # draft | ready | running | blocked | review | changes | merged | closed
-touches: [internal/capture/capture.go, internal/capture/manifest.go, internal/capture/records.go, internal/agent/worker.go]
+touches: [internal/capture/capture.go, internal/capture/manifest.go, internal/capture/segments.go, internal/capture/records.go, internal/agent/worker.go]
 tests: [agent]
 after: []
 shares: {}
@@ -34,12 +34,19 @@ new session record does not reach the server without protocol changes. This task
 **Backend, agent capture only. No evidence/export, no sync, no frontend.**
 
 1. **Tag segments by session.** Add `SessionID string json:"session_id"` to `SegmentEntry`
-   (`internal/capture/manifest.go:24`) and populate it when a segment is finalized (the capture context already
-   carries the session id — `internal/capture/capture.go:266`, and every record has `SessionID`
-   `internal/capture/records.go:66`). A segment belongs to exactly one session (segments already rotate on
-   session boundaries); if an existing manifest has segments without the field, treat empty as "unknown" and do
-   not fail to load. Bump the manifest `SchemaVersion` and keep `LoadManifest` backward-compatible with old
-   manifests that lack the field.
+   (`internal/capture/manifest.go:24`). The entry is built in `SegmentWriter.finalizeLocked`
+   (`internal/capture/segments.go:347`, the `w.manifest.Add(SegmentEntry{...})` at `:367`), but the
+   `SegmentWriter` does **not** currently know its session id — so:
+   - Add an unexported `sessionID string` field to `SegmentWriter` (`internal/capture/segments.go:157`).
+   - Set it in `CaptureWithMeta` right after `sw, err := NewSegmentWriter(...)` (`internal/capture/capture.go:210`,
+     where the `sessionID` param is in scope) — e.g. `sw.sessionID = sessionID` (same package; **do not**
+     change `NewSegmentWriter`'s signature — that would break its call sites/tests).
+   - In `finalizeLocked`, set `SessionID: w.sessionID` on the `SegmentEntry`.
+   ⚠ Note: `Manifest().Entries()` is **machine-wide** — every session's `SegmentWriter` shares the one
+   `manifest.json` (`internal/capture/manifest.go:69-71`), so entries from other sessions are present too. That
+   is why the session_id tag matters (downstream filters on it). A segment belongs to exactly one session.
+   Back-compat: an existing manifest's segments lack the field — treat empty as "unknown", do not fail to load.
+   Bump the manifest `SchemaVersion`; keep `LoadManifest` backward-compatible.
 
 2. **Carry the command metadata into capture.** The command/user/host/times exist on the exec session
    (`internal/exec/session.go:45` `SessionInfo`) and the worker already has that session `s` in hand when it
@@ -61,9 +68,10 @@ new session record does not reach the server without protocol changes. This task
 
 3. **Write a per-session manifest record** at session **Stop**, when the segment list is final.
    `SessionCapture.Stop` (`internal/capture/capture.go:343`) finalizes — it calls `sc.sw.Close()` then reads
-   `sc.sw.Manifest().Entries()` (`:356`) for this session's segments; the `SessionMeta` is already on the
-   capture as `sc.Meta` (`capture.go` `SessionCapture.Meta`). Write the record after `sc.sw.Close()` so all
-   segments are finalized. Persist a `SessionManifest`
+   `sc.sw.Manifest().Entries()` (`:356`). Because `Entries()` is **machine-wide**, select **this session's**
+   segments by filtering `e.SessionID == sc.SessionID` (the tag from step 1), in their existing (capture) order.
+   The `SessionMeta` is already on the capture as `sc.Meta` (`SessionCapture.Meta`, `capture.go:267`). Write the
+   record after `sc.sw.Close()` so all segments are finalized. Persist a `SessionManifest`
    in the **machine evidence dir** (a `sessions.json` alongside `manifest.json`, or a `session_id`-keyed file;
    doer picks the shape, but it MUST be additive, loadable and rebuildable). Each record holds:
    - ids: `session_id` + maneuver/run/item/replica (from `SessionMeta`);
@@ -111,8 +119,12 @@ new session record does not reach the server without protocol changes. This task
 
 - Segment index, no session/command: `internal/capture/manifest.go:24` (`SegmentEntry`), `:38` (`Manifest`:
   SchemaVersion/Machine/Segments), `LoadManifest` `:49`. `ManifestName = "manifest.json"` `:16`.
-- Records carry `SessionID`: `internal/capture/records.go:66`; capture context carries it:
-  `internal/capture/capture.go:266`, set on records at `:248`.
+- Records carry `SessionID`: `internal/capture/records.go:66`, set via `buildFromDecoded(sc.SessionID, …)`
+  `internal/capture/capture.go:315`. `SessionCapture.SessionID`/`Meta` fields `:266-267`, initialized in
+  `startSessionWithMeta` (`SessionID: sessionID` at `:248`). `CaptureWithMeta` creates the `SegmentWriter`
+  (`:210`) with the `sessionID` in scope.
+- Segment entry build: `SegmentWriter.finalizeLocked` `internal/capture/segments.go:347` → `w.manifest.Add(
+  SegmentEntry{…})` `:367`; `SegmentWriter` struct `:157`, `NewSegmentWriter` `:177` (takes no sessionID today).
 - Session metadata source: `internal/exec/session.go:24` (`Session`), `:45` (`SessionInfo`), `:67` (`Info()`),
   `:59` (`CgroupPath`).
 - Capture metadata plumbing: `capture.SessionMeta` `internal/capture/capture.go:73` (only Mode/Maneuver/Run/
