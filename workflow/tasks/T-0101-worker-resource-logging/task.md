@@ -2,12 +2,12 @@
 id: T-0101
 title: worker-resource-logging
 state: ready            # draft | ready | running | blocked | review | changes | merged | closed
-touches: [internal/agent/resource.go, internal/channel/envelope.go, internal/fleet/fleet.go, internal/fleet/observe.go, internal/monitor/store.go]
+touches: [internal/agent/resource.go, internal/channel/envelope.go, internal/fleet/fleet.go, internal/fleet/observe.go, internal/monitor/store.go, internal/watchdog/metrics.go]
 tests: [agent, server]
 after: []
 shares: {}
 model: {claude: "sonnet high"}
-operator_check: "Each worker's CPU, memory, load and egress are now SAMPLED every 2 seconds (was 15s) and PERSISTED to VictoriaMetrics, so the panel/Grafana can show a worker's resource history over time (not just the current live value). Egress is recorded as cumulative byte counters (not a computed Mbps rate), per physical NIC only. Nothing about per-command attribution changes here."
+operator_check: "Each worker's CPU, memory, load and egress are now SAMPLED every 2 seconds (was 15s) and PERSISTED to VictoriaMetrics, so the panel/Grafana can show a worker's resource history over time (not just the current live value). Egress and CPU are also recorded as cumulative counters (egress_bytes_total in bytes over non-loopback interfaces, cpu_busy_jiffies_total in jiffies) so rates are derived at query time. Nothing about per-command attribution changes here."
 ---
 
 ## Why
@@ -30,16 +30,23 @@ is a separate front-end task; per-command cgroup profiling is a separate task af
    (a changing interval breaks `rate()` windows and makes gaps look like outages).
 
 2. **Report cumulative counters, not just computed rates** (round-2 rule: store counters, derive rates at query
-   time). Extend `channel.ResourceStatePayload` (`internal/channel/envelope.go:282`) with **cumulative** fields
-   alongside the existing gauges (keep the gauges for back-compat; new fields are backward-tolerant):
-   - `egress_bytes_total` — summed cumulative TX bytes of **physical NICs only** (exclude `lo`, `veth*`, and
-     netns interfaces, else double-count); the sampler already reads interface byte counters to compute
-     `EgressMbps` (`internal/watchdog/metrics.go`, `MachineMetrics.EgressMbps` `:23`) — expose the raw
-     cumulative bytes it is already reading.
-   - `cpu_usec_total` — cumulative CPU busy microseconds (the sampler already reads `/proc/stat` busy/total to
-     compute `CPUPercent`) — expose the cumulative busy value.
-   - (Mem%/Load stay gauges — they are instantaneous by nature.)
-   Populate them in `sendResourceState` (`internal/agent/resource.go:73`).
+   time). This needs **two** cumulative values exposed from the sampler (`internal/watchdog/metrics.go`, now in
+   `touches`) onto `MachineMetrics` (`:18`), then carried on `channel.ResourceStatePayload`
+   (`internal/channel/envelope.go:282`) alongside the existing gauges (keep gauges for back-compat; new fields
+   are backward-tolerant):
+   - `cpu_busy_jiffies_total` — cumulative CPU **busy jiffies** (NOT microseconds). The machine CPU comes from
+     `/proc/stat` as jiffies: `Sample` already parses `tot, idle` and computes `CPUPercent` from deltas
+     (`internal/watchdog/metrics.go:236-238`). Expose the cumulative **busy = tot − idle** (a monotonic
+     counter; VM `rate()` handles jiffies fine). Do not convert units — just expose and document "jiffies
+     (USER_HZ)".
+   - `egress_bytes_total` — cumulative TX bytes. `Sample` already calls `linkTxBytes()` (returns cumulative
+     `tx`) and keeps it in `s.prevTx` to compute `EgressMbps` (`internal/watchdog/metrics.go:268-275`). Expose
+     that `tx` as the counter. ⚠ Honesty: `linkTxBytes` sums **all non-loopback** interfaces (`lo` excluded,
+     but NOT `veth`/bridges — `internal/watchdog/metrics_linux.go:38-44`). Do **not** rewrite interface
+     filtering in this task; expose what it sums and **document the limitation** (may include veth/bridge
+     egress) as a known caveat / future refinement. (metrics_linux.go is NOT in touches — don't change it.)
+   - (Mem%/Load stay gauges — instantaneous by nature.)
+   Carry both new fields in `sendResourceState` (`internal/agent/resource.go:73`).
 
 3. **Persist on the server.** When the server records a resource sample (`recordResourceState`
    `internal/fleet/fleet.go:2096`), in addition to the in-memory `ResourceState`, **write the sample to the
@@ -73,8 +80,9 @@ is a separate front-end task; per-command cgroup profiling is a separate task af
 ## Done means
 
 - Worker samples/report every **2s**; `resourceReportInterval == 2s`.
-- `ResourceStatePayload` carries `egress_bytes_total` and `cpu_usec_total` cumulative counters (physical NICs
-  only for egress); existing gauges still sent; old peers tolerate the new fields.
+- `ResourceStatePayload` carries `egress_bytes_total` and `cpu_busy_jiffies_total` cumulative counters
+  (egress = all non-loopback interfaces, limitation documented); existing gauges still sent; old peers tolerate
+  the new fields.
 - Server persists each resource sample to the `HistoryStore` with an `agent` label and **no** session/command
   label; in-memory live value still updates; nil store = safe no-op.
 - `scripts/test.sh agent` and `scripts/test.sh server` pass; new tests cover: interval is 2s, payload counters
@@ -91,8 +99,10 @@ is a separate front-end task; per-command cgroup profiling is a separate task af
   (`sendResourceState` builds the payload).
 - Payload: `internal/channel/envelope.go:282` (`ResourceStatePayload`). Channel type `TypeResourceState`
   dispatched at `internal/fleet/fleet.go:664-665`.
-- Machine metrics source: `internal/watchdog/metrics.go:18` (`MachineMetrics`, incl. `EgressMbps :23`),
-  cumulative cpu usec read in `Sample` (`:215+`), per-cgroup/interface reads nearby.
+- Machine metrics source: `internal/watchdog/metrics.go:18` (`MachineMetrics`, incl. `EgressMbps :23`). `Sample`
+  (`:217`) parses `/proc/stat` jiffies `tot,idle` and computes `CPUPercent` from deltas (`:236-238`), and reads
+  cumulative `tx` via `linkTxBytes()` for `EgressMbps` (`:268-275`). `linkTxBytes` sums all non-loopback links
+  (`internal/watchdog/metrics_linux.go:38-44`, `parseLinkTx` `:47`). Cumulative busy jiffies = `tot-idle`.
 - Persistent store: `internal/monitor/store.go:118-123` (`HistoryStore` = `Sink` + `HistoryReader`), `:227`
   (`VMStore.Write` → `/api/v1/import` `:308`), `:143` (`MultiSink.Write`). Built in
   `internal/fleet/observe.go:79-90` (`Observe.Store`, nil when VM not configured).

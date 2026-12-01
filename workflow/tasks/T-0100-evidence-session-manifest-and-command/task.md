@@ -97,8 +97,12 @@ independently shippable.
   (`ExportJSON`, `flatRecord` `:133`), `:218` (`ExportPCAPNG`). `Selector` has session/time filters `:25`,
   `hasSession` `:53`.
 - Server command log (separate, durable): `internal/fleet/fleet.go:364` `commands/history.jsonl`.
-- Archive open/root: `internal/evidence/archive.go` (`Archive`, `Root()`); server archive at `<data-dir>/
-  evidence/` (`internal/fleet/observe.go:67`).
+- Archive open/root: `internal/evidence/archive.go` — `ArchiveDir = "archive"` (`:20`), root built as
+  `filepath.Join(dataDir, ArchiveDir)` (`:95`), i.e. the **server** archive is `<data-dir>/archive/`
+  (opened via `evidence.OpenArchive` at `internal/fleet/observe.go:67`). NOTE: the **agent** capture side uses
+  a separate `<data-dir>/evidence/` dir (`capture.EvidenceDirName = "evidence"`, `internal/capture/capture.go:17`)
+  — that is where the per-machine `manifest.json` (and your new session manifest) live on the agent; the
+  server stores pulled segments under `<data-dir>/archive/<machine>`. Keep the two straight.
 - Design source of truth: `workflow/design/evidence-timeline-and-prune.md` §2, §6 (T-0100 row).
 
 ## Notes for the doer
