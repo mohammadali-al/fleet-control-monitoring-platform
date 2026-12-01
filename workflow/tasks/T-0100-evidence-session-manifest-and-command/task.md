@@ -2,12 +2,12 @@
 id: T-0100
 title: evidence-session-manifest-and-command
 state: ready            # draft | ready | running | blocked | review | changes | merged | closed
-touches: [internal/capture/manifest.go, internal/capture/records.go, internal/evidence/export.go, internal/evidence/archive.go]
-tests: [agent, server]
+touches: [internal/capture/capture.go, internal/capture/manifest.go, internal/capture/records.go, internal/agent/worker.go]
+tests: [agent]
 after: []
 shares: {}
 model: {claude: "sonnet high"}
-operator_check: "A pulled/exported evidence archive is self-describing: it carries, per capture session, the command that produced it (plus ids, target, start/end times, packet/drop counts, the ordered segment SHA-256s and a session-root hash). A JSON or PCAPNG export of a session now shows the command (previously absent); a PCAPNG export carries the session_id in its Section Header Block. No raw packets are needed to answer 'what command produced this and when'."
+operator_check: "On each worker, a completed capture session now writes a durable per-session record beside its evidence: the command that produced it, user/host/mode, ids, target, agent-clock start/end, packet/drop counts, the ordered segment SHA-256s and a session-root hash — and every segment is tagged with its session_id. This is the forever record that survives after raw packets are pruned. (Carrying it to the server and showing the command in exports is the follow-up task T-0102.)"
 ---
 
 ## Why
@@ -16,16 +16,22 @@ Today the evidence archive is **not self-describing**: the per-machine `manifest
 (`internal/capture/manifest.go:24` `SegmentEntry` — file, SHA-256, bytes, records, dropped, time range, schema;
 **no `session_id`, no command**), and the command/session metadata lives separately in the exec session store
 and the server's `commands/history.jsonl` (`internal/fleet/fleet.go:364`). That metadata **does not travel with
-a pull or export** — so a pulled archive, or a JSON/PCAPNG export, cannot say *which command* produced the
-packets (the long-standing "JSON export has no command" gap). This is the **Tier-0 durable layer** of the
-evidence-timeline/prune design (`workflow/design/evidence-timeline-and-prune.md`): the lightweight
-command+metadata record that must survive **forever**, including after the raw packets are pruned/migrated to
-cold storage. It is the foundation the prune (T-0102) and cold-tier (T-0101) work builds on, and it is
-independently shippable.
+a pull or export**. This task builds the **agent-side** half: on each worker, write a durable per-session
+record (the command + metadata) beside the evidence and tag each segment with its `session_id`. This is the
+**Tier-0 durable layer** of the evidence-timeline/prune design
+(`workflow/design/evidence-timeline-and-prune.md` §2, §6): the lightweight command+metadata record that must
+survive **forever**, including after the raw packets are pruned/migrated to cold storage.
+
+**Scope boundary (the split):** carrying this record to the **server** through the pull protocol, and making
+JSON/CSV/PCAPNG **exports show the command**, is a separate follow-up — **T-0102
+evidence-pull-carries-session-and-command** — because the pull wire protocol today transfers only the segment
+list + segment bytes (`internal/evidence/sync.go:230` "only segments listed in the manifest are served"), so a
+new session record does not reach the server without protocol changes. This task does NOT touch sync/export.
+(`session_id` on `SegmentEntry`, added here, *does* already ride the existing pull — that is fine and wanted.)
 
 ## What to build
 
-**Backend (agent capture + evidence archive/export). No frontend.**
+**Backend, agent capture only. No evidence/export, no sync, no frontend.**
 
 1. **Tag segments by session.** Add `SessionID string json:"session_id"` to `SegmentEntry`
    (`internal/capture/manifest.go:24`) and populate it when a segment is finalized (the capture context already
@@ -35,26 +41,33 @@ independently shippable.
    not fail to load. Bump the manifest `SchemaVersion` and keep `LoadManifest` backward-compatible with old
    manifests that lack the field.
 
-2. **Add a per-session manifest record** to the archive (a new type, e.g. `SessionManifest`, persisted in the
-   machine evidence dir — a `sessions.json` alongside `manifest.json`, or a `session_id`-keyed section; the doer
-   picks the cleaner shape, but it MUST be loadable/rebuildable and additive). Each session record holds:
-   - ids: `session_id`, and the correlation ids already on the session (`command_id`/maneuver/run/item) —
-     source `internal/exec/session.go:45` `SessionInfo` (ID, Command, User, Host, Mode, ManeuverID, RunID,
-     ItemID, Replica, Start, End, ExitCode, Finished, CgroupPath);
-   - `command` (the full command text), `user`, `host`, `mode`, `target` (the command's target if available);
-   - times: session **start/end in the agent clock**; leave an **explicit field for the server-receive time and
-     a measured clock offset** (`server_time`, `clock_offset_ns`) — populate the offset if a measured value is
-     already available at pull time, else write it as unset (0 / null) and document it; do NOT invent an offset;
-   - counts: total packets and total dropped for the session (sum of its segments);
-   - **ordered list of that session's segment SHA-256s** (in capture order) and a **session-root hash** =
-     SHA-256 over the concatenated ordered segment hashes (so the whole session has one tamper-evident digest).
+2. **Carry the command metadata into capture.** The command/user/host/times exist on the exec session
+   (`internal/exec/session.go:45` `SessionInfo`) and the worker already has that session `s` in hand when it
+   starts capture (`internal/agent/worker.go:318`), but today it passes a `capture.SessionMeta`
+   (`internal/capture/capture.go:73`) that only carries Mode/ManeuverID/RunID/ItemID/Replica, and **only for
+   maneuver/replica sessions** (the `else` branch uses `c.Capture(s.ID, cg)` with empty meta). To stamp the
+   command into the archive for **every** session:
+   - **Extend `capture.SessionMeta`** with `Command`, `User`, `Host`, `Target`, and the session **StartTime**
+     (agent clock). (Keep the existing fields.)
+   - **In `worker.go` (`:316-326`)** populate those from `s` and pass the meta for **all** captured sessions,
+     not just maneuver/replica (route the normal path through `CaptureWithMeta` too). `liveCapturer`/
+     `metaCapturer` already forward meta (`internal/agent/config_apply.go:191`) — no new interface needed.
 
-3. **Make export carry the command.**
-   - `ExportJSON` (`internal/evidence/export.go:171`) and `ExportCSV` (`:146`): include the **command** (and
-     `session_id`, already available) for each session/record in the output. Keep the existing columns; add
-     command without breaking the current schema (document the addition).
-   - `ExportPCAPNG` (`internal/evidence/export.go:218`): write the **`session_id`** (and command, if it fits)
-     into the pcapng **Section Header Block comment** so the exported capture is self-identifying in Wireshark.
+3. **Write a per-session manifest record** at session **Close**, when the segment list is final. `SessionCapture.
+   Close` (`internal/capture/capture.go:341`) already finalizes and can read `sc.sw.Manifest().Entries()`
+   (`:356`) for this session's segments and the `SessionMeta` it was started with. Persist a `SessionManifest`
+   in the **machine evidence dir** (a `sessions.json` alongside `manifest.json`, or a `session_id`-keyed file;
+   doer picks the shape, but it MUST be additive, loadable and rebuildable). Each record holds:
+   - ids: `session_id` + maneuver/run/item/replica (from `SessionMeta`);
+   - `command`, `user`, `host`, `mode`, `target` (from the extended `SessionMeta`);
+   - times: **start (agent clock)** from `SessionMeta.StartTime`, **end** = Close time; leave explicit **unset**
+     fields `server_time`/`clock_offset_ns` for later correlation (do NOT invent an offset);
+   - counts: total records and total dropped for the session (sum of its `Entries()`);
+   - **ordered list of this session's segment SHA-256s** (capture order) + a **session-root hash** = SHA-256
+     over the concatenated ordered segment hashes (one tamper-evident digest per session).
+   Interactive **shell** sessions capture the typed command-lines too (D-ref §4.6 of the design) — if the
+   session's command text is empty for a non-command session (one-shot/PTY), write the record with an empty
+   command rather than skipping it.
 
 4. **Keep it rebuildable & verifiable.** The session manifest must be derivable/validatable from the segments
    present (a reconciliation helper that, given the segments, recomputes the ordered hashes and session-root
@@ -67,9 +80,9 @@ independently shippable.
 - Pruning, deletion, migration, cold storage, or any S3/ZFS work (T-0102 cold tier / T-0103 prune).
 - Per-command CPU/RAM/egress resource stats in the session record (that is T-0101; this brief is capture
   metadata only — do not add resource sampling).
-- Changing the pull/sync wire protocol beyond carrying the new archive files that already travel with a pull
-  (if the new `sessions.json` lives in the machine evidence dir, confirm the existing pull copies it; do not
-  redesign sync).
+- **The pull/sync wire protocol, the server archive, and evidence EXPORT (command in JSON/CSV, session_id in
+  the pcapng SHB)** — all of that is the follow-up **T-0102**. Do NOT touch `internal/evidence/*` or
+  `internal/channel/*` here.
 - VictoriaMetrics, panel, Grafana.
 
 ## Done means
@@ -77,13 +90,14 @@ independently shippable.
 - `SegmentEntry` has `session_id`; `manifest.json` loads old (field-less) and new manifests; `SchemaVersion`
   bumped.
 - A completed capture session produces a session manifest record with command + ids + target + agent-clock
-  start/end + (server_time/clock_offset fields present) + packet/drop counts + ordered segment hashes + a
-  session-root hash, and the record round-trips (write → load → equal).
-- `ExportJSON`/`ExportCSV` include the command; `ExportPCAPNG` writes `session_id` into the SHB comment.
+  start/end + (server_time/clock_offset fields present but unset) + packet/drop counts + ordered segment hashes
+  + a session-root hash, and the record round-trips (write → load → equal). All captured sessions get a record
+  (not just maneuver/replica).
 - A reconciliation helper recomputes and validates the session-root hash from the segments on disk.
-- `scripts/test.sh agent` and `scripts/test.sh server` pass; new unit tests cover: schema back-compat load,
-  session-manifest round-trip, session-root hash recompute, and command-present-in-export. `scripts/build.sh`
-  reproducible. Do NOT run against real data dirs (`evidence/` is off-limits, D-0002) — use fixtures.
+- `scripts/test.sh agent` passes; new unit tests cover: schema back-compat load, session-manifest round-trip,
+  session-root hash recompute, and that `worker.go` now passes command metadata for a normal (non-maneuver)
+  session. `scripts/build.sh` reproducible. Do NOT run against real data dirs (`evidence/` is off-limits,
+  D-0002) — use fixtures.
 
 ## Facts this brief relies on
 
@@ -93,16 +107,20 @@ independently shippable.
   `internal/capture/capture.go:266`, set on records at `:248`.
 - Session metadata source: `internal/exec/session.go:24` (`Session`), `:45` (`SessionInfo`), `:67` (`Info()`),
   `:59` (`CgroupPath`).
-- Exports lacking command: `internal/evidence/export.go:146` (`ExportCSV`, header `:139`), `:171`
-  (`ExportJSON`, `flatRecord` `:133`), `:218` (`ExportPCAPNG`). `Selector` has session/time filters `:25`,
-  `hasSession` `:53`.
-- Server command log (separate, durable): `internal/fleet/fleet.go:364` `commands/history.jsonl`.
-- Archive open/root: `internal/evidence/archive.go` — `ArchiveDir = "archive"` (`:20`), root built as
-  `filepath.Join(dataDir, ArchiveDir)` (`:95`), i.e. the **server** archive is `<data-dir>/archive/`
-  (opened via `evidence.OpenArchive` at `internal/fleet/observe.go:67`). NOTE: the **agent** capture side uses
-  a separate `<data-dir>/evidence/` dir (`capture.EvidenceDirName = "evidence"`, `internal/capture/capture.go:17`)
-  — that is where the per-machine `manifest.json` (and your new session manifest) live on the agent; the
-  server stores pulled segments under `<data-dir>/archive/<machine>`. Keep the two straight.
+- Capture metadata plumbing: `capture.SessionMeta` `internal/capture/capture.go:73` (only Mode/Maneuver/Run/
+  Item/Replica today); `CaptureWithMeta` `:209`, `Capture` (empty meta) `:204`. Worker starts capture at
+  `internal/agent/worker.go:316-326` — passes meta **only** for maneuver/replica (`s.ManeuverID != "" ||
+  s.Mode == exec.ModeReplica`), else `c.Capture(s.ID, cg)`; `s` (the `exec` session) has Command/User/Host/
+  Mode/ids. Passthrough: `liveCapturer.CaptureWithMeta` `internal/agent/config_apply.go:191`.
+- Session finalize/manifest: `SessionCapture.Close` `internal/capture/capture.go:341` finalizes; per-session
+  `Summary` reads `sc.sw.Manifest().Entries()` `:356`. Each session has its OWN `SegmentWriter`/`Manifest`
+  over the shared `manifest.json` (`internal/capture/manifest.go:69-71`); append via `Manifest.Add` `:89`,
+  read via `Entries()` `:130`.
+- Agent evidence dir (where your new session record lives, beside `manifest.json`): `<data-dir>/evidence/`
+  (`capture.EvidenceDirName = "evidence"`, `internal/capture/capture.go:17`). (The SERVER's pulled archive is a
+  separate `<data-dir>/archive/` dir — not touched here; it is the follow-up T-0102's concern.)
+- Pull protocol carries only the segment list + bytes (so a new session file won't reach the server here):
+  `internal/evidence/sync.go:230`. That is why export/server work is split into T-0102.
 - Design source of truth: `workflow/design/evidence-timeline-and-prune.md` §2, §6 (T-0100 row).
 
 ## Notes for the doer

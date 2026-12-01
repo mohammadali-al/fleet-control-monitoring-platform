@@ -2,10 +2,10 @@
 
 Status: **DESIGN IN PROGRESS** (not yet briefed as tasks). Captured 2026-11-30, **expanded after a second
 external-AI consultation 2026-12-01** (storage-tier + resource telemetry). Tasks (real ids; old T-0097/98/99
-labels in this note are stale — see §6): **T-0100 (session manifest — BRIEFED/ready)**, **T-0101 (worker
-resource logging — BRIEFED/ready)**; the cold-tier + prune epics are **decomposed** into **T-0102** (panel
-display), **T-0103** (per-command profiling), **T-0104–T-0106** (cold tier), **T-0107–T-0108** (prune) — §6.
-(T-0096 = the upgrade-exclude-evidence-backup fix — unrelated.)
+labels in this note are stale — see §6): **T-0100 (agent-side session record — BRIEFED/ready)**, **T-0101
+(worker resource logging — BRIEFED/ready)**, **T-0102 (pull carries session + command-in-export — BRIEFED,
+after T-0100)**; the cold-tier + prune epics are **decomposed** into further name-keyed tasks (numbered at
+creation) — see §6. (T-0096 = the upgrade-exclude-evidence-backup fix — unrelated.)
 
 ## 1. The operator's ultimate goal
 
@@ -136,34 +136,38 @@ ids were consumed by unrelated work (upgrade-exclude-archive-fix, live-chart-and
 monitor-defaults-edit-guard). Real allocation starts at **T-0100**. Mapping below. The **cold-tier** and
 **prune** items are **epics**, to be split into doer-sized sub-tasks before running (see each row).
 
-- **T-0100 evidence-session-manifest-and-command** — ✅ **briefed** (`workflow/tasks/T-0100-…`). Independent,
-  foundational, doer-sized. add a **per-session metadata/manifest** to the archive
-  (command + ids + target + times + clock offset + counts + ordered segment hashes + session root hash; write
-  `session_id` into the pcapng SHB). Make the archive **self-describing** so pull/export carry the command
-  (also fixes the long-standing "JSON export has no command"). Possibly agent-signed. Durable (Tier 0), never
-  pruned. This is independently shippable and unblocks the timeline + prune.
+- **T-0100 evidence-session-manifest-and-command** — ✅ **briefed/ready** (`workflow/tasks/T-0100-…`).
+  **Agent-side only** (after the split): extend `capture.SessionMeta` with command/user/host/target/start,
+  populate it in `worker.go` for **all** sessions, and at session Close write a durable per-session record
+  (command + ids + target + agent-clock times + counts + ordered segment hashes + session-root hash) in the
+  machine evidence dir; tag each `SegmentEntry` with `session_id`; add a reconciliation helper. Durable (Tier 0),
+  never pruned. Carrying it to the server + command-in-export is **T-0102**. (Signing deferred/future.)
 - **T-0101 worker-resource-logging** — ✅ **briefed/ready** (`workflow/tasks/T-0101-…`). Independent, backend:
   §8 — persist CPU/Mem/Load/**Egress** (cumulative counters) to VM, **2s** interval. Panel egress *display* and
   per-command cgroup profiling were **split out** (below).
 
-**Decomposition of the two epics (approved 2026-12-01). IDs below are planned; each is scaffolded+briefed when
-it becomes the next to run (cold-tier/prune sub-tasks also wait on the S3-server pick + T-0100/T-0101 landing):**
+- **T-0102 evidence-pull-carries-session-and-command** — ✅ **briefed** (`after: T-0100`): T-0100 was split;
+  this follow-up carries the per-session record through the **pull protocol** into the server archive and makes
+  **JSON/CSV/PCAPNG export show the command** (pull today transfers only segment list+bytes,
+  `internal/evidence/sync.go:230`, so this needs protocol+archive+export work — its own task).
 
-- **T-0102 panel-resource-display** (front-end, after T-0101): show **EgressMbps** + CPU/RAM **history** in the
-  panel. API already serializes `ResourceState` (`fleet.go:933`); this is a render change → doer + reference
-  repo, two-phase (project front-end rule).
-- **T-0103 command-resource-profiling** (after T-0100): sample the **command's session cgroup** during exec
+**Forward plan (names, NOT fixed ids — ids are assigned by `wf new` at creation to avoid the earlier
+T-0097/98/99 collisions; each is briefed when next to run; cold-tier/prune wait on the AIStor-Free setup +
+T-0100/T-0101 landing):**
+
+- **panel-resource-display** (front-end, after T-0101): show **EgressMbps** + CPU/RAM **history** in the panel.
+  API already serializes `ResourceState` (`fleet.go:933`) → doer + reference repo, two-phase (front-end rule).
+- **command-resource-profiling** (after T-0100): sample the **command's session cgroup** during exec
   (`SessionUsage`/`SessionRoot`), write **CPU-sec / memory.peak / avg / p95 / IO / PSI** rollup into the T-0100
-  session manifest + a small compressed 2s series file beside it. Per-command stats stay **out of the TSDB** (§8).
-- Cold tier (was "T-0102 epic") → **T-0104** storage-box installer + outbound **reverse-tunnel connector** +
-  enroll + **panel-update** (`AgentUpdateState`); **T-0105** main-server **S3 client** over the tunnel +
-  **verify-on-receive** (receiver-hash vs signed manifest) + signed **receipts**; **T-0106** **placement**
-  (rendezvous, ≤~85%) + **Postgres catalog** (cache of boxes-as-truth) + reconciliation + rebuild drill.
-  (One cold box / 1 copy per operator decision §5; a 2nd box is added on capacity.)
-- Prune/migration (was "T-0103 epic") → **T-0107** **migration state machine** (CAPTURED→UPLOADED→VERIFIED→
-  COLD-VERIFIED→ELIGIBLE→evict) under the §5 rule, **per-agent** policy, **active-session exempt**, **re-hash
-  before delete**, **tombstones**; **T-0108** **idle auto-pull** (midnight, both idle) + **manual** button.
-  *(Crypto-shred per engagement (§9) is noted future within T-0107; builds once the cold tier exists.)*
+  session record + a small compressed 2s series file beside it. Per-command stats stay **out of the TSDB** (§8).
+- Cold tier → (a) storage-box installer + outbound **reverse-tunnel connector** + enroll + **panel-update**
+  (`AgentUpdateState`); (b) main-server **S3 client** (AIStor Free) over the tunnel + **verify-on-receive**
+  (receiver-hash vs signed manifest) + signed **receipts**; (c) **placement** (rendezvous, ≤~85%) + **Postgres
+  catalog** (cache of boxes-as-truth) + reconciliation + rebuild drill. (One cold box / 1 copy per §5.)
+- Prune/migration → (a) **migration state machine** (CAPTURED→UPLOADED→VERIFIED→COLD-VERIFIED→ELIGIBLE→evict)
+  under the §5 rule, **per-agent** policy, **active-session exempt**, **re-hash before delete**, **tombstones**;
+  (b) **idle auto-pull** (midnight, both idle) + **manual** button. *(Crypto-shred per engagement (§9) noted
+  future inside the state machine; builds once the cold tier exists.)*
 - Related/after: the "live history" timeline view (metrics + command briefs as interval annotations); VM
   `vmagent` rollup/retention topology (ops).
 
@@ -289,9 +293,9 @@ a small, recorded set with a defined destruction procedure (an un-destroyable ke
 
 ## 10. Where to resume
 
-**(0)** Relieve the main-server disk now (copy off / keep worker copies). **(1)** Operator calls still open:
-§5 (A) confidentiality-vs-durability, (B) S3 server + off-site scope, (C) confirm dropping the custom storage
-agent. **(2)** Tasks: **T-0100** + **T-0101** are **BRIEFED/ready** to run (independent). Next to brief when
-they land / S3 picked: **T-0102** panel display, **T-0103** per-command profiling, **T-0104–T-0106** cold tier,
-**T-0107–T-0108** prune (§6 has each sub-task's scope + deps). See
-[[fleet-project-workflow]]; this note is the single source of truth.
+**(0)** Relieve the main-server disk now (copy off / keep worker copies). **(1)** Operator calls §5 are
+RESOLVED (one AIStor-Free cold box, 1 copy, storage dials main; §5/§7). **(2)** Tasks: **T-0100** (agent-side
+record) + **T-0101** (resource logging) are **BRIEFED/ready** (independent, running via Codex); **T-0102**
+(pull + command-in-export) is **BRIEFED**, `after: T-0100`. Then brief (names, numbered at creation):
+panel-resource-display, command-resource-profiling, cold-tier (box+connector / S3 client / placement+catalog),
+prune (state machine / idle auto-pull). See [[fleet-project-workflow]]; this note is the single source of truth.
