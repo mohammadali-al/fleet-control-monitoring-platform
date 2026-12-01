@@ -280,11 +280,14 @@ const (
 
 // ResourceStatePayload is the payload of a resource-state envelope (agent -> server).
 type ResourceStatePayload struct {
-	CPUPercent float64   `json:"cpu_percent"`
-	MemPercent float64   `json:"mem_percent"`
-	LoadPerCPU float64   `json:"load_per_cpu"`
-	EgressMbps float64   `json:"egress_mbps,omitempty"`
-	At         time.Time `json:"at"`
+	CPUBusyJiffiesTotal uint64 `json:"cpu_busy_jiffies_total,omitempty"` // busy jiffies (USER_HZ)
+	// All non-loopback interfaces, including possible veth/bridge egress.
+	EgressBytesTotal uint64    `json:"egress_bytes_total,omitempty"`
+	CPUPercent       float64   `json:"cpu_percent"`
+	MemPercent       float64   `json:"mem_percent"`
+	LoadPerCPU       float64   `json:"load_per_cpu"`
+	EgressMbps       float64   `json:"egress_mbps,omitempty"`
+	At               time.Time `json:"at"`
 }
 
 // Maneuver execution envelope types (GAP-12 §4.9, GAP-04 §4.3). Unknown types

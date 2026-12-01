@@ -16,11 +16,15 @@ import (
 
 // MachineMetrics are the machine-level readings of one sample.
 type MachineMetrics struct {
-	CPUPercent    float64 // percent of all CPUs busy since the previous sample
-	MemoryPercent float64 // percent of memory in use (total - available)
-	LoadPerCPU    float64 // 1-minute load average divided by the CPU count
-	DiskPercent   float64 // percent used of the watched filesystem
-	EgressMbps    float64 // megabits per second sent since the previous sample
+	CPUBusyJiffiesTotal uint64 // cumulative busy CPU jiffies (USER_HZ)
+	// EgressBytesTotal includes all non-loopback interfaces; veth/bridge
+	// egress may be counted too. Physical-interface filtering is a future refinement.
+	EgressBytesTotal uint64
+	CPUPercent       float64 // percent of all CPUs busy since the previous sample
+	MemoryPercent    float64 // percent of memory in use (total - available)
+	LoadPerCPU       float64 // 1-minute load average divided by the CPU count
+	DiskPercent      float64 // percent used of the watched filesystem
+	EgressMbps       float64 // megabits per second sent since the previous sample
 }
 
 // UsageMetrics are one cgroup's readings, as percent of the whole machine.
@@ -212,8 +216,9 @@ func (s *SystemSampler) proc(name string) (string, error) {
 	return string(b), err
 }
 
-// Sample reads one Sample. CPU, egress and per-cgroup CPU are deltas against the
-// previous call, so the first call reports zero for them.
+// Sample reads one Sample. CPU%, egress rate and per-cgroup CPU are deltas
+// against the previous call, so the first call reports zero for those rates.
+// Machine cumulative counters are available from the first successful reading.
 func (s *SystemSampler) Sample(ctx context.Context, units []string) (Sample, error) {
 	if err := ctx.Err(); err != nil {
 		return Sample{}, err
@@ -232,6 +237,7 @@ func (s *SystemSampler) Sample(ctx context.Context, units []string) (Sample, err
 	if err != nil {
 		return Sample{}, err
 	}
+	out.Machine.CPUBusyJiffiesTotal = tot - idle
 	if s.prevTot != 0 && tot > s.prevTot {
 		busy := float64((tot - s.prevTot) - (idle - s.prevIdle))
 		out.Machine.CPUPercent = clampPercent(100 * busy / float64(tot-s.prevTot))
@@ -267,6 +273,7 @@ func (s *SystemSampler) Sample(ctx context.Context, units []string) (Sample, err
 		out.Machine.DiskPercent = pct
 	}
 	if tx, terr := linkTxBytes(); terr == nil {
+		out.Machine.EgressBytesTotal = tx
 		if s.haveTx && tx >= s.prevTx && !s.prevTime.IsZero() {
 			if dt := now.Sub(s.prevTime).Seconds(); dt > 0 {
 				out.Machine.EgressMbps = float64(tx-s.prevTx) * 8 / 1e6 / dt

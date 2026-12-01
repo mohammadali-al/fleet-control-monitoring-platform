@@ -12,7 +12,7 @@ const resourceSendTimeout = 10 * time.Second
 
 // resourceReportInterval is how often an online worker samples and reports
 // machine-level CPU, memory, load, and egress telemetry.
-var resourceReportInterval = 15 * time.Second
+var resourceReportInterval = 2 * time.Second
 
 // startResourceMonitor periodically samples and reports machine-level resource
 // telemetry while the worker is running.
@@ -76,11 +76,13 @@ func (w *worker) sendResourceState(ctx context.Context, sample watchdog.Sample) 
 		at = time.Now()
 	}
 	p := channel.ResourceStatePayload{
-		CPUPercent: sample.Machine.CPUPercent,
-		MemPercent: sample.Machine.MemoryPercent,
-		LoadPerCPU: sample.Machine.LoadPerCPU,
-		EgressMbps: sample.Machine.EgressMbps,
-		At:         at,
+		CPUBusyJiffiesTotal: sample.Machine.CPUBusyJiffiesTotal,
+		EgressBytesTotal:    sample.Machine.EgressBytesTotal,
+		CPUPercent:          sample.Machine.CPUPercent,
+		MemPercent:          sample.Machine.MemoryPercent,
+		LoadPerCPU:          sample.Machine.LoadPerCPU,
+		EgressMbps:          sample.Machine.EgressMbps,
+		At:                  at,
 	}
 	env, err := channel.NewEnvelope(channel.TypeResourceState, "", p)
 	if err != nil {
