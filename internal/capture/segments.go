@@ -155,13 +155,14 @@ type openSegment struct {
 // use. Rolling happens on size (MaxBytes) or age (MaxAge), whichever first; the
 // disk guard warns at DiskWarnPercent and pauses writes at DiskPausePercent.
 type SegmentWriter struct {
-	dir      string
-	manifest *Manifest
-	cfg      SegmentConfig
-	diskUse  diskUsageFunc
-	diskStat diskStatFunc
-	log      *slog.Logger
-	now      func() time.Time
+	sessionID string
+	dir       string
+	manifest  *Manifest
+	cfg       SegmentConfig
+	diskUse   diskUsageFunc
+	diskStat  diskStatFunc
+	log       *slog.Logger
+	now       func() time.Time
 
 	mu             sync.Mutex
 	cur            *openSegment
@@ -365,6 +366,7 @@ func (w *SegmentWriter) finalizeLocked() error {
 	dropped := w.pendingDropped
 	w.pendingDropped = 0
 	return w.manifest.Add(SegmentEntry{
+		SessionID:     w.sessionID,
 		File:          s.name,
 		SHA256:        hex.EncodeToString(s.hash.Sum(nil)),
 		Bytes:         s.bytes,

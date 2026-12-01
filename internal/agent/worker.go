@@ -310,21 +310,7 @@ func (w *worker) sessionStart(s *exec.Session) {
 		w.log.Debug("evidence capture skipped: session has no cgroup", "component", "fleet-agent", "session_id", s.ID)
 		return
 	}
-	var (
-		sc  SessionCapture
-		err error
-	)
-	if mc, ok := c.(metaCapturer); ok && (s.ManeuverID != "" || s.Mode == exec.ModeReplica) {
-		sc, err = mc.CaptureWithMeta(s.ID, cg, capture.SessionMeta{
-			Mode:       s.Mode,
-			ManeuverID: s.ManeuverID,
-			RunID:      s.RunID,
-			ItemID:     s.ItemID,
-			Replica:    s.Replica,
-		})
-	} else {
-		sc, err = c.Capture(s.ID, cg)
-	}
+	sc, err := captureSession(c, s, cg)
 	if err != nil {
 		w.log.Warn("evidence capture not started; the command runs uncaptured",
 			"component", "fleet-agent", "session_id", s.ID, "err", err)
@@ -333,6 +319,28 @@ func (w *worker) sessionStart(s *exec.Session) {
 	w.cmu.Lock()
 	w.caps[s.ID] = sc
 	w.cmu.Unlock()
+}
+
+// captureSession keeps metadata dispatch testable with fixture cgroup paths.
+func captureSession(c Capturer, s *exec.Session, cg string) (SessionCapture, error) {
+	if mc, ok := c.(metaCapturer); ok {
+		start := s.Info().Start
+		if start.IsZero() {
+			start = time.Now()
+		}
+		return mc.CaptureWithMeta(s.ID, cg, capture.SessionMeta{
+			Command:    s.Command,
+			User:       s.User,
+			Host:       s.Host,
+			StartTime:  start,
+			Mode:       s.Mode,
+			ManeuverID: s.ManeuverID,
+			RunID:      s.RunID,
+			ItemID:     s.ItemID,
+			Replica:    s.Replica,
+		})
+	}
+	return c.Capture(s.ID, cg)
 }
 
 // sessionEnd is the executor's OnSessionEnd hook: stop the session's capture.
@@ -364,8 +372,8 @@ type Capturer interface {
 	Close()
 }
 
-// metaCapturer is an optional extension of Capturer that receives Maneuver
-// replica attribution metadata alongside sessionID and cgroupPath.
+// metaCapturer is an optional extension of Capturer that receives command and
+// execution attribution metadata alongside sessionID and cgroupPath.
 type metaCapturer interface {
 	CaptureWithMeta(sessionID, cgroupPath string, meta capture.SessionMeta) (SessionCapture, error)
 }

@@ -68,14 +68,17 @@ type Summary struct {
 	Segments int
 }
 
-// SessionMeta carries optional execution attribution for a captured session
-// (such as a Maneuver replica). Empty for one-shot and PTY sessions.
+// SessionMeta carries execution attribution for every captured session.
 type SessionMeta struct {
-	Mode       string `json:"mode,omitempty"`
-	ManeuverID string `json:"maneuver_id,omitempty"`
-	RunID      string `json:"run_id,omitempty"`
-	ItemID     string `json:"item_id,omitempty"`
-	Replica    int    `json:"replica,omitempty"`
+	Command    string    `json:"command"`
+	User       string    `json:"user"`
+	Host       string    `json:"host"`
+	StartTime  time.Time `json:"agent_start_time"`
+	Mode       string    `json:"mode,omitempty"`
+	ManeuverID string    `json:"maneuver_id,omitempty"`
+	RunID      string    `json:"run_id,omitempty"`
+	ItemID     string    `json:"item_id,omitempty"`
+	Replica    int       `json:"replica,omitempty"`
 }
 
 // Controller owns the agent-wide capture state: the public-IP cache (refreshed
@@ -205,12 +208,13 @@ func (c *Controller) Capture(sessionID, cgroupPath string) (*SessionCapture, err
 }
 
 // CaptureWithMeta starts capturing a session's outbound traffic bound to its
-// cgroup with optional replica attribution metadata stamped onto each record.
+// cgroup with command metadata retained in its durable session manifest.
 func (c *Controller) CaptureWithMeta(sessionID, cgroupPath string, meta SessionMeta) (*SessionCapture, error) {
 	sw, err := NewSegmentWriter(c.machineDir(), c.cfg.Machine, c.cfg.Segment, c.log)
 	if err != nil {
 		return nil, err
 	}
+	sw.sessionID = sessionID
 	sw.SetOnDiskState(c.notifyDisk)
 	src, err := c.newSource(cgroupPath, c.nextGroup(), c.log)
 	if err != nil {
@@ -237,6 +241,11 @@ func (c *Controller) startSession(sessionID string, sw *SegmentWriter, src packe
 }
 
 func (c *Controller) startSessionWithMeta(sessionID string, sw *SegmentWriter, src packetSource, meta SessionMeta) *SessionCapture {
+	// Also bind writers supplied directly through the synthetic-source seam.
+	sw.sessionID = sessionID
+	if meta.StartTime.IsZero() {
+		meta.StartTime = time.Now()
+	}
 	rollEvery := c.cfg.Segment.MaxAge
 	if rollEvery <= 0 || rollEvery > DefaultSegmentMaxAge {
 		rollEvery = DefaultSegmentMaxAge
@@ -275,6 +284,8 @@ type SessionCapture struct {
 
 	done      chan struct{}
 	stopOnce  sync.Once
+	stopSum   Summary
+	stopErr   error
 	records   atomic.Int64
 	lastDrops uint64
 }
@@ -341,20 +352,23 @@ func (sc *SessionCapture) reconcileDrops() {
 // down any nftables/NFLOG state), waits for the loop to drain, finalizes the
 // last segment, and returns a Summary.
 func (sc *SessionCapture) Stop() (Summary, error) {
-	var closeErr error
 	sc.stopOnce.Do(func() {
-		closeErr = sc.src.Close()
+		sc.stopErr = sc.src.Close()
 		<-sc.done
 		sc.reconcileDrops()
+		if err := sc.sw.Close(); err != nil {
+			sc.stopErr = errors.Join(sc.stopErr, err)
+			return // do not seal an incomplete segment list
+		}
+		record := buildSessionManifest(sc.SessionID, sc.Meta, time.Now(), sc.sw.Manifest().Entries())
+		sc.stopSum = Summary{
+			Records:  int(sc.records.Load()),
+			Dropped:  sc.lastDrops,
+			Segments: len(record.SegmentSHA256s),
+		}
+		sc.stopErr = errors.Join(sc.stopErr, WriteSessionManifest(sc.sw.dir, record))
 	})
-	if err := sc.sw.Close(); err != nil && closeErr == nil {
-		closeErr = err
-	}
-	return Summary{
-		Records:  int(sc.records.Load()),
-		Dropped:  sc.lastDrops,
-		Segments: len(sc.sw.Manifest().Entries()),
-	}, closeErr
+	return sc.stopSum, sc.stopErr
 }
 
 // resolveDataDirMachineDir is a convenience for callers that want the evidence
