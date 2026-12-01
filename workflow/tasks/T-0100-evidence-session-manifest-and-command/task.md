@@ -53,14 +53,16 @@ new session record does not reach the server without protocol changes. This task
      not just maneuver/replica (route the normal path through `CaptureWithMeta` too). `liveCapturer`/
      `metaCapturer` already forward meta (`internal/agent/config_apply.go:191`) — no new interface needed.
 
-3. **Write a per-session manifest record** at session **Close**, when the segment list is final. `SessionCapture.
-   Close` (`internal/capture/capture.go:341`) already finalizes and can read `sc.sw.Manifest().Entries()`
-   (`:356`) for this session's segments and the `SessionMeta` it was started with. Persist a `SessionManifest`
+3. **Write a per-session manifest record** at session **Stop**, when the segment list is final.
+   `SessionCapture.Stop` (`internal/capture/capture.go:343`) finalizes — it calls `sc.sw.Close()` then reads
+   `sc.sw.Manifest().Entries()` (`:356`) for this session's segments; the `SessionMeta` is already on the
+   capture as `sc.Meta` (`capture.go` `SessionCapture.Meta`). Write the record after `sc.sw.Close()` so all
+   segments are finalized. Persist a `SessionManifest`
    in the **machine evidence dir** (a `sessions.json` alongside `manifest.json`, or a `session_id`-keyed file;
    doer picks the shape, but it MUST be additive, loadable and rebuildable). Each record holds:
    - ids: `session_id` + maneuver/run/item/replica (from `SessionMeta`);
    - `command`, `user`, `host`, `mode`, `target` (from the extended `SessionMeta`);
-   - times: **start (agent clock)** from `SessionMeta.StartTime`, **end** = Close time; leave explicit **unset**
+   - times: **start (agent clock)** from `SessionMeta.StartTime`, **end** = Stop time; leave explicit **unset**
      fields `server_time`/`clock_offset_ns` for later correlation (do NOT invent an offset);
    - counts: total records and total dropped for the session (sum of its `Entries()`);
    - **ordered list of this session's segment SHA-256s** (capture order) + a **session-root hash** = SHA-256
@@ -112,10 +114,11 @@ new session record does not reach the server without protocol changes. This task
   `internal/agent/worker.go:316-326` — passes meta **only** for maneuver/replica (`s.ManeuverID != "" ||
   s.Mode == exec.ModeReplica`), else `c.Capture(s.ID, cg)`; `s` (the `exec` session) has Command/User/Host/
   Mode/ids. Passthrough: `liveCapturer.CaptureWithMeta` `internal/agent/config_apply.go:191`.
-- Session finalize/manifest: `SessionCapture.Close` `internal/capture/capture.go:341` finalizes; per-session
-  `Summary` reads `sc.sw.Manifest().Entries()` `:356`. Each session has its OWN `SegmentWriter`/`Manifest`
-  over the shared `manifest.json` (`internal/capture/manifest.go:69-71`); append via `Manifest.Add` `:89`,
-  read via `Entries()` `:130`.
+- Session finalize/manifest: `SessionCapture.Stop` `internal/capture/capture.go:343` finalizes (`sc.sw.Close()`
+  then builds `Summary`), per-session `Summary` reads `sc.sw.Manifest().Entries()` `:356`. `SessionCapture`
+  carries `SessionID` and `Meta SessionMeta` (`capture.go:266` region). Each session has its OWN `SegmentWriter`/
+  `Manifest` over the shared `manifest.json` (`internal/capture/manifest.go:69-71`); append via `Manifest.Add`
+  `:89`, read via `Entries()` `:130`.
 - Agent evidence dir (where your new session record lives, beside `manifest.json`): `<data-dir>/evidence/`
   (`capture.EvidenceDirName = "evidence"`, `internal/capture/capture.go:17`). (The SERVER's pulled archive is a
   separate `<data-dir>/archive/` dir — not touched here; it is the follow-up T-0102's concern.)
