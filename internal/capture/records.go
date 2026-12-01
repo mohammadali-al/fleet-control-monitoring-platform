@@ -27,9 +27,9 @@ import (
 	"github.com/google/gopacket/layers"
 )
 
-// SchemaVersion is the record/segment schema version recorded in the manifest.
-// Bump it on any incompatible change to the record or segment layout.
-const SchemaVersion = 1
+// SchemaVersion is the record/segment/manifest schema version. Version 2 adds
+// session attribution to segment entries; version 1 manifests remain readable.
+const SchemaVersion = 2
 
 // DefaultTrimThreshold is the per-node payload trim threshold (§6.3): payloads
 // longer than this are stored trimmed, with payload_head holding the first

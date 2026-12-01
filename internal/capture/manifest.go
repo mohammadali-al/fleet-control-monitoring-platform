@@ -22,6 +22,7 @@ const CompressionNone = "none"
 
 // SegmentEntry describes one finalized segment file in the manifest (§7.1).
 type SegmentEntry struct {
+	SessionID     string    `json:"session_id"`     // empty for legacy segments of unknown session
 	File          string    `json:"file"`           // basename, relative to the machine dir
 	SHA256        string    `json:"sha256"`         // hex SHA-256 of the segment bytes
 	Bytes         int64     `json:"bytes"`          // segment size on disk
@@ -137,6 +138,7 @@ func (m *Manifest) Entries() []SegmentEntry {
 
 // saveLocked writes the manifest via a temp file + rename (atomic replace).
 func (m *Manifest) saveLocked() error {
+	m.SchemaVersion = SchemaVersion
 	if m.dir == "" {
 		return nil
 	}
