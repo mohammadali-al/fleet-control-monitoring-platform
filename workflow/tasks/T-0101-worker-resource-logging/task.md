@@ -48,16 +48,26 @@ is a separate front-end task; per-command cgroup profiling is a separate task af
    - (Mem%/Load stay gauges — instantaneous by nature.)
    Carry both new fields in `sendResourceState` (`internal/agent/resource.go:73`).
 
-3. **Persist on the server.** When the server records a resource sample (`recordResourceState`
-   `internal/fleet/fleet.go:2096`), in addition to the in-memory `ResourceState`, **write the sample to the
-   persistent time-series store** (`monitor.HistoryStore`, built in `internal/fleet/observe.go:79-90` as
-   `Observe.Store`; `Sink.Write([]Sample)` → VictoriaMetrics `/api/v1/import`, `internal/monitor/store.go:227`).
-   - Thread the `HistoryStore` into the resource-recording path (it currently lives in `Observe`, the manager
-     records in-memory only — wire them).
-   - Define resource metric names (e.g. `fleet_worker_cpu_usec_total`, `fleet_worker_egress_bytes_total`,
-     `fleet_worker_mem_percent`, `fleet_worker_load_per_cpu`) with a single **`agent`** label.
+3. **Persist on the server — via a NEW resource-write path, not the probe `Sink`.** The existing
+   `VMStore.Write([]monitor.Sample)` (`internal/monitor/store.go:227`) is **probe-only**: `monitor.Sample`
+   carries a probe `Result` and the series are hard-coded probe metrics with `agent`/`target`/`type` labels —
+   it cannot represent resource series, and `monitor.Sample`/`ingest.go` are **out of scope** (do not change
+   them). Instead:
+   - **Add a dedicated method on `*VMStore`** (e.g. `WriteResource(ctx, agent string, at time.Time, metrics ...)`)
+     that builds VM import lines with `__name__` = the resource metric and **only an `agent` label**, and POSTs
+     them to the same `/api/v1/import` endpoint (reuse the encode/post tail of `Write`, `:300-321`). This lives
+     in `store.go` (in touches).
+   - Expose it through a **small new interface** (e.g. `ResourceSink { WriteResource(...) error }`) that
+     `*VMStore` satisfies, so `Observe` (`internal/fleet/observe.go`) can hand it to the manager. `Observe.Store`
+     is built at `:79-90`.
+   - **Wire it into `recordResourceState`** (`internal/fleet/fleet.go:2096`): after updating the in-memory
+     `ResourceState`, call the resource sink (if non-nil) to persist. The manager currently has no store
+     reference — thread one in from `Observe`.
+   - Metric names (counters + gauges), single **`agent`** label: `fleet_worker_cpu_busy_jiffies_total`,
+     `fleet_worker_egress_bytes_total` (counters), `fleet_worker_mem_percent`, `fleet_worker_load_per_cpu`,
+     `fleet_worker_cpu_percent` (gauges).
    - **NEVER** add a `session_id`/`command_id` label (unbounded cardinality — §3 pitfalls). Machine-level only.
-   - If `Observe.Store` is nil (VM not configured), persistence is a no-op; keep the in-memory path working.
+   - If the resource sink is nil (VM not configured), persistence is a no-op; keep the in-memory path working.
 
 4. **Long-term retention note (document, don't build):** VM downsampling is Enterprise-only; the OSS plan is a
    short-retention raw instance + a `vmagent` stream-aggregation instance for 1-min aggregates (§8). Leave a
@@ -83,11 +93,13 @@ is a separate front-end task; per-command cgroup profiling is a separate task af
 - `ResourceStatePayload` carries `egress_bytes_total` and `cpu_busy_jiffies_total` cumulative counters
   (egress = all non-loopback interfaces, limitation documented); existing gauges still sent; old peers tolerate
   the new fields.
-- Server persists each resource sample to the `HistoryStore` with an `agent` label and **no** session/command
-  label; in-memory live value still updates; nil store = safe no-op.
+- Server persists each resource sample via the new `WriteResource` path with an `agent` label and **no**
+  session/command label; probe `Sink`/`monitor.Sample` untouched; in-memory live value still updates; nil
+  resource-sink = safe no-op.
 - `scripts/test.sh agent` and `scripts/test.sh server` pass; new tests cover: interval is 2s, payload counters
-  populated and monotonic across two samples, server writes the expected series to a fake `Sink`, and nil-store
-  no-op. `scripts/build.sh` reproducible. No real data dirs; no live VM — use a fake/in-memory `Sink`.
+  populated and monotonic across two samples, server calls the resource sink with the expected series (fake
+  `ResourceSink`), and nil-sink no-op. `scripts/build.sh` reproducible. No real data dirs; no live VM — use a
+  fake/in-memory resource sink.
 
 ## Facts this brief relies on
 
