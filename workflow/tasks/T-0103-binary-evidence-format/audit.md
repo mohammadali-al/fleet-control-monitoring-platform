@@ -9,3 +9,11 @@ original session-root digest order when converting, even if archive timestamps s
 Container/index metadata reads are distinguished from packet decoding. Binary field IDs,
 unknown-field semantics, bounded parsing and golden fixtures must be reviewed before coding.
 No codec implementation or benchmark result is claimed by this brief audit.
+
+2026-12-03 implementation audit: task branch frozen at `b99f980`, implementation
+`abe43cc`. Rechecked the cited schema/payload policy, writer, compression marker,
+ordered root hash and safe session filename assumptions; their semantics still
+hold, although several exact lines have shifted. The doer brief remained unchanged.
+The supervisor's independent checks, measured limitations and review decision are
+recorded in `supervisor-implementation-review.md`. State advances to review only;
+the operator prohibits merges until explicit approval. No later task was run.

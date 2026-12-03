@@ -23,3 +23,12 @@ No new format is enabled in running capture, transport, archive, panel or deploy
 
 Official Go 1.23.8 container is available for independent compatibility checks; direct toolchain
 download failed at the module proxy/distribution endpoint. No production data was accessed.
+
+Independent read-only format audit found no P1/P2 blockers in the framing/hash domains,
+metadata-only boundaries, presence/evolution rules, bounded summaries or original root ordering.
+The eight non-test stdlib decoder sources separately compiled in the official Go 1.23.8 Docker
+image before integration; that smoke check is not a substitute for testing the finished package.
+
+Approved pre-golden refinement: mode enum code 3 is `replica`, alongside 1 `oneshot` and 2 `pty`.
+All three modes already exist in `internal/exec/messages.go:13`; retaining 254 as a text escape
+still preserves unknown/empty modes. This avoids encoding a current native mode as an extension.
