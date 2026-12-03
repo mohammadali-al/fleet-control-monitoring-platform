@@ -13,4 +13,10 @@ require (
 	golang.org/x/sys v0.35.0
 )
 
-require golang.org/x/net v0.42.0
+require (
+	github.com/fxamacker/cbor/v2 v2.9.6
+	github.com/klauspost/compress v1.18.4
+	golang.org/x/net v0.42.0
+)
+
+require github.com/x448/float16 v0.8.4 // indirect

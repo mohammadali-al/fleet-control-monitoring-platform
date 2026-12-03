@@ -1,0 +1,180 @@
+T-0103 measurements, 2026-12-03
+Go1.26.8 linux/amd64, Core i5-13420H, GOMAXPROCS=2
+All inputs synthetic. 256 records/op, 5 iterations; see results.md for scope.
+
+BENCHMARKS
+goos: linux
+goarch: amd64
+pkg: github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat
+cpu: 13th Gen Intel(R) Core(TM) i5-13420H
+BenchmarkEvidenceEncode/empty/NDJSON-2  	       5	    515599 ns/op	       256.0 records/op	    107264 stored-B/op	  339163 B/op	     522 allocs/op
+BenchmarkEvidenceEncode/empty/CBOR-2    	       5	   1589052 ns/op	       256.0 records/op	     39168 stored-B/op	  250539 B/op	    4877 allocs/op
+BenchmarkEvidenceEncode/empty/FEV-2     	       5	  37745591 ns/op	      1262 index-B/op	       256.0 records/op	     83031 scratch-peak-B/op	     83674 scratch-write-B/op	      1833 stored-B/op	 6589288 B/op	  156911 allocs/op
+BenchmarkEvidenceEncode/repetitive/NDJSON-2         	       5	   2594980 ns/op	       256.0 records/op	   1511424 stored-B/op	 3217790 B/op	     524 allocs/op
+BenchmarkEvidenceEncode/repetitive/CBOR-2           	       5	   3233434 ns/op	       256.0 records/op	   1089280 stored-B/op	 3993779 B/op	    5142 allocs/op
+BenchmarkEvidenceEncode/repetitive/FEV-2            	       5	  39355890 ns/op	      1416 index-B/op	       256.0 records/op	     86216 scratch-peak-B/op	     87020 scratch-write-B/op	      2749 stored-B/op	25014616 B/op	  161862 allocs/op
+BenchmarkEvidenceEncode/entropy/NDJSON-2            	       5	   2779189 ns/op	       256.0 records/op	   1511424 stored-B/op	 3220360 B/op	     525 allocs/op
+BenchmarkEvidenceEncode/entropy/CBOR-2              	       5	   3274721 ns/op	       256.0 records/op	   1089280 stored-B/op	 3987380 B/op	    5136 allocs/op
+BenchmarkEvidenceEncode/entropy/FEV-2               	       5	  47798072 ns/op	      1433 index-B/op	       256.0 records/op	     86223 scratch-peak-B/op	     87034 scratch-write-B/op	   1068325 stored-B/op	28398672 B/op	  162563 allocs/op
+BenchmarkEvidenceDecode/empty/NDJSON-2              	       5	   1771808 ns/op	       256.0 records/op	  174128 B/op	    4098 allocs/op
+BenchmarkEvidenceDecode/empty/CBOR-2                	       5	   3224562 ns/op	       256.0 records/op	  584470 B/op	   11526 allocs/op
+BenchmarkEvidenceDecode/empty/FEV-2                 	       5	  14339746 ns/op	       256.0 records/op	 2286326 B/op	   48940 allocs/op
+BenchmarkEvidenceDecode/empty/Metadata-2            	       5	    293694 ns/op	       256.0 records/op	   44716 B/op	    1067 allocs/op
+BenchmarkEvidenceDecode/repetitive/NDJSON-2         	       5	  15268842 ns/op	       256.0 records/op	 1419312 B/op	    4354 allocs/op
+BenchmarkEvidenceDecode/repetitive/CBOR-2           	       5	   6110648 ns/op	       256.0 records/op	 4253680 B/op	   12045 allocs/op
+BenchmarkEvidenceDecode/repetitive/FEV-2            	       5	  16369351 ns/op	       256.0 records/op	11577696 B/op	   50795 allocs/op
+BenchmarkEvidenceDecode/repetitive/Metadata-2       	       5	    372594 ns/op	       256.0 records/op	   48160 B/op	    1149 allocs/op
+BenchmarkEvidenceDecode/entropy/NDJSON-2            	       5	  13491616 ns/op	       256.0 records/op	 1419312 B/op	    4354 allocs/op
+BenchmarkEvidenceDecode/entropy/CBOR-2              	       5	   4388146 ns/op	       256.0 records/op	 4247211 B/op	   12039 allocs/op
+BenchmarkEvidenceDecode/entropy/FEV-2               	       5	  19730223 ns/op	       256.0 records/op	12584854 B/op	   50489 allocs/op
+BenchmarkEvidenceDecode/entropy/Metadata-2          	       5	    356248 ns/op	       256.0 records/op	   48400 B/op	    1149 allocs/op
+PASS
+
+
+PEAK PROCESS RSS: empty
+	Command being timed: "/tmp/T-0103-doer.s3EJNN/evidenceformat.test -test.run=^$ -test.bench=^BenchmarkEvidenceEncode$/^empty$/^FEV$ -test.benchtime=5x -test.count=1"
+	User time (seconds): 0.25
+	System time (seconds): 0.03
+	Percent of CPU this job got: 106%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.26
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 13856
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 3632
+	Voluntary context switches: 450
+	Involuntary context switches: 12
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+
+
+PEAK PROCESS RSS: repetitive
+	Command being timed: "/tmp/T-0103-doer.s3EJNN/evidenceformat.test -test.run=^$ -test.bench=^BenchmarkEvidenceEncode$/^repetitive$/^FEV$ -test.benchtime=5x -test.count=1"
+	User time (seconds): 0.29
+	System time (seconds): 0.07
+	Percent of CPU this job got: 108%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.34
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 51332
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 18828
+	Voluntary context switches: 412
+	Involuntary context switches: 5
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+
+
+PEAK PROCESS RSS: entropy
+	Command being timed: "/tmp/T-0103-doer.s3EJNN/evidenceformat.test -test.run=^$ -test.bench=^BenchmarkEvidenceEncode$/^entropy$/^FEV$ -test.benchtime=5x -test.count=1"
+	User time (seconds): 0.31
+	System time (seconds): 0.06
+	Percent of CPU this job got: 107%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.35
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 50736
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 16684
+	Voluntary context switches: 500
+	Involuntary context switches: 7
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+
+
+FINAL BOUNDED FUZZ RUNS
+Each command: GOMAXPROCS=2 go test <package> -run=^$ -fuzz=^<name>$ -fuzztime=10s -parallel=2 -timeout=40s
+
+FuzzCBOR
+fuzz: elapsed: 0s, gathering baseline coverage: 0/192 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 192/192 completed, now fuzzing with 2 workers
+fuzz: elapsed: 3s, execs: 76441 (25474/sec), new interesting: 26 (total: 218)
+fuzz: elapsed: 6s, execs: 169744 (31102/sec), new interesting: 52 (total: 244)
+fuzz: elapsed: 9s, execs: 266593 (32282/sec), new interesting: 86 (total: 278)
+fuzz: elapsed: 10s, execs: 293868 (25425/sec), new interesting: 100 (total: 292)
+PASS
+ok  	github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat	10.102s
+
+FuzzContainer
+fuzz: elapsed: 0s, gathering baseline coverage: 0/3 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 3/3 completed, now fuzzing with 2 workers
+fuzz: elapsed: 3s, execs: 1210 (403/sec), new interesting: 1 (total: 4)
+fuzz: elapsed: 6s, execs: 1210 (0/sec), new interesting: 1 (total: 4)
+fuzz: elapsed: 9s, execs: 1210 (0/sec), new interesting: 1 (total: 4)
+fuzz: elapsed: 11s, execs: 1210 (0/sec), new interesting: 1 (total: 4)
+PASS
+ok  	github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat	11.022s
+
+FuzzDocument
+fuzz: elapsed: 0s, gathering baseline coverage: 0/15 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 15/15 completed, now fuzzing with 2 workers
+fuzz: elapsed: 3s, execs: 61450 (20480/sec), new interesting: 4 (total: 19)
+fuzz: elapsed: 6s, execs: 189372 (42634/sec), new interesting: 10 (total: 25)
+fuzz: elapsed: 9s, execs: 275709 (28775/sec), new interesting: 15 (total: 30)
+fuzz: elapsed: 11s, execs: 314323 (24673/sec), new interesting: 17 (total: 32)
+PASS
+ok  	github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat	10.574s
+
+FuzzLegacyMetadata
+fuzz: elapsed: 0s, gathering baseline coverage: 0/4 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 4/4 completed, now fuzzing with 2 workers
+fuzz: elapsed: 3s, execs: 3580 (1193/sec), new interesting: 4 (total: 8)
+fuzz: elapsed: 6s, execs: 3580 (0/sec), new interesting: 4 (total: 8)
+fuzz: elapsed: 9s, execs: 3580 (0/sec), new interesting: 4 (total: 8)
+fuzz: elapsed: 11s, execs: 3580 (0/sec), new interesting: 4 (total: 8)
+PASS
+ok  	github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat/legacy	11.020s
+
+FuzzLegacyRecord
+fuzz: elapsed: 0s, gathering baseline coverage: 0/6 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 6/6 completed, now fuzzing with 2 workers
+fuzz: elapsed: 3s, execs: 46038 (15344/sec), new interesting: 53 (total: 59)
+fuzz: elapsed: 6s, execs: 111953 (21962/sec), new interesting: 60 (total: 66)
+fuzz: elapsed: 9s, execs: 111953 (0/sec), new interesting: 60 (total: 66)
+fuzz: elapsed: 11s, execs: 258317 (72830/sec), new interesting: 64 (total: 70)
+PASS
+ok  	github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat/legacy	11.022s
+
+FuzzZstd
+fuzz: elapsed: 0s, gathering baseline coverage: 0/17 completed
+fuzz: elapsed: 0s, gathering baseline coverage: 17/17 completed, now fuzzing with 2 workers
+fuzz: elapsed: 3s, execs: 94060 (31346/sec), new interesting: 2 (total: 19)
+fuzz: elapsed: 6s, execs: 193339 (33089/sec), new interesting: 13 (total: 30)
+fuzz: elapsed: 9s, execs: 291813 (32836/sec), new interesting: 32 (total: 49)
+fuzz: elapsed: 10s, execs: 325150 (30762/sec), new interesting: 35 (total: 52)
+PASS
+ok  	github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat	10.101s
+
+
+FINAL DOER CHECKS
+Agent: exit 0, 26 passing packages, 3 no-test packages.
+Server: exit 0, 26 passing packages, 3 no-test packages.
+Vet ./...: exit 0, no output.
+CGO_ENABLED=0 go build -trimpath ./...: exit 0, no output.
