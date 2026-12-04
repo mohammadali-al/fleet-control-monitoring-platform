@@ -1,7 +1,7 @@
 ---
 id: T-0104
 title: opaque-evidence-sync-backup
-state: ready
+state: running
 touches: [internal/evidence/sync.go, internal/evidence/manifest.go, internal/evidence/archive.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/channel/envelope.go, internal/channel/agent.go, internal/channel/agentdial.go, internal/channel/server.go, internal/agent/evidence.go, internal/agent/worker.go, internal/fleet/fleet.go, internal/fleet/observe.go, internal/backup/backup.go, internal/backup/restore.go, internal/backup/diff.go]
 tests: [agent, server]
 after: [T-0103, T-0102]
@@ -18,6 +18,11 @@ not implement a second competing schema. See `workflow/design/binary-evidence-st
 
 ## What to build
 ### Backend sync, archive and backup; no frontend
+
+Before implementation, write this task's `contract.md` covering binary frame
+layout/limits, per-connection capability state, object/session identity, durable
+publication/ack ordering and bounded control/evidence interleaving. Obtain
+supervisor approval. Reuse the reviewed predecessor codec and T-0102 APIs.
 
 1. After T-0102 is reviewed, re-audit its session exchange/reconciliation APIs and use them. Negotiate
    independent storage/container/schema/compression and binary-transfer capabilities before any

@@ -1,7 +1,7 @@
 ---
 id: T-0102
 title: evidence-pull-carries-session-and-command
-state: running          # draft | ready | running | blocked | review | changes | merged | closed
+state: review           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/evidence/sync.go, internal/evidence/manifest.go, internal/channel/envelope.go, internal/evidence/archive.go, internal/evidence/export.go]
 tests: [agent, server]
 after: [T-0100]

@@ -1,0 +1,113 @@
+{
+  "date": "2026-12-04",
+  "scope": "synthetic localhost actual panel.New export routes; no proxy authentication or external consumers tested",
+  "remote_event_reporting": false,
+  "cli": "Postman1.77.0",
+  "requests": 6,
+  "passed": 7,
+  "failed": 0,
+  "note": "expected400assertionpassed; CLI exits1 fornon-successHTTPresponse",
+  "checks": [
+    {
+      "case": "bad-format",
+      "http_status": 400,
+      "assertions": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "results": [
+          {
+            "name": "Unsupported format rejected",
+            "passed": true,
+            "consoleLogs": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "csv",
+      "http_status": 200,
+      "assertions": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "results": [
+          {
+            "name": "CSV export",
+            "passed": true,
+            "consoleLogs": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "json",
+      "http_status": 200,
+      "assertions": {
+        "total": 2,
+        "passed": 2,
+        "failed": 0,
+        "results": [
+          {
+            "name": "export HTTP status",
+            "passed": true,
+            "consoleLogs": []
+          },
+          {
+            "name": "commands preserve known, empty and missing states",
+            "passed": true,
+            "consoleLogs": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "pcap",
+      "http_status": 200,
+      "assertions": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "results": [
+          {
+            "name": "PCAPNG metadata",
+            "passed": true,
+            "consoleLogs": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "zero-json",
+      "http_status": 200,
+      "assertions": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "results": [
+          {
+            "name": "Zero-packet JSON remains empty",
+            "passed": true,
+            "consoleLogs": []
+          }
+        ]
+      }
+    },
+    {
+      "case": "zero-pcap",
+      "http_status": 200,
+      "assertions": {
+        "total": 1,
+        "passed": 1,
+        "failed": 0,
+        "results": [
+          {
+            "name": "Zero-packet PCAPNG session metadata",
+            "passed": true,
+            "consoleLogs": []
+          }
+        ]
+      }
+    }
+  ]
+}
