@@ -556,13 +556,18 @@ func TestPublicIPDispatchAndRefresh(t *testing.T) {
 		info, ok := m.Machine("w1")
 		return ok && info.PublicIP == "203.0.113.55" && info.PublicIPAt != nil && info.PublicIPAt.Equal(at)
 	})
-	select {
-	case ev := <-sub.C:
-		if ev.Info == nil || ev.Info.PublicIP != "203.0.113.55" {
-			t.Fatalf("bus event = %+v, want PublicIP 203.0.113.55", ev.Info)
+	publicIPEvent := time.NewTimer(wait)
+	defer publicIPEvent.Stop()
+waitPublicIP:
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Info != nil && ev.Info.PublicIP == "203.0.113.55" {
+				break waitPublicIP
+			}
+		case <-publicIPEvent.C:
+			t.Fatal("timed out waiting for EventMachine carrying PublicIP after TypePublicIP")
 		}
-	case <-time.After(wait):
-		t.Fatal("timed out waiting for EventMachine after TypePublicIP")
 	}
 
 	// Invalid IP and unknown envelope types are ignored without breaking the machine.

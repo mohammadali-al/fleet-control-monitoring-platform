@@ -154,6 +154,9 @@ func (w *worker) start(ctx context.Context) {
 // onConnect runs when the main server's connection is established: it asks for
 // the config (the server answers with a config message).
 func (w *worker) onConnect(peer string) {
+	if w.ev != nil {
+		w.ev.ResetConnection()
+	}
 	w.log.Info("main server connected", "component", "fleet-agent", "peer", peer)
 	env, err := channel.NewEnvelope(channel.TypeConfigReq, "config", nil)
 	if err == nil {
@@ -177,6 +180,9 @@ func (w *worker) onConnect(peer string) {
 
 // handle is the channel.Handler. It never blocks on a running command.
 func (w *worker) handle(ctx context.Context, env channel.Envelope) {
+	if w.ev != nil {
+		w.ev.ObserveTransport(env.Transport)
+	}
 	switch env.Type {
 	case channel.TypeConfig:
 		w.handleConfig(env)
@@ -190,7 +196,7 @@ func (w *worker) handle(ctx context.Context, env channel.Envelope) {
 			defer w.wg.Done()
 			w.runWhenConfigured(env)
 		}()
-	case channel.TypeEvManifestReq, channel.TypeEvRange, channel.TypeEvVerify, channel.TypeQueueState:
+	case channel.TypeEvManifestReq, channel.TypeEvRange, channel.TypeEvVerify, channel.TypeEvObjectRange, channel.TypeEvObjectAck, "ev-session-ack", channel.TypeQueueState:
 		w.handleEvidence(ctx, env) // evidence sync: pull, idle-push and queue-state exchanges
 	case channel.TypeServiceControl:
 		handleServiceControl(ctx, w.log, w.sender, w.serviceController(), env)
@@ -274,6 +280,9 @@ func (w *worker) shutdown() {
 	w.wg.Wait()
 	if w.evDone != nil {
 		<-w.evDone
+	}
+	if w.ev != nil {
+		w.ev.Close()
 	}
 	for _, ex := range exs {
 		ex.Shutdown() // ends sessions; OnSessionEnd stops their captures

@@ -264,7 +264,7 @@ func TestProjectReportGenerationAndErrors(t *testing.T) {
 		if err := os.WriteFile(part, buf.Bytes(), 0o640); err != nil {
 			t.Fatal(err)
 		}
-		entry := capture.SegmentEntry{
+		entry := capture.SegmentEntry{SessionID: recs[0].SessionID, RecordsKnown: true, DroppedKnown: true,
 			File:          file,
 			SHA256:        shaHex,
 			Bytes:         int64(buf.Len()),

@@ -214,7 +214,7 @@ func TestMonitorCommandOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(data)
-	if _, err := o.Archive.Commit("w1", capture.SegmentEntry{File: "seg-1.ndjson", SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(data)),
+	if _, err := o.Archive.Commit("w1", capture.SegmentEntry{SessionID: session, RecordsKnown: true, DroppedKnown: true, File: "seg-1.ndjson", SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(data)),
 		Records: 4, StartTime: t0, EndTime: t0.Add(3 * time.Millisecond), SchemaVersion: capture.SchemaVersion, Compression: capture.CompressionNone}, part); err != nil {
 		t.Fatal(err)
 	}

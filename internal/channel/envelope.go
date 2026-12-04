@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/coder/websocket/wsjson"
+
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/config"
 )
 
@@ -391,16 +391,19 @@ var (
 
 // Envelope is the one message shape on the wire.
 type Envelope struct {
-	Type    string          `json:"type"`
-	ID      string          `json:"id,omitempty"`
-	Payload json.RawMessage `json:"payload,omitempty"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id,omitempty"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	Binary    *BinaryChunk    `json:"-"`
+	Transport Transport       `json:"-"`
 }
 
 // HelloPayload is the payload of hello (sent by the main server) and of
 // hello-ack (sent by the agent): the sender's claimed machine id. Each side
 // checks the claim against the id in the peer's verified certificate.
 type HelloPayload struct {
-	MachineID string `json:"machine_id"`
+	MachineID string                `json:"machine_id"`
+	Evidence  *EvidenceCapabilities `json:"evidence,omitempty"`
 }
 
 // Handler receives every envelope that is not consumed by the channel itself
@@ -410,6 +413,12 @@ type Handler func(ctx context.Context, env Envelope)
 
 // NewEnvelope builds an envelope, marshalling payload (nil means no payload).
 func NewEnvelope(typ, id string, payload any) (Envelope, error) {
+	if typ == TypeHello || typ == TypeHelloAck {
+		if h, ok := payload.(HelloPayload); ok {
+			h.Evidence = capabilities()
+			payload = h
+		}
+	}
 	env := Envelope{Type: typ, ID: id}
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -425,21 +434,27 @@ func NewEnvelope(typ, id string, payload any) (Envelope, error) {
 func WriteEnvelope(ctx context.Context, c *websocket.Conn, env Envelope) error {
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	return wsjson.Write(ctx, c, env)
+	if env.Binary != nil {
+		t := stateTransport(connectionState(c))
+		if !t.Binary || t.Token != env.Binary.Connection {
+			return errors.New("channel: binary capability/connection mismatch")
+		}
+		p, e := env.Binary.MarshalBinary()
+		if e != nil {
+			return e
+		}
+		return c.Write(ctx, websocket.MessageBinary, p)
+	}
+	p, e := json.Marshal(env)
+	if e != nil {
+		return e
+	}
+	noteHandshake(c, env, true)
+	return c.Write(ctx, websocket.MessageText, p)
 }
 
-// ReadEnvelope reads one envelope. It blocks until one arrives, the
-// connection fails, or ctx is done.
-func ReadEnvelope(ctx context.Context, c *websocket.Conn) (Envelope, error) {
-	var env Envelope
-	if err := wsjson.Read(ctx, c, &env); err != nil {
-		return Envelope{}, err
-	}
-	if env.Type == "" {
-		return Envelope{}, errors.New("channel: envelope has no type")
-	}
-	return env, nil
-}
+// ReadEnvelope discriminates bounded raw binary evidence from JSON control.
+func ReadEnvelope(ctx context.Context, c *websocket.Conn) (Envelope, error) { return readWire(ctx, c) }
 
 // helloID decodes the claimed machine id from a hello or hello-ack envelope.
 func helloID(env Envelope) (string, error) {
@@ -454,6 +469,7 @@ func helloID(env Envelope) (string, error) {
 // pong (same ID and payload) and passing everything else to h. It returns the
 // error that ended the loop.
 func readLoop(ctx context.Context, c *websocket.Conn, h Handler) error {
+	defer transports.Delete(c)
 	for {
 		env, err := ReadEnvelope(ctx, c)
 		if err != nil {

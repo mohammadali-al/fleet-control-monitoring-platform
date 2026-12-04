@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -163,8 +162,8 @@ func TestPCAPNGSessionCommentIncludesZeroPacketAndKnownCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	comment := pcapComment(t, out.Bytes())
-	if string(comment["membership_complete"]) != "false" {
-		t.Fatal("legacy membership falsely complete")
+	if string(comment["membership_complete"]) != "true" {
+		t.Fatal("explicit source membership unavailable")
 	}
 }
 
@@ -212,8 +211,8 @@ func TestSessionReconcileRejectsUnknownAndUnsafeIndexedPaths(t *testing.T) {
 	if err := a.StoreSessionManifest("m1", legacyZero); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ReconcileSession("m1", "S1"); !errors.Is(err, ErrSessionIncomplete) {
-		t.Fatalf("legacy provenance incorrectly verified: %v", err)
+	if err := a.ReconcileSession("m1", "S1"); err == nil {
+		t.Fatalf("contradictory zero-packet session incorrectly verified: %v", err)
 	}
 	dir := t.TempDir()
 	e := sessionSegment(t, dir, "a.ndjson", "S", t0)

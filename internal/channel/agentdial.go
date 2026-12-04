@@ -166,6 +166,7 @@ func (d *AgentDialer) runOnce(ctx context.Context) (connected bool, err error) {
 		return false, fmt.Errorf("channel: agent dial: %w", err)
 	}
 	defer c.CloseNow()
+	defer transports.Delete(c)
 	c.SetReadLimit(maxMessageBytes)
 
 	// The server's identity is the CN of its verified certificate, not anything
@@ -388,6 +389,7 @@ func (a *Acceptor) handle(w http.ResponseWriter, r *http.Request) {
 		return // Accept already wrote the HTTP error
 	}
 	defer c.CloseNow()
+	defer transports.Delete(c)
 	c.SetReadLimit(maxMessageBytes)
 	conn := &Conn{c: c, id: id}
 	a.mu.Lock()

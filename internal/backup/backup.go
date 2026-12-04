@@ -71,6 +71,7 @@ import (
 
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/config"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidence"
+	st "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore"
 )
 
 // The constant, unique destination on the backup server (relative to the SSH
@@ -459,10 +460,11 @@ type FileEntry struct {
 // segments take their digest from the archive manifest when the manifest entry
 // matches the file's size (the evidence manifest + SHA-256 reuse); everything
 // else is hashed. Files that cannot be read are returned as errs.
-func (s *Service) scan() (entries []FileEntry, errs []FileError) {
+func (s *Service) scan() ([]FileEntry, []FileError) { return s.scanWithHook(nil) }
+func (s *Service) scanWithHook(beforeFile func(string)) (entries []FileEntry, errs []FileError) {
 	for _, top := range SetDirs() {
 		root := filepath.Join(s.dataDir, top)
-		cache := map[string]evidence.ArchivedSegment{} // slash path -> manifest entry
+		cache := map[string]evidence.ArchivedSegment{}
 		if top == evidence.ArchiveDir {
 			cache = loadArchiveDigests(root)
 		}
@@ -486,6 +488,9 @@ func (s *Service) scan() (entries []FileEntry, errs []FileError) {
 			if !d.Type().IsRegular() || skipName(d.Name()) {
 				return nil
 			}
+			if beforeFile != nil {
+				beforeFile(p)
+			}
 			rel := relSlash(s.dataDir, p)
 			if strings.Contains(rel, "\n") {
 				errs = append(errs, FileError{Path: rel, Err: "file name contains a newline"})
@@ -497,12 +502,21 @@ func (s *Service) scan() (entries []FileEntry, errs []FileError) {
 				return nil
 			}
 			e := FileEntry{Path: rel, Size: info.Size()}
-			if seg, ok := cache[rel]; ok && seg.Bytes == e.Size && seg.SHA256 != "" {
-				e.SHA256 = seg.SHA256
-			} else if e.SHA256, err = hashFile(p); err != nil {
+			if e.SHA256, err = hashFile(p); err != nil {
 				errs = append(errs, FileError{Path: rel, Err: err.Error()})
 				return nil
 			}
+			if expected, ok := cache[rel]; ok && expected.SHA256 != "" && (expected.SHA256 != e.SHA256 || expected.Bytes != e.Size) {
+				errs = append(errs, FileError{Path: rel, Err: "file differs from manifest digest/size"})
+				return nil
+			}
+			if top == evidence.ArchiveDir && strings.HasSuffix(rel, ".cbor") {
+				if err := validateBinaryMetadata(context.Background(), s.dataDir, rel, p); err != nil {
+					errs = append(errs, FileError{Path: rel, Err: err.Error()})
+					return nil
+				}
+			}
+
 			entries = append(entries, e)
 			return nil
 		})
@@ -551,7 +565,7 @@ func loadArchiveDigests(archiveRoot string) map[string]evidence.ArchivedSegment 
 }
 
 func hashFile(p string) (string, error) {
-	f, err := os.Open(p)
+	f, err := st.OpenRegular(p)
 	if err != nil {
 		return "", err
 	}
@@ -689,15 +703,18 @@ func (s *Service) backupLocked(ctx context.Context, srv Server, res *RunResult) 
 	}
 	local, scanErrs := s.scan()
 	res.Errors = append(res.Errors, scanErrs...)
-	known := ix.byPath()
+	if err := validateCapturedSet(ctx, s.dataDir, local); err != nil {
+		return err
+	}
+	dependencySort(local)
 
 	var done []FileEntry // verified on the backup (uploaded or already identical)
 	for _, e := range local {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if k, ok := known[e.Path]; ok && k.SHA256 == e.SHA256 {
-			res.Unchanged++
+		if dependencyRank(e.Path) > 0 && len(res.Errors) > 0 {
+			res.Errors = append(res.Errors, FileError{Path: e.Path, Err: "checksum mismatch or dependency transfer failed; metadata retained"})
 			continue
 		}
 		replaced, skipped, err := s.upload(ctx, rem, e)
@@ -719,7 +736,7 @@ func (s *Service) backupLocked(ctx context.Context, srv Server, res *RunResult) 
 			done = append(done, e)
 		}
 	}
-	if len(done) > 0 || len(ix.Files) == 0 {
+	if len(res.Errors) == 0 && (len(done) > 0 || len(ix.Files) == 0) {
 		if err := writeIndex(ctx, rem, ix, done, s.now()); err != nil {
 			return fmt.Errorf("backup: update index: %w", err)
 		}

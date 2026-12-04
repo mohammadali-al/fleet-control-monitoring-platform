@@ -359,6 +359,7 @@ func TestMonitorOverlaySharedSegmentAndIntervalCounts(t *testing.T) {
 		if _, err := o.Archive.Commit("w1", entry, part); err != nil {
 			t.Fatal(err)
 		}
+		o.Archive = declareLegacyFixture(t, o.Archive, "w1", file, recs)
 	}
 
 	commitRecs("seg-shared.ndjson", []capture.Record{

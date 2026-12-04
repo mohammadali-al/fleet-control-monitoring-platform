@@ -82,6 +82,15 @@ func writeSegment(t *testing.T, dir, machine, name string, recs []capture.Record
 		StartTime: recs[0].Timestamp, EndTime: recs[len(recs)-1].Timestamp,
 		SchemaVersion: capture.SchemaVersion, Compression: capture.CompressionNone,
 	}
+	if len(recs) > 0 {
+		e.SessionID = recs[0].SessionID
+		for _, r := range recs {
+			if r.SessionID != e.SessionID {
+				e.SessionID = ""
+				break
+			}
+		}
+	}
 	mf, err := capture.LoadManifest(dir, machine)
 	if err != nil {
 		t.Fatal(err)
@@ -162,12 +171,15 @@ func (l *lateSender) Send(ctx context.Context, env channel.Envelope) error {
 // cutSender drops the agent's connection just before sending the Nth ev-chunk
 // (counting from 1), simulating an interrupted transfer.
 type cutSender struct {
-	inner  Sender
-	cutAt  int32 // 0 = never
-	chunks atomic.Int32
-	sent   map[string]int // envelopes by type sent through it
-	mu     sync.Mutex
-	cut    func()
+	inner         Sender
+	cutAt         int32 // 0 = never
+	chunks        atomic.Int32
+	binaryBytes   atomic.Int64
+	binaryPayload atomic.Int64
+	controlBytes  atomic.Int64
+	sent          map[string]int // envelopes by type sent through it
+	mu            sync.Mutex
+	cut           func()
 }
 
 func (c *cutSender) Send(ctx context.Context, env channel.Envelope) error {
@@ -181,7 +193,18 @@ func (c *cutSender) Send(ctx context.Context, env channel.Envelope) error {
 		c.cut()
 		return errors.New("test: connection cut")
 	}
-	return c.inner.Send(ctx, env)
+	err := c.inner.Send(ctx, env)
+	if err == nil {
+		if env.Binary != nil {
+			b, _ := env.Binary.MarshalBinary()
+			c.binaryBytes.Add(int64(len(b)))
+			c.binaryPayload.Add(int64(len(env.Binary.Data)))
+		} else {
+			b, _ := json.Marshal(env)
+			c.controlBytes.Add(int64(len(b)))
+		}
+	}
+	return err
 }
 
 func (c *cutSender) count(typ string) int {
@@ -294,7 +317,7 @@ func (r *rig) startAgent(addr string, o agentOpts) *runningAgent {
 			r.t.Error("agent Serve did not stop")
 		}
 	}
-	r.t.Cleanup(ra.stop)
+	r.t.Cleanup(func() { ra.stop(); ra.Agent.Close() })
 
 	if r.dialer == nil {
 		r.addr = l.Addr().String()

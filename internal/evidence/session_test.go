@@ -311,12 +311,13 @@ func TestSessionMetadataLocalBoundsAndErrorReply(t *testing.T) {
 	if err := os.WriteFile(path, bytes.Repeat([]byte(" "), MaxSessionManifestBytes+1), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	var reply channel.Envelope
-	ag, err := NewAgent(AgentConfig{Machine: testAgent, Dir: dir, Sender: senderFunc(func(_ context.Context, e channel.Envelope) error { reply = e; return nil })})
+	replies := make(chan channel.Envelope, 4)
+	ag, err := NewAgent(AgentConfig{Machine: testAgent, Dir: dir, Sender: senderFunc(func(_ context.Context, e channel.Envelope) error { replies <- e; return nil })})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ag.Handle(context.Background(), channel.Envelope{Type: channel.TypeEvManifestReq, ID: "pull-fixture"})
+	reply := waitFor(t, replies, "manifest error reply")
 	if reply.ID != "pull-fixture" || reply.Type != channel.TypeEvManifest {
 		t.Fatalf("missing error reply: %+v", reply)
 	}

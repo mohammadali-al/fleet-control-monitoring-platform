@@ -642,7 +642,7 @@ func (m *Manager) agentHandler(n *node, role string, next channel.Handler) chann
 			if role == registry.RoleWorker || role == registry.RoleMonitor {
 				m.handleWatchdogEvent(n, env)
 			}
-		case channel.TypeEvManifest, channel.TypeEvChunk:
+		case channel.TypeEvManifest, channel.TypeEvChunk, channel.TypeEvInventory, channel.TypeEvBinary:
 			if role == registry.RoleWorker {
 				m.evidenceHandle(ctx, n, env)
 			}

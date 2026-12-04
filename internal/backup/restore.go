@@ -10,7 +10,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+
+	st "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore"
 	"strings"
 )
 
@@ -96,9 +97,36 @@ func (s *Service) restoreFrom(ctx context.Context, rem Remote, opts RestoreOptio
 		}
 		files = append(files, line)
 	}
-	sort.Strings(files)
+	sortRestoreFiles(files)
 
 	res := &RestoreResult{}
+	if err = os.MkdirAll(dest, 0750); err != nil {
+		return res, err
+	}
+	stage, err := os.MkdirTemp(dest, ".restore-metadata-*.tmp")
+	if err != nil {
+		return res, err
+	}
+	defer os.RemoveAll(stage)
+	// Only metadata is staged; immutable opaque objects go directly to their
+	// destination first. Scratch is finite, on the destination filesystem.
+	var stagedBytes int64
+	for _, rel := range files {
+		if dependencyRank(rel) == 0 {
+			continue
+		}
+		if !inSet(rel) {
+			return res, fmt.Errorf("backup: unsafe restore metadata %q", rel)
+		}
+		entry, _, e := s.restoreFile(ctx, rem, stage, rel, true, 256<<20-stagedBytes)
+		if e != nil {
+			return res, e
+		}
+		stagedBytes += entry.Size
+		if stagedBytes > 256<<20 {
+			return res, fmt.Errorf("backup: metadata scratch budget exceeded")
+		}
+	}
 	for _, rel := range files {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -107,7 +135,21 @@ func (s *Service) restoreFrom(ctx context.Context, rem Remote, opts RestoreOptio
 			res.Errors = append(res.Errors, FileError{Path: rel, Err: "not part of the backup set; skipped"})
 			continue
 		}
-		entry, status, err := s.restoreFile(ctx, rem, dest, rel, opts.Overwrite)
+		if dependencyRank(rel) > 0 && (len(res.Errors) > 0 || hasArchiveConflict(res.Conflicts)) {
+			res.Conflicts = append(res.Conflicts, rel)
+			continue
+		}
+		var entry FileEntry
+		var status restoreStatus
+		var err error
+		if dependencyRank(rel) == 0 {
+			entry, status, err = s.restoreFile(ctx, rem, dest, rel, opts.Overwrite)
+		} else {
+			p := filepath.Join(stage, filepath.FromSlash(rel))
+			if err = validateBinaryMetadata(ctx, dest, rel, p, stage); err == nil {
+				entry, status, err = restoreLocal(ctx, stage, dest, rel, opts.Overwrite)
+			}
+		}
 		switch {
 		case err != nil:
 			res.Errors = append(res.Errors, FileError{Path: rel, Err: err.Error()})
@@ -164,7 +206,7 @@ func inSet(rel string) bool {
 }
 
 // restoreFile downloads one file, verifies it and moves it into place.
-func (s *Service) restoreFile(ctx context.Context, rem Remote, dest, rel string, overwrite bool) (FileEntry, restoreStatus, error) {
+func (s *Service) restoreFile(ctx context.Context, rem Remote, dest, rel string, overwrite bool, budget ...int64) (FileEntry, restoreStatus, error) {
 	src := shQuote(path.Join(RemoteDataDir, rel))
 	sumOut, err := runOut(ctx, rem, "sha256sum "+src+" | cut -d' ' -f1", nil)
 	if err != nil {
@@ -174,7 +216,20 @@ func (s *Service) restoreFile(ctx context.Context, rem Remote, dest, rel string,
 	if len(want) != 64 {
 		return FileEntry{}, 0, errors.New("backup server returned no checksum")
 	}
-	target := filepath.Join(dest, filepath.FromSlash(rel))
+	trusted, err := filepath.EvalSymlinks(dest)
+	if os.IsNotExist(err) {
+		if err = os.MkdirAll(dest, 0750); err != nil {
+			return FileEntry{}, 0, err
+		}
+		trusted, err = filepath.EvalSymlinks(dest)
+	}
+	if err != nil {
+		return FileEntry{}, 0, err
+	}
+	target, err := st.Confined(trusted, rel)
+	if err != nil {
+		return FileEntry{}, 0, err
+	}
 	if have, err := hashFile(target); err == nil {
 		if have == want {
 			return FileEntry{}, restoreSame, nil
@@ -200,7 +255,11 @@ func (s *Service) restoreFile(ctx context.Context, rem Remote, dest, rel string,
 	name := tmp.Name()
 	cleanup := func() { tmp.Close(); os.Remove(name) } // our own temp only
 	h := sha256.New()
-	if err := rem.Exec(ctx, "cat "+src, nil, io.MultiWriter(tmp, h)); err != nil {
+	var out io.Writer = io.MultiWriter(tmp, h)
+	if len(budget) > 0 {
+		out = &budgetWriter{w: out, left: budget[0]}
+	}
+	if err := rem.Exec(ctx, "cat "+src, nil, out); err != nil {
 		cleanup()
 		return FileEntry{}, 0, err
 	}
@@ -225,8 +284,12 @@ func (s *Service) restoreFile(ctx context.Context, rem Remote, dest, rel string,
 		os.Remove(name)
 		return FileEntry{}, 0, err
 	}
+
 	if err := os.Rename(name, target); err != nil {
 		os.Remove(name)
+		return FileEntry{}, 0, err
+	}
+	if err := st.SyncDir(dir); err != nil {
 		return FileEntry{}, 0, err
 	}
 	return FileEntry{Path: rel, Size: size, SHA256: want}, restoreWritten, nil
