@@ -90,3 +90,5 @@ Read AGENTS.md, enforced rules, shared binary design and predecessor logs/specs.
 covers install, upgrade, rollback and uninstall together. All fixtures/benchmarks use synthetic
 data. Stop on hook refusal; append log + wf footer and commit within touches. Do not update task
 state, board or versions. Supervisor publishes only when the reviewed batch passes all gates.
+Read `preflight-audit.md` for release/helper staging, rollback ownership and the current
+upgrader's isolation limitations before implementing deployment fixtures.
