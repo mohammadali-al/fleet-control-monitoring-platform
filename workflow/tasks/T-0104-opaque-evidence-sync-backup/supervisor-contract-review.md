@@ -27,3 +27,12 @@ Refinements approved for implementation:
 The doer may proceed through the full task/checks/commits. Existing-file scope
 expansion still needs supervisor audit; no capture writer, conversion, live host,
 trial merge, merge or push is approved.
+
+## Migration ownership refinement
+
+2026-12-04. Native logical identity/replay/conflict handling remains T-0104. Raw source
+documents and provenance must survive opaque transfer. Final legacy-versus-converted
+representation selection moves explicitly to T-0107, whose converter defines the actual
+one-to-many part receipts; T-0108 must exercise old-agent reoffers and partial mappings.
+This avoids inventing a one-to-one coverage shortcut before the converter exists. T-0104
+review does not claim that migration integration has passed, and activation remains gated.

@@ -45,6 +45,9 @@ estimates. See `workflow/design/binary-evidence-storage.md` for release-wide req
    backup -> restore -> metadata browsing/report -> explicit PCAPNG/CSV/JSON export. Validate
    zero normal packet-block decode and zero JSON packet/manifest/session writes on the enabled
    new path; include legacy transition, converter output and unsupported-peer downgrade scenarios.
+   Gate the batch on T-0107's verified multipart logical coverage: an old agent offering an
+   original after main conversion and independently converted replicas must not duplicate
+   browsing/export counts. Interrupted or partial maps must not hide a complete original.
 6. Benchmark fixed synthetic record sets for legacy NDJSON, CBOR alone and CBOR+Zstd. Include empty/
    short records, repetitive/structured and high-entropy/TLS-like payloads, IPv4/IPv6, trimmed/full
    payloads, many flows and concurrent sessions. Keep records/trim/hash policy identical. Include

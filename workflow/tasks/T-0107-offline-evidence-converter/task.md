@@ -2,7 +2,7 @@
 id: T-0107
 title: offline-evidence-converter
 state: ready
-touches: []
+touches: [internal/evidence/archive.go, internal/evidence/binary_archive.go]
 tests: [server, agent, scripts/test-evidence-converter.sh]
 after: [T-0106]
 shares: {}
@@ -21,7 +21,8 @@ exception to export-only packet decoding. Full contract: shared binary design's 
 
 1. Add `cmd/fleet-evidence-convert/` and `scripts/convert-evidence.sh`, backed by T-0103's shared
    codec/legacy adapters (no shell/Python duplicate parser). Add a new conversion package if needed.
-   Existing files are not in touches; request an explicit scope amendment if a shared API is missing.
+   Existing archive files are in touches solely for verified converted-replica deduplication below;
+   request an explicit scope amendment if another existing shared API is missing.
    Package integration is T-0108, but the wrapper must accept an explicit converter binary path.
 2. Provide `inventory`, `convert`, `verify` subcommands as specified in the shared design. Multiple
    explicit `--source` roots, `--dest`, `--dry-run`, `--resume`, report path, explicit root-to-machine
@@ -47,6 +48,16 @@ exception to export-only packet decoding. Full contract: shared binary design's 
    agree. Receipts retain one-to-many mappings and all packet order/counts; never raise hard format
    limits or drop records to force one-to-one mapping. Archive time/filename sort is not capture order. Missing
    or ambiguous mappings/order are unverifiable, not guessed. Test a regressed agent clock.
+   Own the final legacy-versus-converted logical deduplication handoff from T-0104. Only a
+   complete, verified source-to-ordered-parts mapping with every referenced physical part
+   present may suppress an original legacy offer or select the converted representation in
+   ordinary browsing/export. Keep originals on disk; partial/unverifiable mappings must not
+   acknowledge coverage, hide the only complete representation or double-count overlapping
+   representations. Test an old agent offering its original after main conversion, converted
+   agent/main replicas, mixed inventories and an interrupted multipart publication. Re-audit
+   T-0106 metadata consumers so every path uses the same representation selection; request
+   additional existing-file touches before changing any bypass. Do not equate equal filenames
+   or one matching part with complete logical coverage.
 5. Loose segment with missing machine: require explicit mapping before active import; missing
    session/command stays unknown. Preserve multi-session segments with deterministic mixed storage
    key and record order. Session-only metadata survives absent packets. Do not invent command,
@@ -119,6 +130,7 @@ No changing original backup histories/indexes. No reproduction of missing raw pa
 
 ## Notes for the doer
 Read AGENTS.md, enforced rules, D-0002/D-0006, shared design and merged codec/reader specs. New
-files are free; do not broaden existing-file touches silently. No installation or real-data run
+files are free; existing archive scope is limited to the migration deduplication handoff, and
+other existing-file touches must not broaden silently. No installation or real-data run
 is authorized. Stop on hook refusal, append log + wf footer, commit the utility/tests/docs within
 scope; supervisor handles whole-suite trial merge and publication through T-0108.

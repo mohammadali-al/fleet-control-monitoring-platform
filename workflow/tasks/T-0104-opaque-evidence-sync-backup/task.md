@@ -42,7 +42,9 @@ supervisor approval. Reuse the reviewed predecessor codec and T-0102 APIs.
 4. Archive paths and indexes follow the shared design: binary manifests/session files, deterministic
    mixed/unattributed legacy placement, full logical identity/provenance. Concurrent updates and
    crashes cannot expose metadata claiming absent files or lose another session. Update `Need`,
-   logical dedup and resume so converted copies do not become duplicate logical evidence.
+   native logical dedup and resume; preserve raw conversion provenance and source documents.
+   T-0107 owns legacy-versus-converted arbitration once its actual one-to-many receipt format
+   exists, with the final mixed-replica integration gate in T-0108.
 5. Support mixed legacy/binary inventories. Legacy bytes are held as legacy; missing membership or
    counts are explicitly unknown until offline conversion. Do not silently run `scanSessions` on
    legacy/new packet bodies. Incompatible peers retain unsent objects and get a clear actionable
@@ -67,6 +69,8 @@ are not made to understand an unsupported format by transforming packet data beh
   bytes/hashes remain identical and complete session/command metadata is retained.
 - Mixed-version behavior is deterministic, resumable and explicit; no duplicate logical captures,
   unsafe publication, silent downgrade or loss. All legacy-specific tests reflect known metadata.
+   Native replay/conflicts are checked here; converted-replica deduplication is an explicit
+   T-0107 deliverable and must pass before final batch approval or activation.
 - Agent/server groups, relevant race tests, vet and reproducible build pass; report actual
   negotiated wire bytes in an isolated synthetic sync test. Runtime writing remains gated.
 
