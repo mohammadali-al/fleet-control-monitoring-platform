@@ -18,6 +18,15 @@ not be achieved by silently capturing less. Contract: `workflow/design/binary-ev
 ## What to build
 ### Backend capture/storage and configuration; no frontend
 
+Before implementation, write `contract.md` and obtain supervisor review of the exact native
+record/session mapping, configuration defaults/ranges and resource bound across capturer
+generations, first-activation/offline/downgrade transitions, and durable publication/recovery
+state machine. Name each journal/tail/manifest boundary, what remains readable after a failure,
+how identical retries complete publication, and which loss counts are unknown. Include the
+synthetic fault-injection plan. Reuse reviewed storage/capability APIs rather than creating a
+competing manifest or packet parser. Supervisor approval is part of the existing task workflow;
+no operator permission question is needed for routine implementation choices.
+
 1. Connect the T-0103 writer to per-session capture. Write only binary blocks and binary temporary
    files on the new path, with binary machine/session metadata and finalized summaries for T-0104.
    No NDJSON, base64 payloads, decoded caches or full uncompressed staging files.
