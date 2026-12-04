@@ -1,8 +1,8 @@
 ---
 id: T-0102
 title: evidence-pull-carries-session-and-command
-state: draft            # draft | ready | running | blocked | review | changes | merged | closed
-touches: [internal/evidence/sync.go, internal/channel/envelope.go, internal/evidence/archive.go, internal/evidence/export.go]
+state: running          # draft | ready | running | blocked | review | changes | merged | closed
+touches: [internal/evidence/sync.go, internal/evidence/manifest.go, internal/channel/envelope.go, internal/evidence/archive.go, internal/evidence/export.go]
 tests: [agent, server]
 after: [T-0100]
 shares: {}
@@ -87,6 +87,11 @@ into the server archive and surfaces the command in exports. It completes the **
 
 ## Notes for the doer
 
+- 2026-12-04 supervisor re-audit: `ManifestMsg` is actually declared in
+  `internal/evidence/manifest.go:30`; that file is included in touches. The older
+  envelope-location references below describe dispatch, not a second payload type.
+  See this task's `audit.md` and `workflow/design/binary-evidence-execution.md`.
+  Build on the reviewed T-0103 branch to keep the later dependency stack merge-free.
 - **Depends on T-0100** (must be merged first; `after: [T-0100]`). Build on its `SessionManifest` type and
   reconciliation helper — do not redefine them.
 - Keep the protocol change **additive and backward-tolerant** in both directions; a mixed-version fleet must
