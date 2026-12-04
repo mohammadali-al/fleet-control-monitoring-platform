@@ -2,7 +2,7 @@
 id: T-0105
 title: agent-binary-evidence-writer
 state: ready
-touches: [internal/capture/capture.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json]
+touches: [internal/capture/capture.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json, internal/evidenceformat/writer.go, internal/evidenceformat/compression.go]
 tests: [agent, server]
 after: [T-0104]
 shares: {}
@@ -71,8 +71,13 @@ activation is T-0108, after all readers, conversion and benchmarks pass.
   `internal/capture/session_manifest.go:86`.
 
 ## Notes for the doer
-Read AGENTS.md, enforced rules, the shared binary design and merged format/receiver specs. Re-audit
+Read AGENTS.md, enforced rules, the shared binary design and reviewed predecessor format/receiver specs. Re-audit
 facts after dependencies. Use synthetic packet sources/filesystems only; real data is off-limits.
 Run the isolated doer workflow when instructed, stop on hook refusal and append log + wf footer.
 Supervisor owns state, whole-suite trial merge and eventual activation. No simultaneous edits
-with the adjacent tasks in this serial dependency chain.
+with the adjacent tasks in this serial dependency chain. While merges are withheld, inherit the
+reviewed predecessor branch as documented in `workflow/design/binary-evidence-execution.md`.
+Preflight scope includes the codec writer/compression files because T-0103 currently fixes
+compression level 1 internally. Expose bounded configuration without changing the level-1
+default or existing portable golden bytes. Any recovery API must keep finalized packet reads
+out of normal startup; journal/tail recovery is the explicit limited exception.

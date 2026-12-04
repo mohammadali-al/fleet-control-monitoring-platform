@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Evidence metadata sample - Fleet</title>
+  <link rel="stylesheet" href="../../../web/assets/css/fonts.css">
+  <link rel="stylesheet" href="../../../web/assets/css/tokens.css">
+  <link rel="stylesheet" href="../../../web/assets/css/base.css">
+  <link rel="stylesheet" href="../../../web/assets/css/components.css">
+  <link rel="stylesheet" href="../../../web/assets/css/live.css">
+  <style>main .kv dd{text-align:left}</style>
+</head>
+<body>
+<main style="max-width:90rem;margin:auto;padding:var(--sp-5)">
+  <!-- Supervisor sample only. Generated metadata fixtures; no backend/network requests. -->
+  <div class="page-head">
+    <div class="page-head__text"><h1>Evidence</h1><p>Browse archived sessions and export captured packets when needed.</p></div>
+    <div class="page-head__actions"><button class="btn" type="button" disabled>Pull from all online</button></div>
+  </div>
+  <div class="card">
+    <div class="tabs" aria-label="Evidence views">
+      <a class="tab" href="#sessions" aria-current="page">Sessions</a>
+      <a class="tab" href="#sync">Sync (pull)</a>
+      <a class="tab" href="#export">Export</a>
+    </div>
+    <div class="card__body stack" id="sessions">
+      <div class="row">
+        <input class="input" type="search" placeholder="Search sessions" aria-label="Search sessions" style="flex:1 1 16rem;max-width:24rem">
+        <select class="select" aria-label="Machine" style="width:auto"><option>All worker agents</option><option>worker-fixture</option></select>
+        <select class="select" aria-label="Kind" style="width:auto"><option>All kinds</option><option>One-shot</option><option>Shell</option></select>
+      </div>
+      <div class="table-wrap"><table class="table table--sticky-first">
+        <caption class="sr-only">Synthetic archived session metadata</caption>
+        <thead><tr><th>Session</th><th>Worker agent</th><th>Kind</th><th>Command</th><th>Packets</th><th>Dropped</th><th>Archive</th></tr></thead>
+        <tbody>
+          <tr><th><button class="btn btn--ghost mono" type="button" data-session="indexed">session-indexed</button></th><td>worker-fixture</td><td>One-shot</td><td class="mono">curl https://example.invalid</td><td class="num">1,224</td><td class="num">0</td><td><span class="chip chip--ok">Synced</span></td></tr>
+          <tr><th><button class="btn btn--ghost mono" type="button" data-session="legacy">session-legacy</button></th><td>worker-fixture</td><td>Unknown</td><td>Unavailable</td><td>Unavailable</td><td>Unknown</td><td><span class="chip chip--outline">Legacy evidence</span></td></tr>
+          <tr><th><button class="btn btn--ghost mono" type="button" data-session="empty">session-empty</button></th><td>worker-fixture</td><td>One-shot</td><td class="mono">printf ready</td><td class="num">0</td><td class="num">0</td><td><span class="chip chip--outline">Session metadata only</span></td></tr>
+        </tbody>
+      </table></div>
+      <section class="card" aria-labelledby="detail-title">
+        <div class="card__head"><div><h2 id="detail-title">Session details</h2><p id="detail-session">session-indexed on worker-fixture</p></div><span class="chip chip--ok" id="detail-status">Synced</span></div>
+        <div class="card__body stack">
+          <dl class="kv" style="grid-template-columns:repeat(auto-fit,minmax(14rem,1fr))">
+            <div><dt>Command</dt><dd class="mono" id="detail-command">curl https://example.invalid</dd></div>
+            <div><dt>Captured packets</dt><dd id="detail-count">1,224</dd></div>
+            <div><dt>Capture completeness</dt><dd id="detail-completeness">No reported drops</dd></div>
+          </dl>
+          <div class="alert" role="status" id="detail-note">Packet details are available through export. Opening this session does not load packets.</div>
+          <div class="row"><a class="btn btn--primary" href="#export" id="detail-export">Export this session</a></div>
+        </div>
+      </section>
+      <section class="card" id="export" aria-labelledby="export-title">
+        <div class="card__head"><h2 id="export-title">Export</h2></div>
+        <div class="card__body stack"><p>Choose an output for the selected session. Exports retain the captured payload prefix; missing bytes cannot be reconstructed.</p>
+          <label>Format <select class="select" aria-label="Export format"><option>PCAPNG</option><option>CSV</option><option>JSON</option></select></label>
+          <button class="btn btn--primary" type="button" disabled>Download export (sample)</button>
+        </div>
+      </section>
+      <section class="card" id="sync" aria-labelledby="sync-title">
+        <div class="card__head"><h2 id="sync-title">Sync (pull)</h2></div>
+        <div class="card__body"><p>Keep existing pull/status controls and machine filters. Session metadata can arrive without packet files.</p></div>
+      </section>
+    </div>
+  </div>
+  <section class="card" style="margin-top:var(--sp-5)" aria-labelledby="monitor-title">
+    <div class="card__head"><h2 id="monitor-title">Monitor packet overlay: unavailable interval</h2></div>
+    <div class="card__body"><p>Packets in interval: unavailable</p><p class="muted">The selected time window is finer than the available evidence index. Widen the time range to use supported counts.</p><p class="mono">Session total: 1,224 packets. Selected interval: unavailable.</p></div>
+  </section>
+</main>
+<script>
+const cases = {
+  indexed: ['session-indexed', 'curl https://example.invalid', '1,224', 'No reported drops', 'Synced', 'Packet details are available through export. Opening this session does not load packets.'],
+  legacy: ['session-legacy', 'Unavailable', 'Unavailable', 'Unknown', 'Legacy evidence', 'Statistics are unavailable for this legacy evidence. Use the offline converter to build metadata. Export availability must reflect what can be selected completely.'],
+  empty: ['session-empty', 'printf ready', '0', 'No reported drops', 'Session metadata only', 'This session recorded no packets. Its command and session metadata remain available.']
+};
+document.querySelectorAll('[data-session]').forEach(button => button.addEventListener('click', () => {
+  const c = cases[button.dataset.session];
+  ['detail-session', 'detail-command', 'detail-count', 'detail-completeness', 'detail-status', 'detail-note'].forEach((id, i) => document.getElementById(id).textContent = i === 0 ? c[i] + ' on worker-fixture' : c[i]);
+}));
+</script>
+</body>
+</html>
