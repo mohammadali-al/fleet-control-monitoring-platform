@@ -1,0 +1,16 @@
+# baseUrl is printed by the synthetic fixture process; localhost only.
+@baseUrl = http://127.0.0.1:REPLACE_WITH_FIXTURE_PORT
+
+GET {{baseUrl}}/api/evidence/export?format=json&machine=fixture-machine
+
+### Appended command column, preserving earlier field positions
+GET {{baseUrl}}/api/evidence/export?format=csv&machine=fixture-machine
+
+### SHB identifies session and command; RAW packets unchanged
+GET {{baseUrl}}/api/evidence/export?format=pcapng&machine=fixture-machine&session=known
+
+### Zero packets still carries the selected session in its SHB
+GET {{baseUrl}}/api/evidence/export?format=pcapng&machine=fixture-machine&session=zero
+
+### Empty packet exports retain their existing array/header semantics
+GET {{baseUrl}}/api/evidence/export?format=json&machine=fixture-machine&session=zero

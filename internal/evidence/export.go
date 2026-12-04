@@ -131,31 +131,43 @@ func (a *Archive) walk(sel Selector, fn func(machine string, rec capture.Record)
 
 // flatRecord is the JSON export row: the archived record plus its machine.
 type flatRecord struct {
-	Machine string `json:"machine"`
+	Machine string  `json:"machine"`
+	Command *string `json:"command"` // null means metadata unavailable; "" is a known empty command
 	capture.Record
 }
 
 var csvHeader = []string{
 	"machine", "session_id", "timestamp", "protocol", "src", "dst", "flags",
 	"seq", "ack", "window", "payload_status", "payload_bytes_full",
-	"payload_sha256", "payload_head_b64", "src_ip_used",
+	"payload_sha256", "payload_head_b64", "src_ip_used", "command",
 }
 
 // ExportCSV writes the selected records as a flat CSV (one row per record) and
 // returns the row count. payload_head_b64 is the stored payload prefix.
+// The additive final command column is blank when metadata is unavailable or
+// the stored command is empty; all earlier column positions are unchanged.
 func ExportCSV(w io.Writer, a *Archive, sel Selector) (int, error) {
+	cache := newCommandCache(a)
 	cw := csv.NewWriter(w)
 	if err := cw.Write(csvHeader); err != nil {
 		return 0, err
 	}
 	n := 0
 	err := a.walk(sel, func(machine string, r capture.Record) error {
+		command, err := cache.get(machine, r.SessionID)
+		if err != nil {
+			return err
+		}
+		text := ""
+		if command != nil {
+			text = *command
+		}
 		n++
 		return cw.Write([]string{
 			machine, r.SessionID, r.Timestamp.UTC().Format(time.RFC3339Nano), r.Protocol, r.Src, r.Dst, r.Flags,
 			strconv.FormatUint(uint64(r.Seq), 10), strconv.FormatUint(uint64(r.Ack), 10),
 			strconv.FormatUint(uint64(r.Window), 10), r.PayloadStatus, strconv.Itoa(r.PayloadBytesFull),
-			r.PayloadSHA256, base64.StdEncoding.EncodeToString(r.PayloadHead), r.SrcIPUsed,
+			r.PayloadSHA256, base64.StdEncoding.EncodeToString(r.PayloadHead), r.SrcIPUsed, text,
 		})
 	})
 	if err != nil {
@@ -166,16 +178,21 @@ func ExportCSV(w io.Writer, a *Archive, sel Selector) (int, error) {
 }
 
 // ExportJSON writes the selected records as one JSON array of flat objects (the
-// §6.3 fields plus "machine") and returns the record count. The array is
+// §6.3 fields plus "machine" and nullable "command") and returns the record count. The array is
 // streamed; an empty selection yields "[]".
 func ExportJSON(w io.Writer, a *Archive, sel Selector) (int, error) {
+	cache := newCommandCache(a)
 	bw := bufio.NewWriter(w)
 	if _, err := bw.WriteString("["); err != nil {
 		return 0, err
 	}
 	n := 0
 	err := a.walk(sel, func(machine string, r capture.Record) error {
-		b, err := json.Marshal(flatRecord{Machine: machine, Record: r})
+		command, err := cache.get(machine, r.SessionID)
+		if err != nil {
+			return err
+		}
+		b, err := json.Marshal(flatRecord{Machine: machine, Command: command, Record: r})
 		if err != nil {
 			return err
 		}
@@ -216,6 +233,13 @@ const maxRegeneratedPacket = 65535
 // which testifies to the original payload, is carried by the CSV/JSON export
 // (pcapng packets have no per-packet field for it in this writer).
 func ExportPCAPNG(w io.Writer, a *Archive, sel Selector) (int, error) {
+	comment, err := a.sectionComment(sel)
+	if err != nil {
+		return 0, err
+	}
+	opts := pcapgo.DefaultNgWriterOptions
+	opts.SectionInfo.Application = "fleet-control-monitoring-platform"
+	opts.SectionInfo.Comment = comment
 	var (
 		nw     *pcapgo.NgWriter
 		ifaces = map[string]int{}
@@ -229,14 +253,12 @@ func ExportPCAPNG(w io.Writer, a *Archive, sel Selector) (int, error) {
 			TimestampResolution: 9,
 		}
 	}
-	err := a.walk(sel, func(machine string, r capture.Record) error {
+	err = a.walk(sel, func(machine string, r capture.Record) error {
 		data, origLen, err := regeneratePacket(r)
 		if err != nil {
 			return fmt.Errorf("evidence: regenerate packet (%s %s -> %s): %w", r.Protocol, r.Src, r.Dst, err)
 		}
 		if nw == nil {
-			opts := pcapgo.DefaultNgWriterOptions
-			opts.SectionInfo.Application = "fleet-control-monitoring-platform"
 			if nw, err = pcapgo.NewNgWriterInterface(w, intf(machine), opts); err != nil {
 				return err
 			}
@@ -265,7 +287,7 @@ func ExportPCAPNG(w io.Writer, a *Archive, sel Selector) (int, error) {
 		if name == "" {
 			name = "fleet"
 		}
-		if nw, err = pcapgo.NewNgWriterInterface(w, intf(name), pcapgo.DefaultNgWriterOptions); err != nil {
+		if nw, err = pcapgo.NewNgWriterInterface(w, intf(name), opts); err != nil {
 			return 0, err
 		}
 	}
