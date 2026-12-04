@@ -27,6 +27,10 @@ Read-only audit of `main` at ddb57d6; recheck against the reviewed T-0104 branch
 - Consume the reviewed T-0104 capability/publication APIs for activation, reconnect and
   downgraded peers. Portable storage must still build on Linux/Darwin amd64/arm64; live
   packet capture remains Linux-only. Do not invent compatibility from transport connectivity.
+- Map native typed capture records directly into codec fields; do not JSON-marshal or
+  base64-encode each native packet merely to invoke the legacy adapter. Legacy adapters
+  remain for old inputs. Preserve meaningful zero TCP sequence/ack/window values and
+  protocol-specific absence, full-payload hashes and exact times in the native mapping.
 
 These are refinements of the approved task scope, not permission to change capture policy,
 execute on live hosts, or activate the feature fleet-wide.
