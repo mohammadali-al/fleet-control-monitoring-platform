@@ -40,7 +40,12 @@ exception to export-only packet decoding. Full contract: shared binary design's 
    roots and preserve original root algorithm+digests and the old-to-new mapping. Preserve original
    identity so main/agent/backup copies converted separately remain reconcilable and nonduplicated.
    Rebuild a converted session root by mapping its original ordered `SegmentSHA256s` entries to
-   converted digests in that exact order. Archive time/filename sort is not capture order. Missing
+   converted digests in that exact order. If codec budgets roll one source into multiple parts,
+   each source entry maps to its ordered converted-part digest sequence; flatten those sequences
+   in original entry order, retaining repeated source entries. Derive stable part identities from
+   source logical identity, conversion settings/version and part ordinal so converted replicas
+   agree. Receipts retain one-to-many mappings and all packet order/counts; never raise hard format
+   limits or drop records to force one-to-one mapping. Archive time/filename sort is not capture order. Missing
    or ambiguous mappings/order are unverifiable, not guessed. Test a regressed agent clock.
 5. Loose segment with missing machine: require explicit mapping before active import; missing
    session/command stays unknown. Preserve multi-session segments with deterministic mixed storage

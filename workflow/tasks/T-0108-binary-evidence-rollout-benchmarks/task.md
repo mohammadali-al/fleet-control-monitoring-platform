@@ -51,6 +51,11 @@ estimates. See `workflow/design/binary-evidence-storage.md` for release-wide req
    all indexes/metadata/receipts in disk totals, CPU, throughput, peak RSS, drops, compressed wire
    bytes, resume overhead and export latency. Record hardware, sample size, settings and commands.
    Test several allowed compression settings; recommend measured defaults, not maximum compression.
+   Separately measure source-file grouping, output-segment rolling and compression-block/window
+   settings. Report actual internal part counts and packet-vs-index/metadata byte contributions;
+   one concatenated input is not proof of one continuous unsegmented encoding. Compare identical
+   records/settings when attributing any benefit to grouping. Do not silently relax the reviewed
+   bounded format to produce a more favorable result.
 7. Report numerical tradeoffs and a release recommendation. Never assert a guaranteed reduction.
    If a workload grows or drops increase, document it and leave feature activation gated until a
    reviewed resolution; do not hide the result by sampling/trimming or omitting metadata overhead.
