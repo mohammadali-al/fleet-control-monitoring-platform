@@ -19,7 +19,7 @@ not implement a second competing schema. See `workflow/design/binary-evidence-st
 ## What to build
 ### Backend sync, archive and backup; no frontend
 
-1. After T-0102 merges, re-audit its session exchange/reconciliation APIs and use them. Negotiate
+1. After T-0102 is reviewed, re-audit its session exchange/reconciliation APIs and use them. Negotiate
    independent storage/container/schema/compression and binary-transfer capabilities before any
    new object is sent. No version-number guesses or advertising binary as legacy NDJSON.
 2. Reuse mTLS WebSocket identity/admission and envelope correlation. Add bounded binary chunk
@@ -80,6 +80,8 @@ are not made to understand an unsupported format by transforming packet data beh
 
 ## Notes for the doer
 Read AGENTS.md, enforced rules, shared binary design, D-0002/D-0006 and predecessor format spec.
-Run only after both dependencies merge. Serial task order resolves overlapping files; do not
+While merge approval is withheld, run only on a stack containing both reviewed dependencies;
+see `workflow/design/binary-evidence-execution.md`. Serial task order resolves overlapping files; do not
 start T-0105 concurrently. Use fake agents/SSH remotes and generated certs only. Stop on hook
-refusal; append log + wf footer and commit within touches. Supervisor runs whole-suite trial merge.
+refusal; append log + wf footer and commit within touches. Supervisor runs the whole suite on
+the task branch; trial merges remain deferred until explicitly authorized.
