@@ -617,6 +617,13 @@ func (s *Store) sessionDependencies(ctx context.Context, d *Document, selected .
 	return nil
 }
 func (s *Store) CommitSession(ctx context.Context, o Object, part string) error {
+	return s.commitSession(ctx, o, part, func(ctx context.Context, d *Document) error { return s.sessionDependencies(ctx, d) })
+}
+
+// commitSession is the shared conflict/version/atomic publication transaction.
+// Network/archive callers keep full dependencies; local capture uses its bounded
+// durable verification cache through a separate explicit worker-only API.
+func (s *Store) commitSession(ctx context.Context, o Object, part string, dependencies func(context.Context, *Document) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if o.Kind != 2 {
@@ -644,7 +651,7 @@ func (s *Store) CommitSession(ctx context.Context, o Object, part string) error 
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	if e = s.sessionDependencies(ctx, d); e != nil {
+	if e = dependencies(ctx, d); e != nil {
 		return e
 	}
 	if old, e := ReadFile(ctx, p, true); e == nil {

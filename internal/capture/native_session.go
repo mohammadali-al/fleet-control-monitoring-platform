@@ -298,7 +298,7 @@ func (n *nativeSession) publishSession() error {
 	if e = n.point("session-commit-before"); e != nil {
 		return e
 	}
-	if e = n.store.CommitSession(n.context(), o, p); e != nil {
+	if e = n.store.CommitWorkerNativeSession(n.context(), o, p); e != nil {
 		return e
 	}
 	return n.point("session-commit-after")
@@ -519,7 +519,7 @@ func (n *nativeSession) replay() error {
 	if e = n.point("object-commit-before"); e != nil {
 		return e
 	}
-	if e = n.store.CommitObject(n.context(), o, path, n.intent); e != nil {
+	if e = n.store.CommitWorkerNativeObject(n.context(), o, path, n.intent); e != nil {
 		return e
 	}
 	if e = n.point("object-commit-after"); e != nil {

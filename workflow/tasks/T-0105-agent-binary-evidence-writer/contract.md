@@ -155,3 +155,17 @@ Keep level1 golden bytes unchanged; agent/server, targeted races, vet, gofmt/dif
 then code commit/freeze notice and unchanged-HEAD two build pairs. Final append-
 only log commit records exact implementation SHAs/results/cleanup. No merges,
 push, deployment, activation, real inputs or other-task/rule/build-script edits.
+
+## Approved local publication refinement
+
+Worker-native object publication retains full physical verification for new/pending
+objects, then writes a durable bounded local receipt binding the complete object,
+validated single-session count, source entry/index identity and filesystem stamp.
+Local native session publication reuses the shared atomic transaction and validates
+ordered refs/root/counts against receipts/current metadata/stat; it does not reopen
+closed packet bodies. Network/archive CommitSession remains fully verifying.
+Receipts are a LOCAL cache, never semantic identity or imported verification authority.
+Copy/restore/stat mismatch requires explicit revalidation; retain journals/data and
+report retryable pending status, without an automatic old-body scan. T-0108 must
+include this cache/revalidation limitation in worker restore integration. Pending
+object receipt-write failure replays from exact object/intent, without data loss.

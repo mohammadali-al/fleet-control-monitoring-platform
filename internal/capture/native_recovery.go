@@ -277,6 +277,9 @@ func (n *nativeSession) recover() error {
 	if e := n.diskGuard(); e != nil {
 		return e
 	}
+	if e := n.validateClosedRefs(); e != nil {
+		return e
+	}
 	if n.intent != nil {
 		if e := n.replay(); e != nil {
 			return e
@@ -475,4 +478,35 @@ func (r nativeContextReader) Read(b []byte) (int, error) {
 		return 0, e
 	}
 	return r.r.Read(b)
+}
+
+func (n *nativeSession) validateClosedRefs() error {
+	candidate := *n
+	if n.intent != nil {
+		object, e := st.EntryObject(n.intent)
+		if e != nil {
+			return e
+		}
+		candidate.refs = nil
+		for _, ref := range n.refs {
+			logical, e := f.Get[[]byte](ref, 3)
+			if e != nil {
+				return e
+			}
+			if st.Hex(bytesDigest(logical.Value)) == object.ID {
+				count, e := f.Get[uint64](n.intent, 5)
+				if e != nil || count.Value > candidate.committed {
+					return f.Corrupt
+				}
+				candidate.committed -= count.Value
+				continue
+			}
+			candidate.refs = append(candidate.refs, ref)
+		}
+	}
+	doc, e := candidate.document()
+	if e != nil {
+		return e
+	}
+	return n.store.ValidateWorkerNativeSession(n.context(), doc)
 }
