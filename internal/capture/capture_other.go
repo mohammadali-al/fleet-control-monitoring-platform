@@ -13,3 +13,7 @@ import (
 func newLiveSource(cgroupPath string, group int, log *slog.Logger) (packetSource, error) {
 	return nil, fmt.Errorf("capture: live capture is only supported on Linux")
 }
+
+func newBoundedLiveSource(cgroupPath string, group, queue int, log *slog.Logger) (packetSource, error) {
+	return newLiveSource(cgroupPath, group, log)
+}

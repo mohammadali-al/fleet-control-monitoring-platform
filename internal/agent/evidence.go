@@ -97,7 +97,19 @@ func (w *worker) handleEvidence(ctx context.Context, env channel.Envelope) bool 
 	switch env.Type {
 	case channel.TypeEvManifestReq, channel.TypeEvRange, channel.TypeEvVerify, channel.TypeEvObjectRange, channel.TypeEvObjectAck, "ev-session-ack":
 		if w.ev != nil {
-			w.ev.Handle(ctx, env)
+			if w.nativeRecoveryReady() {
+				w.ev.Handle(ctx, env)
+			} else {
+				out, e := channel.NewEnvelope(channel.TypeEvManifest, env.ID, evidence.ManifestMsg{Machine: w.cfg.MachineID, BinaryPending: true, Err: "native recovery pending; retry evidence request"})
+				if e == nil {
+					w.mu.Lock()
+					select {
+					case w.capReplies <- out:
+					default:
+					}
+					w.mu.Unlock()
+				}
+			}
 		}
 		return true
 	case typeQueueState:
@@ -121,14 +133,26 @@ func (w *worker) startEvidence() {
 	ctx, interval := w.base, evidencePushInterval
 	go func() {
 		defer close(w.evDone)
-		w.ev.Run(ctx, interval)
+		if interval <= 0 {
+			interval = time.Minute
+		}
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				w.offerEvidence()
+			}
+		}
 	}()
 }
 
 // offerEvidence is the idle push on demand (at connection): it sends nothing
 // unless the agent is idle and holds segments the server has not confirmed.
 func (w *worker) offerEvidence() {
-	if w.ev == nil {
+	if w.ev == nil || !w.nativeRecoveryReady() {
 		return
 	}
 	ctx, cancel := context.WithTimeout(w.base, evidenceOfferTimeout)
@@ -136,4 +160,35 @@ func (w *worker) offerEvidence() {
 	if _, err := w.ev.PushIfIdle(ctx); err != nil {
 		w.log.Debug("evidence offer not sent", "component", "fleet-agent", "err", err)
 	}
+}
+
+// Recovery is owned by the single capture job; control dispatch only reads status.
+func (w *worker) nativeRecoveryReady() bool {
+	w.recoveryMu.Lock()
+	ready := w.recoveryReady
+	w.recoveryMu.Unlock()
+	if !ready {
+		w.mu.Lock()
+		w.scheduleCaptureLocked()
+		w.mu.Unlock()
+	}
+	return ready
+}
+func (w *worker) ensureNativeRecovery(ctx context.Context) bool {
+	w.recoveryMu.Lock()
+	ready := w.recoveryReady
+	w.recoveryMu.Unlock()
+	if ready {
+		return true
+	}
+	if w.cfg.DataDir != "" && w.cfg.MachineID != "" {
+		if err := capture.RecoverNative(ctx, capture.EvidenceMachineDir(w.cfg.DataDir, w.cfg.MachineID), w.cfg.MachineID, w.capResources, w.log); err != nil {
+			w.log.Error("evidence offers held: native recovery pending", "err", err)
+			return false
+		}
+	}
+	w.recoveryMu.Lock()
+	w.recoveryReady = true
+	w.recoveryMu.Unlock()
+	return true
 }

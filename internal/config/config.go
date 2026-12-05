@@ -312,6 +312,7 @@ type WatchdogConfig struct {
 // CaptureConfig configures evidence capture on a worker agent (T-0008). It is
 // read by internal/capture; zero fields fall back to that package's defaults.
 type CaptureConfig struct {
+	StorageConfig
 	// TrimThresholdBytes is the per-node payload trim threshold (§6.3): a
 	// payload longer than this is stored trimmed (head only). 0 -> default.
 	TrimThresholdBytes int `json:"trim_threshold_bytes,omitempty"`
@@ -333,7 +334,7 @@ type CaptureConfig struct {
 
 // IsZero reports whether no capture setting is set.
 func (c CaptureConfig) IsZero() bool {
-	return c.TrimThresholdBytes == 0 && c.SegmentMaxBytes == 0 && c.SegmentMaxAgeSeconds == 0 &&
+	return c.StorageConfig.IsZero() && c.TrimThresholdBytes == 0 && c.SegmentMaxBytes == 0 && c.SegmentMaxAgeSeconds == 0 &&
 		c.DiskWarnPercent == 0 && c.DiskPausePercent == 0 && len(c.Reflectors) == 0 && c.NFLOGGroup == 0
 }
 
@@ -412,6 +413,9 @@ func (a AgentConfig) ResolveDataDir() (string, error) {
 
 // Validate reports whether the agent configuration is usable.
 func (a AgentConfig) Validate() error {
+	if err := a.Capture.Validate(); err != nil {
+		return err
+	}
 	switch a.ConnectMode {
 	case "", ConnectModeServerDial, ConnectModeAgentDial:
 	default:
@@ -458,6 +462,12 @@ func Load(path string) (Config, error) {
 		default:
 			return Config{}, fmt.Errorf("read config %s: %w", path, err)
 		}
+	}
+	if err := cfg.Agent.Capture.Validate(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.Server.AgentCapture.Validate(); err != nil {
+		return Config{}, err
 	}
 	cfg.Server.applyEnv()
 	return cfg, nil

@@ -150,43 +150,8 @@ func (p *PacketReader) Next() (record Record, err error) {
 		p.remaining = f.count
 		p.frames++
 	}
-	if p.cursor > len(p.body)-4 {
-		return record, Truncated
-	}
-	n := uint64(le.Uint32(p.body[p.cursor:]))
-	p.cursor += 4
-	if n == 0 || n > MaxRecord || n > uint64(len(p.body)-p.cursor) {
-		return record, LimitExceeded
-	}
-	fields, e := DecodeFields(p.body[p.cursor : p.cursor+int(n)])
+	record, e := decodePacketRecord(p.body, &p.cursor, p.contexts)
 	if e != nil {
-		return record, e
-	}
-	p.cursor += int(n)
-	ref, e := uintAt(fields, 19)
-	if e != nil || ref >= uint64(len(p.contexts)) {
-		return record, Corrupt
-	}
-	contextExtensions := Fields{}
-	for k, v := range p.contexts[ref] {
-		isAttribution := false
-		for _, id := range attribution {
-			if k == id {
-				isAttribution = true
-				break
-			}
-		}
-		if isAttribution {
-			if _, ok := fields[k]; !ok {
-				fields[k] = append(Raw(nil), v...)
-			}
-		} else {
-			contextExtensions[k] = append(Raw(nil), v...)
-		}
-	}
-	delete(fields, 19)
-	record = Record{Fields: fields, Context: contextExtensions}
-	if e = ValidateRecord(record, true); e != nil {
 		return record, e
 	}
 	if e = p.currentTally.addRecord(record); e != nil {
@@ -436,4 +401,50 @@ func (p *PacketReader) compareObserved(m *MetadataReader) error {
 		}
 	}
 	return nil
+}
+
+// decodePacketRecord is shared by streaming reading and two-pass tail recovery.
+// Returned fields own their inherited context bytes; callers may mutate them.
+func decodePacketRecord(body []byte, cursor *int, contexts []Fields) (Record, error) {
+	var zero Record
+	if *cursor > len(body)-4 {
+		return zero, Truncated
+	}
+	n := uint64(le.Uint32(body[*cursor:]))
+	*cursor += 4
+	if n == 0 || n > MaxRecord || n > uint64(len(body)-*cursor) {
+		return zero, LimitExceeded
+	}
+	fields, e := DecodeFields(body[*cursor : *cursor+int(n)])
+	if e != nil {
+		return zero, e
+	}
+	*cursor += int(n)
+	ref, e := uintAt(fields, 19)
+	if e != nil || ref >= uint64(len(contexts)) {
+		return zero, Corrupt
+	}
+	contextExtensions := Fields{}
+	for k, v := range contexts[ref] {
+		isAttribution := false
+		for _, id := range attribution {
+			if k == id {
+				isAttribution = true
+				break
+			}
+		}
+		if isAttribution {
+			if _, ok := fields[k]; !ok {
+				fields[k] = append(Raw(nil), v...)
+			}
+		} else {
+			contextExtensions[k] = append(Raw(nil), v...)
+		}
+	}
+	delete(fields, 19)
+	record := Record{Fields: fields, Context: contextExtensions}
+	if e = ValidateRecord(record, true); e != nil {
+		return zero, e
+	}
+	return record, nil
 }

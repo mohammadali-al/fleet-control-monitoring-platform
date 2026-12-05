@@ -67,6 +67,7 @@ type liveSource struct {
 
 	pkts      chan capturedPacket
 	drops     atomic.Uint64
+	overruns  atomic.Uint64
 	closed    atomic.Bool
 	installed atomic.Bool // true once the nft table exists (so Close only tears down what it built)
 	wg        sync.WaitGroup
@@ -76,6 +77,9 @@ type liveSource struct {
 // newLiveSource installs the nftables rule and binds the NFLOG group. It is the
 // production sourceFactory wired into Controller.newSource.
 func newLiveSource(cgroupPath string, group int, log *slog.Logger) (packetSource, error) {
+	return newBoundedLiveSource(cgroupPath, group, captureBuffer, log)
+}
+func newBoundedLiveSource(cgroupPath string, group, queue int, log *slog.Logger) (packetSource, error) {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -102,7 +106,7 @@ func newLiveSource(cgroupPath string, group int, log *slog.Logger) (packetSource
 		table: fmt.Sprintf("fleet_capture_%d", group),
 		fd:    fd,
 		log:   log,
-		pkts:  make(chan capturedPacket, captureBuffer),
+		pkts:  make(chan capturedPacket, queue),
 	}
 	log.Debug("capture: live setup: installing nft rule", "table", s.table, "level", level, "cgroup", rel)
 	if err := s.installRule(rel, level); err != nil {
@@ -117,6 +121,7 @@ func newLiveSource(cgroupPath string, group int, log *slog.Logger) (packetSource
 }
 
 func (s *liveSource) Packets() <-chan capturedPacket { return s.pkts }
+func (s *liveSource) KernelOverruns() uint64         { return s.overruns.Load() }
 func (s *liveSource) Drops() uint64                  { return s.drops.Load() }
 
 // Close stops the reader, removes the nft rule and closes the channel. It is
@@ -302,7 +307,7 @@ func (s *liveSource) read() {
 				// SO_RCVTIMEO wakeup or interrupted syscall: re-check closed, retry.
 				continue
 			case unix.ENOBUFS:
-				s.drops.Add(1) // kernel dropped messages under burst (§6.3b)
+				s.overruns.Add(1) // notification count; number of lost packets is unknown
 				continue
 			default:
 				s.log.Error("capture: nflog recv", "err", err)
@@ -323,6 +328,9 @@ func (s *liveSource) dispatch(b []byte) {
 			return
 		}
 		body := b[unix.NLMSG_HDRLEN:mlen]
+		if mtype == unix.NLMSG_OVERRUN {
+			s.overruns.Add(1)
+		}
 		if mtype>>8 == unix.NFNL_SUBSYS_ULOG && mtype&0xff == nfulnlMsgPacket {
 			s.forward(body)
 		}

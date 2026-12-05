@@ -1,7 +1,7 @@
 ---
 id: T-0105
 title: agent-binary-evidence-writer
-state: review
+state: merged
 touches: [internal/capture/capture.go, internal/capture/capture_live.go, internal/capture/capture_other.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json, internal/evidenceformat/writer.go, internal/evidenceformat/compression.go, internal/evidenceformat/record.go, internal/evidenceformat/reader.go, internal/evidencestore/store.go]
 tests: [agent, server]
 after: [T-0104]

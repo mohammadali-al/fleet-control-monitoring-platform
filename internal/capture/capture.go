@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/config"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -52,13 +53,17 @@ type sourceFactory func(cgroupPath string, group int, log *slog.Logger) (packetS
 
 // Config configures the capture subsystem for one agent.
 type Config struct {
-	DataDir       string        // base data dir (D-0006); evidence/<machine> lives under it
-	Machine       string        // machine id, the <machine> path element
-	TrimThreshold int           // payload trim threshold (0 -> DefaultTrimThreshold)
-	Segment       SegmentConfig // segment rolling + disk guard
-	Reflectors    []string      // public-IP reflector URLs (empty -> DefaultReflectors)
-	NFLOGGroup    int           // nftables NFLOG group for the live source
-	Log           *slog.Logger
+	Storage          config.StorageConfig
+	Resources        *Resources
+	diskCheckNative  func() (DiskStatus, error)
+	diskNotifyNative func(DiskStatus)
+	DataDir          string        // base data dir (D-0006); evidence/<machine> lives under it
+	Machine          string        // machine id, the <machine> path element
+	TrimThreshold    int           // payload trim threshold (0 -> DefaultTrimThreshold)
+	Segment          SegmentConfig // segment rolling + disk guard
+	Reflectors       []string      // public-IP reflector URLs (empty -> DefaultReflectors)
+	NFLOGGroup       int           // nftables NFLOG group for the live source
+	Log              *slog.Logger
 }
 
 // Summary reports what a session capture produced.
@@ -85,15 +90,21 @@ type SessionMeta struct {
 // on a timer) and the source-IP resolver. Per session it spins up a
 // SessionCapture bound to that session's cgroup.
 type Controller struct {
+	started   atomic.Bool
 	cfg       Config
 	log       *slog.Logger
 	cache     *PublicIPCache
 	resolver  *SourceIPResolver
 	newSource sourceFactory
 
-	groupSeq  atomic.Uint32
-	startOnce sync.Once
-	stopOnce  sync.Once
+	nativeFault func(string) error
+	lifeMu      sync.Mutex
+	active      int
+	retired     bool
+	drained     chan struct{}
+	groupSeq    atomic.Uint32
+	startOnce   sync.Once
+	stopOnce    sync.Once
 
 	diskMu    sync.Mutex
 	onDisk    func(DiskStatus)
@@ -114,20 +125,39 @@ func NewController(cfg Config) (*Controller, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
+	validation := config.CaptureConfig{StorageConfig: cfg.Storage, TrimThresholdBytes: cfg.TrimThreshold, SegmentMaxBytes: cfg.Segment.MaxBytes, SegmentMaxAgeSeconds: int(cfg.Segment.MaxAge / time.Second), DiskWarnPercent: cfg.Segment.DiskWarnPercent, DiskPausePercent: cfg.Segment.DiskPausePercent, NFLOGGroup: cfg.NFLOGGroup}
+	// The internal legacy writer seam supports tiny synthetic roll thresholds;
+	// external pushed/file settings still pass their full CaptureConfig validation.
+	if !cfg.Storage.Native() {
+		validation.SegmentMaxBytes = 0
+		validation.SegmentMaxAgeSeconds = 0
+	}
+	if err := validation.Validate(); err != nil {
+		return nil, err
+	}
+	cfg.Storage = cfg.Storage.Defaults()
+	cfg.Segment.withDefaults()
+	if cfg.Resources == nil {
+		cfg.Resources = NewResources()
+		cfg.Resources.Configure(cfg.Storage)
+	}
 	cache := NewPublicIPCache(NewReflector(cfg.Reflectors), 0)
 	return &Controller{
-		cfg:       cfg,
-		log:       cfg.Log,
-		cache:     cache,
-		resolver:  NewSourceIPResolver(cache),
-		newSource: newLiveSource,
+		cfg:      cfg,
+		log:      cfg.Log,
+		cache:    cache,
+		resolver: NewSourceIPResolver(cache),
+		newSource: func(path string, group int, log *slog.Logger) (packetSource, error) {
+			return newBoundedLiveSource(path, group, cfg.Storage.PacketQueuePackets, log)
+		},
+		drained:   make(chan struct{}),
 		diskCheck: CheckDisk,
 	}, nil
 }
 
 // Start begins the public-IP refresh loop (boot + every 15 min + on demand).
 func (c *Controller) Start(ctx context.Context) {
-	c.startOnce.Do(func() { c.cache.Start(ctx) })
+	c.startOnce.Do(func() { c.cache.Start(ctx); c.started.Store(true) })
 }
 
 // RefreshPublicIP forces an immediate reflector refresh (the panel's manual
@@ -136,7 +166,12 @@ func (c *Controller) RefreshPublicIP() { c.cache.TriggerRefresh() }
 
 // Close stops the refresh loop. Active session captures must be stopped first.
 func (c *Controller) Close() {
-	c.stopOnce.Do(func() { c.cache.Stop() })
+	c.stopOnce.Do(func() {
+		c.startOnce.Do(func() {})
+		if c.started.Load() {
+			c.cache.Stop()
+		}
+	})
 }
 
 // PublicIP returns the latest cached reflector public-IP result.
@@ -210,18 +245,29 @@ func (c *Controller) Capture(sessionID, cgroupPath string) (*SessionCapture, err
 // CaptureWithMeta starts capturing a session's outbound traffic bound to its
 // cgroup with command metadata retained in its durable session manifest.
 func (c *Controller) CaptureWithMeta(sessionID, cgroupPath string, meta SessionMeta) (*SessionCapture, error) {
+	if c.cfg.Storage.Native() {
+		return c.captureNative(sessionID, cgroupPath, meta)
+	}
 	sw, err := NewSegmentWriter(c.machineDir(), c.cfg.Machine, c.cfg.Segment, c.log)
 	if err != nil {
 		return nil, err
 	}
 	sw.sessionID = sessionID
 	sw.SetOnDiskState(c.notifyDisk)
-	src, err := c.newSource(cgroupPath, c.nextGroup(), c.log)
+	group, release, err := c.admit()
 	if err != nil {
+		_ = sw.Close()
+		return nil, err
+	}
+	src, err := c.newSource(cgroupPath, group, c.log)
+	if err != nil {
+		release()
 		_ = sw.Close()
 		return nil, fmt.Errorf("capture: start source for %s: %w", sessionID, err)
 	}
-	return c.startSessionWithMeta(sessionID, sw, src, meta), nil
+	sc := c.startSessionWithMeta(sessionID, sw, src, meta)
+	sc.release = release
+	return sc, nil
 }
 
 // nextGroup allocates a distinct NFLOG group for a session.
@@ -275,6 +321,8 @@ type SessionCapture struct {
 	SessionID string
 	Meta      SessionMeta
 
+	native   *nativeSession
+	release  func()
 	sw       *SegmentWriter
 	src      packetSource
 	resolver *SourceIPResolver
@@ -304,7 +352,13 @@ func (sc *SessionCapture) run() {
 	for {
 		select {
 		case <-t.C:
-			_ = sc.sw.RollIfStale()
+			if sc.native != nil {
+				if err := sc.native.stale(); err != nil {
+					sc.log.Error("capture: native roll", "err", err)
+				}
+			} else {
+				_ = sc.sw.RollIfStale()
+			}
 			sc.reconcileDrops()
 		case p, ok := <-pkts:
 			if !ok {
@@ -328,7 +382,13 @@ func (sc *SessionCapture) handle(p capturedPacket) {
 	rec.RunID = sc.Meta.RunID
 	rec.ItemID = sc.Meta.ItemID
 	rec.Replica = sc.Meta.Replica
-	switch err := sc.sw.Write(rec); {
+	var writeErr error
+	if sc.native != nil {
+		writeErr = sc.nativeWrite(rec)
+	} else {
+		writeErr = sc.sw.Write(rec)
+	}
+	switch err := writeErr; {
 	case err == nil:
 		sc.records.Add(1)
 	case errors.Is(err, ErrDiskPaused):
@@ -341,9 +401,16 @@ func (sc *SessionCapture) handle(p capturedPacket) {
 // reconcileDrops folds the source's cumulative drop count into the current
 // segment's accounting as a delta.
 func (sc *SessionCapture) reconcileDrops() {
+	if s, ok := sc.src.(interface{ KernelOverruns() uint64 }); ok && sc.native != nil {
+		sc.native.loss.Kernel = s.KernelOverruns()
+	}
 	total := sc.src.Drops()
 	if total > sc.lastDrops {
-		sc.sw.AddDropped(total - sc.lastDrops)
+		if sc.native != nil {
+			sc.native.loss.Queue += total - sc.lastDrops
+		} else {
+			sc.sw.AddDropped(total - sc.lastDrops)
+		}
 		sc.lastDrops = total
 	}
 }
@@ -353,9 +420,20 @@ func (sc *SessionCapture) reconcileDrops() {
 // last segment, and returns a Summary.
 func (sc *SessionCapture) Stop() (Summary, error) {
 	sc.stopOnce.Do(func() {
+		if sc.release != nil {
+			defer sc.release()
+		}
 		sc.stopErr = sc.src.Close()
 		<-sc.done
 		sc.reconcileDrops()
+		if sc.native != nil {
+			if sc.stopErr != nil {
+				sc.native.loss.Unknown = true
+			}
+			sc.stopErr = errors.Join(sc.stopErr, sc.native.finish(time.Now()))
+			sc.stopSum = Summary{Records: int(sc.records.Load()), Dropped: sc.lastDrops, Segments: len(sc.native.refs)}
+			return
+		}
 		if err := sc.sw.Close(); err != nil {
 			sc.stopErr = errors.Join(sc.stopErr, err)
 			return // do not seal an incomplete segment list

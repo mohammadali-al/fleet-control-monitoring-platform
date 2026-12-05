@@ -11,7 +11,16 @@ import (
 
 // Only encoder APIs from klauspost are allowed. Decoding uses the licensed stdlib copy.
 func newEncoder() (*zstd.Encoder, error) {
-	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(1)), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(MaxDecoded), zstd.WithEncoderCRC(true), zstd.WithSingleSegment(true))
+	return newEncoderLevel(1)
+}
+func newEncoderLevel(level int) (*zstd.Encoder, error) {
+	if level == 0 {
+		level = 1
+	}
+	if level < 1 || level > 3 {
+		return nil, LimitExceeded
+	}
+	return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(MaxDecoded), zstd.WithEncoderCRC(true), zstd.WithSingleSegment(true))
 }
 
 // GuardZstd validates exact one-frame framing before the entropy decoder allocates.

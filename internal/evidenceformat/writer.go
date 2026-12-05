@@ -10,8 +10,9 @@ import (
 )
 
 type WriterOptions struct {
-	Limits Limits
-	Legacy bool
+	Limits           Limits
+	Legacy           bool
+	CompressionLevel int
 }
 type Writer struct {
 	ctx                                                 context.Context
@@ -47,7 +48,7 @@ func NewWriter(ctx context.Context, dst io.Writer, h Header, o WriterOptions, sc
 	if ctx == nil || dst == nil || scratch == nil {
 		return nil, Corrupt
 	}
-	z, e := newEncoder()
+	z, e := newEncoderLevel(o.CompressionLevel)
 	if e != nil {
 		return nil, e
 	}
