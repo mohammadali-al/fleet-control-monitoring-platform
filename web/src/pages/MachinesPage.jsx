@@ -1263,6 +1263,12 @@ export function MachinesPage() {
   const [credStatus, setCredStatus] = useState(null);
   const credDialogRef = useRef(null);
 
+  // Delete-decommissioned dialog (permanently removes the registry record)
+  const [deleteId, setDeleteId] = useState(null); // machine id being confirmed
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteStatus, setDeleteStatus] = useState(null);
+  const deleteDialogRef = useRef(null);
+
   // Token-enrolled Stop / Detach dialog
   const [enrollAct, setEnrollAct] = useState(null); // { kind: 'stop'|'detach', machine: string }
   const [enrollActBusy, setEnrollActBusy] = useState(false);
@@ -1423,6 +1429,13 @@ export function MachinesPage() {
     if (credAction && !dlg.open) dlg.showModal();
     if (!credAction && dlg.open) dlg.close();
   }, [credAction]);
+
+  useEffect(() => {
+    const dlg = deleteDialogRef.current;
+    if (!dlg) return;
+    if (deleteId && !dlg.open) dlg.showModal();
+    if (!deleteId && dlg.open) dlg.close();
+  }, [deleteId]);
 
   useEffect(() => {
     const dlg = enrollActDialogRef.current;
@@ -1783,6 +1796,29 @@ export function MachinesPage() {
         : `${credAction.machine} was re-provisioned.`;
     setCredAction(null);
     pushToast(doneMsg);
+    refresh();
+  }
+
+  function openDeleteDialog(machine) {
+    setOpenMenu(null);
+    setDeleteStatus(null);
+    setDeleteId(machine);
+  }
+
+  async function handleDeleteSubmit(e) {
+    e.preventDefault();
+    if (!deleteId) return;
+    const id = deleteId;
+    setDeleteBusy(true);
+    setDeleteStatus({ kind: 'info', msg: 'Working...' });
+    const r = await api('POST', `/api/machines/${encodeURIComponent(id)}/delete`, {});
+    setDeleteBusy(false);
+    if (!r.ok) {
+      setDeleteStatus({ kind: 'danger', msg: r.data.error || `Failed (${r.status})` });
+      return;
+    }
+    setDeleteId(null);
+    pushToast(`${id} was deleted from the registry.`);
     refresh();
   }
 
@@ -2661,6 +2697,17 @@ export function MachinesPage() {
               Remove
             </button>
           )}
+          {activeMenuMachine.removed && activeMenuMachine.state !== 'online' && (
+            <button
+              className="menu__item menu__item--danger"
+              role="menuitem"
+              type="button"
+              data-delete-btn={activeMenuMachine.id}
+              onClick={() => openDeleteDialog(activeMenuMachine.id)}
+            >
+              Delete
+            </button>
+          )}
         </div>
       )}
 
@@ -2862,6 +2909,36 @@ export function MachinesPage() {
               }
             >
               Reboot host
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* Delete a decommissioned machine (permanent) */}
+      <dialog
+        ref={deleteDialogRef}
+        className="dialog"
+        id="dlg-delete"
+        aria-labelledby="dlg-delete-title"
+        onClose={() => setDeleteId(null)}
+      >
+        <form id="delete-form" onSubmit={handleDeleteSubmit}>
+          <div className="dialog__head">
+            <h2 id="dlg-delete-title">{deleteId ? `Delete ${deleteId}` : 'Delete machine'}</h2>
+            <p>
+              This permanently removes the decommissioned machine&apos;s record from the registry. It cannot be undone.
+              Evidence already archived for this machine is not affected.
+            </p>
+          </div>
+          <div className="dialog__body">
+            <StatusAlert status={deleteStatus} />
+          </div>
+          <div className="dialog__foot">
+            <button className="btn" type="button" onClick={() => setDeleteId(null)}>
+              Cancel
+            </button>
+            <button className="btn btn--danger" type="submit" disabled={deleteBusy}>
+              Delete permanently
             </button>
           </div>
         </form>

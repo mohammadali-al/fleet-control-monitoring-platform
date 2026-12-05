@@ -53,7 +53,10 @@ var (
 	ErrOffline     = errors.New("fleet: machine is not online")
 	ErrUnknown     = errors.New("fleet: unknown machine or session")
 	ErrBadRequest  = errors.New("fleet: bad request")
-	ErrForbidden   = errors.New("fleet: session belongs to another operator or machine")
+	// ErrNotDeletable is returned by Delete for a machine that is not an
+	// offline, already-decommissioned record (the panel maps it to 409).
+	ErrNotDeletable = errors.New("fleet: machine cannot be deleted")
+	ErrForbidden    = errors.New("fleet: session belongs to another operator or machine")
 )
 
 // ConfirmRequiredError is returned by Submit when the command matches the
@@ -1081,6 +1084,41 @@ func (m *Manager) Remove(ctx context.Context, id string, creds Credentials, skip
 		return err
 	}
 	m.publishMachine(id)
+	return nil
+}
+
+// Delete permanently removes the registry record of a machine that is already
+// decommissioned (Removed) and offline, and persists the registry so
+// machines.json loses it. A machine that is still active must be decommissioned
+// with Remove first (ErrNotDeletable); an absent one is ErrUnknown, so a second
+// Delete of the same id is a 404.
+//
+// Deleting is safe: certificate revocation here is not a TLS CRL. The manager
+// refuses an unknown machine exactly as it refuses a removed one (wanted()
+// builds no link for a not-Provisioned or Removed machine, and target() answers
+// ErrUnknown for !ok || Removed), and enroll's Revoked() is not wired into the
+// listener, which is plain mTLS to the CA. An absent record therefore cannot
+// reconnect or be targeted, which is the same position a removed one is in. The
+// machine's archived evidence is not touched.
+func (m *Manager) Delete(_ context.Context, id string) error {
+	mc, ok := m.cfg.Registry.Get(id)
+	if !ok {
+		return ErrUnknown
+	}
+	if !mc.Removed {
+		return fmt.Errorf("%w: machine %q is not decommissioned; remove (decommission) it first", ErrNotDeletable, id)
+	}
+	if mc.Online {
+		return fmt.Errorf("%w: machine %q is online", ErrNotDeletable, id)
+	}
+	if err := m.cfg.Registry.Remove(id); err != nil {
+		if errors.Is(err, registry.ErrNotFound) {
+			return ErrUnknown
+		}
+		return err
+	}
+	m.reconcile() // drops any in-memory node/link for the id (none is expected)
+	m.persistRegistry()
 	return nil
 }
 
