@@ -417,7 +417,9 @@
     var histFilter = $('[data-history-filter]');
     var liveChip = $('[data-live-chip]');
     var liveCmd = $('[data-live-command]');
-    var runs = {}; // session id -> {el, out, decoders, machine, command, state}
+    var runs = {}; // session id -> {el, out, decoders, machine, command, state, shot}
+    var swept = {}; // sessions whose finished cards were swept by a later submit; never re-added
+    var shotSeq = 0;
     var lastHistory = [];
 
     /* -- target list -- */
@@ -491,13 +493,13 @@
       }
       r.state = c.state;
     }
-    function ensureCard(session, machine, command) {
+    function ensureCard(session, machine, command, shot) {
       if (runs[session]) return runs[session];
       var node = tpl.content.firstElementChild.cloneNode(true);
       $('[data-run-machine]', node).textContent = machine;
       node.setAttribute('data-session', session);
       $('[data-run-out]', node).setAttribute('aria-label', 'Output of ' + machine);
-      var r = { el: node, out: $('.term-ph__body', node), machine: machine, command: command, session: session, dec: {}, state: '' };
+      var r = { el: node, out: $('.term-ph__body', node), machine: machine, command: command, session: session, dec: {}, state: '', shot: shot || ('solo:' + session) };
       $('[data-run-cancel]', node).addEventListener('click', function () {
         api('POST', '/api/commands/' + encodeURIComponent(session) + '/cancel', {}).then(function (res) {
           if (!res.ok) toast(res.data.error || 'Could not cancel.');
@@ -507,6 +509,25 @@
       runsBox.insertBefore(node, runsBox.firstChild);
       runsEmpty.hidden = true;
       return r;
+    }
+    // Finished cards stay on the page; only the next submit sweeps them, finished shots only.
+    // A shot (several agents, one submit) is kept or swept as a unit; queued/running shots stay.
+    function sweepFinished() {
+      var byShot = {};
+      Object.keys(runs).forEach(function (sid) {
+        var r = runs[sid];
+        var g = byShot[r.shot] || (byShot[r.shot] = { all: true, ids: [] });
+        g.ids.push(sid);
+        if (r.state !== 'finished') g.all = false;
+      });
+      Object.keys(byShot).forEach(function (k) {
+        if (!byShot[k].all) return;
+        byShot[k].ids.forEach(function (sid) {
+          runs[sid].el.remove();
+          delete runs[sid];
+          swept[sid] = true;
+        });
+      });
     }
     function appendOutput(r, stream, bytes) {
       var dec = r.dec[stream] || (r.dec[stream] = new TextDecoder('utf-8'));
@@ -587,7 +608,7 @@
         // Keep cards in step (queue positions, state) and restore cards for sessions started elsewhere.
         lastHistory.slice().reverse().forEach(function (c) {
           var known = runs[c.session];
-          if (!known && c.state === 'finished') return;
+          if (!known && (c.state === 'finished' || swept[c.session])) return;
           var r = known || ensureCard(c.session, c.machine, c.command);
           if (!known) loadOutput(r);
           setCard(r, c);
@@ -607,7 +628,7 @@
         return;
       }
       if (m.type === 'command' && m.mode === 'oneshot') {
-        if (m.event === 'queued' && !runs[m.session]) loadOutput(ensureCard(m.session, m.on, m.command));
+        if (m.event === 'queued' && !runs[m.session] && !swept[m.session]) loadOutput(ensureCard(m.session, m.on, m.command));
         if (runs[m.session] && m.event === 'running') setCard(runs[m.session], { state: 'running', started_at: m.started_at });
         if (runs[m.session] && m.event === 'exited') setCard(runs[m.session], { state: 'finished', exit: m.exit });
         refreshHistorySoon();
@@ -645,9 +666,12 @@
         }
         if (!r.ok && !r.data.results) { setStatus(form, 'danger', r.data.error || ('Failed (' + r.status + ')')); return; }
         var errors = [];
-        (r.data.results || []).forEach(function (res) {
+        var results = r.data.results || [];
+        var shot = 'client-shot-' + (++shotSeq);
+        if (results.some(function (res) { return !res.error; })) sweepFinished();
+        results.forEach(function (res) {
           if (res.error) { errors.push(res.machine + ': ' + res.error); return; }
-          var card = ensureCard(res.session, res.machine, cmd);
+          var card = ensureCard(res.session, res.machine, cmd, shot);
           setCard(card, { state: 'queued' });
         });
         setStatus(form, errors.length ? 'danger' : 'info', errors.join(' | '));

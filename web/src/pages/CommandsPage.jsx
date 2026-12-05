@@ -331,6 +331,8 @@ export function CommandsPage() {
   const nextSegIdRef = useRef(1);
   const knownSessionsRef = useRef(new Set());
   const sessionShotMapRef = useRef(new Map());
+  // Sessions whose finished cards were swept by a later submit; never re-added from history/ws replays.
+  const sweptSessionsRef = useRef(new Set());
   const nextShotSeqRef = useRef(1);
   const historyDebounceRef = useRef(0);
   const machinesDebounceRef = useRef(0);
@@ -368,15 +370,13 @@ export function CommandsPage() {
       }
     }
 
-    const finishedInHistory = new Set(list.filter((c) => c.state === 'finished').map((c) => c.session));
-
     setRuns((prev) => {
       const bySession = new Map(prev.map((r) => [r.session, r]));
       const next = [...prev];
 
       for (const c of list.slice().reverse()) {
         const existing = bySession.get(c.session);
-        if (!existing && c.state === 'finished') continue;
+        if (!existing && (c.state === 'finished' || sweptSessionsRef.current.has(c.session))) continue;
         if (existing) {
           const updated = {
             ...existing,
@@ -408,17 +408,8 @@ export function CommandsPage() {
         }
       }
 
-      // Prune finished shots whose sessions are all confirmed finished in history.
-      const shots = groupSessionsIntoShots(next, sessionShotMapRef.current);
-      const keep = new Set();
-      for (const shot of shots) {
-        const confirmedFinished =
-          shot.isFinished && shot.sessions.every((s) => finishedInHistory.has(s.session));
-        if (!confirmedFinished) {
-          for (const s of shot.sessions) keep.add(s.session);
-        }
-      }
-      return next.filter((r) => keep.has(r.session));
+      // Finished cards stay in the Live Runs panel; they are swept only on the next submit.
+      return next;
     });
 
     sessionsToLoad.forEach((sid) => {
@@ -611,9 +602,19 @@ export function CommandsPage() {
       });
       setShotMapVersion((v) => v + 1);
       setRuns((prev) => {
-        const known = new Set(prev.map((x) => x.session));
+        // Sweep only finished/terminated shots (kept/swept as a unit); queued/running shots stay.
+        const swept = new Set();
+        for (const shot of groupSessionsIntoShots(prev, sessionShotMapRef.current)) {
+          if (!shot.isFinished) continue;
+          for (const s of shot.sessions) {
+            swept.add(s.session);
+            sweptSessionsRef.current.add(s.session);
+          }
+        }
+        const kept = prev.filter((x) => !swept.has(x.session));
+        const known = new Set(kept.map((x) => x.session));
         const additions = newCards.filter((c) => !known.has(c.session)).reverse();
-        return [...additions, ...prev];
+        return [...additions, ...kept];
       });
     }
     setFormStatus(errors.length ? { kind: 'danger', msg: errors.join(' | ') } : null);
@@ -713,10 +714,12 @@ export function CommandsPage() {
     [workers, selectedIds]
   );
 
+  // Every shot in `runs`: active ones plus finished ones kept until the next submit sweeps them.
   const liveShots = useMemo(
-    () => groupSessionsIntoShots(runs, sessionShotMapRef.current).filter((s) => s.isActive),
+    () => groupSessionsIntoShots(runs, sessionShotMapRef.current),
     [runs, shotMapVersion]
   );
+  const liveActiveCount = useMemo(() => liveShots.filter((s) => s.isActive).length, [liveShots]);
   const liveRunningCount = useMemo(
     () => liveShots.reduce((acc, s) => acc + s.counts.running, 0),
     [liveShots]
@@ -929,36 +932,39 @@ export function CommandsPage() {
           </form>
         </section>
 
-        {/* Live runs (active shots only) */}
+        {/* Live runs (active shots, plus finished shots kept until the next submit) */}
         <section className="card col-8" aria-labelledby="live-title">
           <div className="card__head">
             <div>
               <h2 id="live-title">Live runs</h2>
               <p className="mono" data-live-command>
-                {liveShots.length > 0
-                  ? `${liveShots.length} active shot${liveShots.length === 1 ? '' : 's'}`
-                  : 'Nothing running'}
+                {liveShots.length === 0
+                  ? 'Nothing running'
+                  : liveActiveCount > 0
+                    ? `${liveActiveCount} active shot${liveActiveCount === 1 ? '' : 's'}`
+                    : `${liveShots.length} finished shot${liveShots.length === 1 ? '' : 's'}`}
               </p>
             </div>
             <span
-              className={`chip chip--${liveShots.length ? 'accent chip--live' : 'outline'}`}
+              className={`chip chip--${liveActiveCount ? 'accent chip--live' : 'outline'}`}
               data-live-chip
             >
-              {liveShots.length
+              {liveActiveCount
                 ? `${liveRunningCount} running, ${liveQueuedCount} queued`
                 : 'Idle'}
             </span>
           </div>
           <div className="card__body stack">
             {liveShots.length > 0 ? (
-              <div className="shot-list" id="runs" aria-label="Active command shots" aria-live="off">
+              <div className="shot-list" id="runs" aria-label="Command shots" aria-live="off">
                 {liveShots.map((shot) => {
                   const isTerminating = terminatingShots.has(shot.key);
                   const queuedOnly = shot.counts.running === 0 && shot.counts.queued > 0;
+                  const done = !shot.isActive;
                   return (
                     <section
                       key={shot.key}
-                      className={`shot${queuedOnly ? ' shot--queued' : ''}`}
+                      className={`shot${queuedOnly ? ' shot--queued' : ''}${done ? ' shot--finished' : ''}`}
                       data-shot={shot.key}
                     >
                       <div className="shot__head">
@@ -973,19 +979,21 @@ export function CommandsPage() {
                           </div>
                         </div>
                         <div className="shot__actions">
-                          <span className={`chip chip--${queuedOnly ? 'warn' : 'accent chip--live'}`}>
+                          <span className={`chip chip--${done ? 'outline' : queuedOnly ? 'warn' : 'accent chip--live'}`}>
                             {summarizeShotStateCounts(shot.counts)}
                           </span>
-                          <button
-                            className="btn btn--sm btn--danger"
-                            type="button"
-                            data-shot-terminate
-                            disabled={isTerminating}
-                            onClick={() => handleTerminateShot(shot)}
-                          >
-                            <svg className="icon icon--sm" aria-hidden="true"><use href="#i-stop" /></svg>
-                            {isTerminating ? 'Terminating...' : 'Terminate all'}
-                          </button>
+                          {!done ? (
+                            <button
+                              className="btn btn--sm btn--danger"
+                              type="button"
+                              data-shot-terminate
+                              disabled={isTerminating}
+                              onClick={() => handleTerminateShot(shot)}
+                            >
+                              <svg className="icon icon--sm" aria-hidden="true"><use href="#i-stop" /></svg>
+                              {isTerminating ? 'Terminating...' : 'Terminate all'}
+                            </button>
+                          ) : null}
                         </div>
                       </div>
                       <div className="shot__runs runs">
@@ -999,7 +1007,7 @@ export function CommandsPage() {
               </div>
             ) : (
               <p className="empty" id="runs-empty">
-                Submitted commands appear here, grouped by shot with one card per worker agent, and leave once finished.
+                Submitted commands appear here, grouped by shot with one card per worker agent. Finished cards stay, with their output, until you submit the next command.
               </p>
             )}
           </div>
