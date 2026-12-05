@@ -2,7 +2,7 @@
 id: T-0105
 title: agent-binary-evidence-writer
 state: running
-touches: [internal/capture/capture.go, internal/capture/capture_live.go, internal/capture/capture_other.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json, internal/evidenceformat/writer.go, internal/evidenceformat/compression.go, internal/evidenceformat/record.go]
+touches: [internal/capture/capture.go, internal/capture/capture_live.go, internal/capture/capture_other.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json, internal/evidenceformat/writer.go, internal/evidenceformat/compression.go, internal/evidenceformat/record.go, internal/evidenceformat/reader.go]
 tests: [agent, server]
 after: [T-0104]
 shares: {}
@@ -94,5 +94,10 @@ out of normal startup; journal/tail recovery is the explicit limited exception.
 the field must be present, but explicit null represents a legitimately unresolved source-IP
 attribution. Packet endpoints remain required nonnull valid IPs; do not fabricate an address
 or switch packets into legacy mode. Add a mapping/validation regression for known versus null.
+`reader.go` scope permits factoring the existing guarded block/record parser for bounded tail
+recovery. Do not retain all expanded records in a block: dictionary expansion can exceed the
+governed memory reservation. Validate a bounded raw block before emitting its records; a corrupt
+last record must not leak an accepted prefix of that block. Recovery reader and output writer
+scratch use one aggregate reservation. Keep ordinary decoding strict and golden bytes unchanged.
 Read `preflight-audit.md` for source-buffer scope, configuration retry semantics, shared
 capture-generation resource limits and durable session-start recovery requirements.
