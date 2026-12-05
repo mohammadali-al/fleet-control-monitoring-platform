@@ -27,10 +27,14 @@ const UnattributedSession = "_unattributed"
 
 // ---- wire payloads (carried in channel envelopes) ----
 
-// ManifestMsg is the payload of ev-manifest: the agent's finalized segments.
+// ManifestMsg is the payload of ev-manifest: finalized segments and durable
+// session metadata. Old peers omit or ignore Sessions. Err reports an offer
+// which could not be built completely; it must never be treated as an empty one.
 type ManifestMsg struct {
-	Machine  string                 `json:"machine"`
-	Segments []capture.SegmentEntry `json:"segments"`
+	Machine  string                    `json:"machine"`
+	Segments []capture.SegmentEntry    `json:"segments"`
+	Sessions []capture.SessionManifest `json:"sessions,omitempty"`
+	Err      string                    `json:"error,omitempty"`
 }
 
 // RangeMsg is the payload of ev-range: send File from Offset to the end. SHA256

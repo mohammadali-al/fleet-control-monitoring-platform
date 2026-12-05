@@ -112,6 +112,7 @@ func (a *Agent) Handle(ctx context.Context, env channel.Envelope) bool {
 	case channel.TypeEvManifestReq:
 		if err := a.sendManifest(ctx, env.ID, a.allEntries); err != nil {
 			a.log.Warn("evidence: manifest reply failed", "err", err)
+			_ = send(ctx, a.cfg.Sender, channel.TypeEvManifest, env.ID, ManifestMsg{Machine: a.cfg.Machine, Err: err.Error()})
 		}
 	case channel.TypeEvRange:
 		var r RangeMsg
@@ -187,7 +188,22 @@ func (a *Agent) sendManifest(ctx context.Context, id string, entries func() ([]c
 	if err != nil {
 		return err
 	}
-	return send(ctx, a.cfg.Sender, channel.TypeEvManifest, id, ManifestMsg{Machine: a.cfg.Machine, Segments: segs})
+	sessions, err := a.sessionManifests()
+	if err != nil {
+		return err
+	}
+	return sendManifest(ctx, a.cfg.Sender, id, ManifestMsg{Machine: a.cfg.Machine, Segments: segs, Sessions: sessions})
+}
+
+func sendManifest(ctx context.Context, sender Sender, id string, msg ManifestMsg) error {
+	env, err := channel.NewEnvelope(channel.TypeEvManifest, id, msg)
+	if err != nil {
+		return err
+	}
+	if _, err := decodeManifest(env.Payload); err != nil {
+		return err
+	}
+	return sender.Send(ctx, env)
 }
 
 // PushIfIdle is the idle push: when the agent is idle and holds segments the
@@ -203,7 +219,8 @@ func (a *Agent) PushIfIdle(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	id := fmt.Sprintf("push-%d", a.pushSeq.Add(1))
-	err = send(ctx, a.cfg.Sender, channel.TypeEvManifest, id, ManifestMsg{Machine: a.cfg.Machine, Segments: pending})
+	// Independent metadata offers/acknowledgments are deferred to T-0104.
+	err = sendManifest(ctx, a.cfg.Sender, id, ManifestMsg{Machine: a.cfg.Machine, Segments: pending})
 	return err == nil, err
 }
 
@@ -394,13 +411,13 @@ func (s *Syncer) Handle(ctx context.Context, env channel.Envelope) bool {
 	}
 	if env.Type == channel.TypeEvManifest {
 		// No request is waiting for it: an idle-push offer.
-		var msg ManifestMsg
-		if err := json.Unmarshal(env.Payload, &msg); err != nil || msg.Machine != s.cfg.Machine {
+		msg, err := decodeManifest(env.Payload)
+		if err != nil || msg.Machine != s.cfg.Machine {
 			s.log.Warn("evidence: ignoring push offer", "machine", s.cfg.Machine, "claimed", msg.Machine, "err", err)
 			return true
 		}
 		go func() {
-			res, err := s.syncFrom(ctx, msg.Segments)
+			res, err := s.syncFrom(ctx, msg.Segments, msg.Sessions)
 			if s.cfg.OnPush != nil {
 				s.cfg.OnPush(res, err)
 			}
@@ -423,21 +440,43 @@ func (s *Syncer) Pull(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("evidence: await manifest: %w", err)
 	}
-	var msg ManifestMsg
-	if err := json.Unmarshal(env.Payload, &msg); err != nil {
+	if env.Type != channel.TypeEvManifest {
+		return Result{}, errors.New("evidence: expected manifest reply")
+	}
+	msg, err := decodeManifest(env.Payload)
+	if err != nil {
 		return Result{}, fmt.Errorf("evidence: bad manifest: %w", err)
 	}
 	if msg.Machine != s.cfg.Machine {
 		return Result{}, fmt.Errorf("evidence: manifest is for %q, expected %q", msg.Machine, s.cfg.Machine)
 	}
-	return s.syncFrom(ctx, msg.Segments)
+	return s.syncFrom(ctx, msg.Segments, msg.Sessions)
 }
 
 // syncFrom is the single diff-and-fetch routine behind both pull and push.
-func (s *Syncer) syncFrom(ctx context.Context, remote []capture.SegmentEntry) (Result, error) {
+func (s *Syncer) syncFrom(ctx context.Context, remote []capture.SegmentEntry, sessions []capture.SessionManifest) (Result, error) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 	var res Result
+	for _, m := range sessions {
+		if err := s.cfg.Archive.StoreSessionManifest(s.cfg.Machine, m); err != nil {
+			s.log.Warn("evidence: session metadata rejected", "machine", s.cfg.Machine, "session", m.SessionID, "err", err)
+			return res, err
+		}
+	}
+	// Run even after interrupted segment transfer: metadata is durable, but a
+	// partial archive must never be reported as a verified session.
+	defer func() {
+		for _, m := range sessions {
+			if err := s.cfg.Archive.ReconcileSession(s.cfg.Machine, m.SessionID); err != nil {
+				status := "mismatch"
+				if errors.Is(err, ErrSessionIncomplete) {
+					status = "incomplete"
+				}
+				s.log.Warn("evidence: session reconciliation", "machine", s.cfg.Machine, "session", m.SessionID, "status", status, "err", err)
+			}
+		}
+	}()
 	need, err := s.cfg.Archive.Need(s.cfg.Machine, remote)
 	if err != nil {
 		return res, err

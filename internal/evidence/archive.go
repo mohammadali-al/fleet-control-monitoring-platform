@@ -72,6 +72,7 @@ type Archive struct {
 	mu        sync.Mutex
 	manifests map[string]*ArchiveManifest
 	state     DiskState
+	sessionMu sync.Mutex // serializes immutable metadata check-and-store
 }
 
 // OpenArchive creates (if needed) DataDir/archive and returns the archive.
