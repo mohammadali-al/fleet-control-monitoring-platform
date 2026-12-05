@@ -9,4 +9,4 @@
 - Rebuilt web/assets/dist/app.js via web/build.sh (645.4kb; app.css unchanged); removed the web/node_modules the build installed.
 - Validation: `go build ./...` pass; `scripts/test.sh server` pass (no bundle-embed string needed updating). No check-app/headless harness exists, so no UI check ran.
 
-<!-- wf: commits=a66a277 left=- tests=server:pass blocked=no -->
+<!-- wf: commits=e079a55 left=- tests=server:pass blocked=no -->
