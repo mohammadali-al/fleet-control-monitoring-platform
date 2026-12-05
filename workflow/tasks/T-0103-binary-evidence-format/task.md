@@ -1,7 +1,7 @@
 ---
 id: T-0103
 title: binary-evidence-format
-state: review
+state: merged
 touches: [go.mod, go.sum]
 tests: [agent, server]
 after: [T-0100]
