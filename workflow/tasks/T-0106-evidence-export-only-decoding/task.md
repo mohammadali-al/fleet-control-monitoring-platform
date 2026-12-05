@@ -1,7 +1,7 @@
 ---
 id: T-0106
 title: evidence-export-only-decoding
-state: ready
+state: merged
 touches: [internal/evidence/export.go, internal/evidence/archive.go, internal/panel/evidence.go, internal/panel/report.go, internal/panel/monitor.go, internal/report/report.go, internal/report/html.go, internal/report/template.gohtml, internal/fleet/observe.go, web/src/pages/EvidencePage.jsx, web/src/pages/MonitorPage.jsx, web/src/hooks/useMonitor.js, web/pages/evidence.html, web/assets/js/live.js, web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server, agent]
 after: [T-0105]
