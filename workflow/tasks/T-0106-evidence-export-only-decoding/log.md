@@ -89,3 +89,49 @@ background process or temp dir remains (export scratch is removed on return;
 tag/release, deployment, production activation or real-data access occurred.
 
 <!-- wf: commits=8c05251348519aa1cbd0da3dd43852e70ac27e24 left=- tests=server:pass,agent:pass blocked=no -->
+
+## 2026-12-05 - phase-2 frontend (step 7), after supervisor sample approval
+
+Supervisor approved the existing metadata-only sample and authorized phase-2.
+Implemented the approved Evidence/Monitor UI behaviour, still only in the
+worktree on `task/T-0106`. Commit `dc720220b2611c49e77525455ff354eaf3ef4465`.
+
+### Delivered behavior (frontend)
+
+- Routing note: `/evidence` and `/monitor` fall through to the SPA catch-all, so
+  the active pages are the React SPA (`EvidencePage.jsx`, `MonitorPage.jsx`);
+  `/evidence.html` still serves the legacy `live.js`/`evidence.html`. Both the SPA
+  and the legacy path were updated so neither decodes packets.
+- Evidence: opening a session no longer requests `/records` or renders a packet
+  table. It shows session metadata (command, captured packets, capture
+  completeness) and an explicit export-required notice plus an "Export this
+  session" action that preselects the session on the Export tab. Normal
+  navigation/polling (`/sessions`, `/sync`, `/manifest`, events) issues no
+  `/records` request - verified the rebuilt bundle contains no `/records`.
+  Session packets/dropped and manifest records render only when their `*_known`
+  flag is true, else "Unavailable"/"Unknown"; a legacy session shows a convert
+  hint. Manual pull, sync status and machine/session/kind filters are unchanged.
+- Monitor: `useMonitor.js` carries `commands[].packets` (nullable) and
+  `interval_packets` (null elements) through unchanged and adds `packetsKnown`
+  per interval. `MonitorPage.jsx` overlay no longer coerces missing counts to
+  zero: an interval/command whose bin is unknown reads "unavailable"; the
+  legacy `live.js` marker wording was made honest too. The chart encoding and
+  all other Monitor interactions are unchanged.
+- Rebuilt `web/assets/dist/app.js` with `web/build.sh` (esbuild). `app.css` is
+  byte-unchanged - no CSS source edits were needed (existing `.faint`,
+  `.alert--warn`, `.chip--warn` classes cover the new markup), so
+  `web/assets/css/components.css` was not modified.
+
+### Self-check (frontend)
+
+`web/build.sh` (npm ci + esbuild) rebuilt the bundle cleanly. `go build ./...`,
+`scripts/test.sh server` and `scripts/test.sh agent` all pass (the SPA-bundle
+test was updated for the export-only Evidence behaviour and asserts the bundle
+no longer references `/records`). No `check-app`/headless-browser smoke tooling
+exists in this repository (only an AGENTS.md mention; no script, no
+playwright/puppeteer), so an automated browser smoke could not be run - stated
+explicitly rather than claimed. The esbuild build + the Go server tests that
+embed and serve the bundle are the available verification.
+
+<!-- wf: commits=dc720220b2611c49e77525455ff354eaf3ef4465 left=- tests=server:pass,agent:pass blocked=no -->
+
