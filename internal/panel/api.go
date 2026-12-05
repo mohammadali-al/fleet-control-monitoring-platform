@@ -26,6 +26,7 @@ type Backend interface {
 	Onboard(ctx context.Context, req fleet.OnboardRequest) (fleet.MachineInfo, *onboard.Result, error)
 	Reprovision(ctx context.Context, id string, creds fleet.Credentials) (fleet.MachineInfo, *onboard.Result, error)
 	Remove(ctx context.Context, id string, creds fleet.Credentials, skipRemote bool) error
+	Delete(ctx context.Context, id string) error
 	RefreshPublicIP(ctx context.Context, machine string) error
 	UpdateAgent(ctx context.Context, machine string) (fleet.AgentUpdateOutcome, error)
 	UpdateOutdated(ctx context.Context, workersOnly bool) []fleet.AgentUpdateOutcome
@@ -61,6 +62,7 @@ func (s *server) routesAPI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/machines/{id}/groups", s.live(s.setMachineGroups))
 	mux.HandleFunc("POST /api/machines/{id}/reprovision", s.live(s.reprovisionMachine))
 	mux.HandleFunc("POST /api/machines/{id}/remove", s.live(s.removeMachine))
+	mux.HandleFunc("POST /api/machines/{id}/delete", s.live(s.deleteMachine))
 	mux.HandleFunc("POST /api/machines/{id}/refresh-public-ip", s.live(s.refreshPublicIP))
 	mux.HandleFunc("POST /api/machines/{id}/update", s.live(s.updateMachine))
 	mux.HandleFunc("POST /api/machines/update-outdated", s.live(s.updateOutdatedMachines))
@@ -161,7 +163,7 @@ func statusFor(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, fleet.ErrNoShell):
 		return http.StatusUnprocessableEntity
-	case errors.Is(err, fleet.ErrOffline), errors.Is(err, fleet.ErrBusy),
+	case errors.Is(err, fleet.ErrOffline), errors.Is(err, fleet.ErrBusy), errors.Is(err, fleet.ErrNotDeletable),
 		errors.Is(err, backup.ErrNoServer), errors.Is(err, backup.ErrBackupRunning):
 		return http.StatusConflict
 	case errors.Is(err, fleet.ErrBadRequest):
@@ -320,6 +322,22 @@ func (s *server) removeMachine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"removed": id})
+}
+
+// deleteMachine permanently removes the registry record of an already
+// decommissioned, offline machine. There is no body or credentials: the
+// machine is already detached, so nothing is contacted.
+func (s *server) deleteMachine(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), provisionTimeout)
+	defer cancel()
+	s.log.Info("delete machine", "component", "panel", "operator", operatorFrom(r), "machine", id)
+	if err := s.be.Delete(ctx, id); err != nil {
+		s.log.Warn("delete failed", "component", "panel", "machine", id, "err", err)
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
 type registryProvider interface {
