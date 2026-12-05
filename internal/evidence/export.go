@@ -39,12 +39,16 @@ func (s Selector) matchTime(ts time.Time) bool {
 	return true
 }
 
-// overlaps reports whether a segment's time range can contain a match.
+// overlaps reports whether a segment's time range can contain a match. A zero
+// StartTime/EndTime means the bound is unknown (binary segments index their time
+// bounds in the container, not in the manifest entry), so it is never used to
+// exclude a segment: the record-level time filter or a metadata time query then
+// decides. Only a known bound that falls wholly outside the window excludes it.
 func (s Selector) overlaps(seg ArchivedSegment) bool {
-	if !s.From.IsZero() && seg.EndTime.Before(s.From) {
+	if !s.From.IsZero() && !seg.EndTime.IsZero() && seg.EndTime.Before(s.From) {
 		return false
 	}
-	if !s.To.IsZero() && !seg.StartTime.Before(s.To) {
+	if !s.To.IsZero() && !seg.StartTime.IsZero() && !seg.StartTime.Before(s.To) {
 		return false
 	}
 	return true
@@ -63,6 +67,25 @@ func (s Selector) hasSession(seg ArchivedSegment) bool {
 		}
 	}
 	return false
+}
+
+// candidate reports whether a segment may hold records matching a session-
+// filtered selection and so must be decoded and filtered. A segment whose
+// membership is not finalized (legacy objects with unknown membership) is always
+// a candidate: the session prefilter must never silently omit a legacy segment
+// that could contain matching packets. Finalized membership is trusted, so a
+// session export of binary evidence still skips segments known not to hold it.
+func (s Selector) candidate(seg ArchivedSegment) bool {
+	if !s.overlaps(seg) {
+		return false
+	}
+	if s.Session == "" {
+		return true
+	}
+	if seg.MembershipKnown {
+		return s.hasSession(seg)
+	}
+	return true
 }
 
 type selected struct {
@@ -87,7 +110,7 @@ func (a *Archive) walk(sel Selector, fn func(machine string, rec capture.Record)
 			return err
 		}
 		for _, s := range list {
-			if sel.overlaps(s) && sel.hasSession(s) {
+			if sel.candidate(s) {
 				segs = append(segs, selected{m, s})
 			}
 		}
@@ -102,25 +125,13 @@ func (a *Archive) walk(sel Selector, fn func(machine string, rec capture.Record)
 		}
 		return x.seg.File < y.seg.File
 	})
+	scratchDir, cleanup, err := exportScratch()
+	if err != nil {
+		return err
+	}
+	defer cleanup()
 	for _, s := range segs {
-		if c := s.seg.Compression; c != "" && c != capture.CompressionNone {
-			return fmt.Errorf("evidence: segment %s/%s uses unsupported compression %q", s.machine, s.seg.File, c)
-		}
-		f, err := a.OpenSegment(s.machine, s.seg)
-		if err != nil {
-			return fmt.Errorf("evidence: open %s/%s: %w", s.machine, s.seg.File, err)
-		}
-		err = readRecords(f, func(r capture.Record) error {
-			if sel.Session != "" && r.SessionID != sel.Session {
-				return nil
-			}
-			if !sel.matchTime(r.Timestamp) {
-				return nil
-			}
-			return fn(s.machine, r)
-		})
-		f.Close()
-		if err != nil {
+		if err := a.readSegmentRecords(s.machine, s.seg, sel, scratchDir, fn); err != nil {
 			return err
 		}
 	}

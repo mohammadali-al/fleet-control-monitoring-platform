@@ -3,7 +3,6 @@ package panel
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net"
@@ -16,6 +15,8 @@ import (
 	"github.com/google/gopacket/layers"
 
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/capture"
+	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidence"
+	fx "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore/testfixture"
 )
 
 func synthRecordWithPayload(t *testing.T, session string, ts time.Time, i int, payload []byte, trimThreshold int) capture.Record {
@@ -64,18 +65,16 @@ func archiveRecords(t *testing.T, e *obsEnv, machine, segFile string, recs []cap
 	e.obs.Archive = declareLegacyFixture(t, e.obs.Archive, machine, segFile, recs)
 }
 
-// GAP-34: evRecords must include payload_head (both full and trimmed payloads),
-// and evSessions must count only the records belonging to each session when a
-// segment is shared across sessions.
-func TestEvidenceRecordsIncludePayloadHead(t *testing.T) {
+// T-0106: /records must not decode packet records. Ordinary Evidence-page use
+// gets an explicit export-required notice; packet detail comes only from an
+// explicit export.
+func TestEvidenceRecordsRequireExport(t *testing.T) {
 	e := newObsEnv(t, nil)
 	t0 := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
 
-	fullPayload := []byte("GET /health HTTP/1.1\r\n\r\n")
-	longPayload := bytes.Repeat([]byte("A"), 128)
 	recs := []capture.Record{
-		synthRecordWithPayload(t, "s-head", t0, 0, fullPayload, 64),
-		synthRecordWithPayload(t, "s-head", t0.Add(time.Millisecond), 1, longPayload, 64),
+		synthRecordWithPayload(t, "s-head", t0, 0, []byte("GET /health HTTP/1.1\r\n\r\n"), 64),
+		synthRecordWithPayload(t, "s-head", t0.Add(time.Millisecond), 1, bytes.Repeat([]byte("A"), 128), 64),
 	}
 	archiveRecords(t, e, "w1", "seg-0001.ndjson", recs)
 
@@ -84,53 +83,41 @@ func TestEvidenceRecordsIncludePayloadHead(t *testing.T) {
 		t.Fatalf("records status = %d: %s", code, raw)
 	}
 	var body struct {
-		Records []evRecord `json:"records"`
+		ExportRequired bool     `json:"export_required"`
+		Segments       int      `json:"segments"`
+		Formats        []string `json:"formats"`
+		Export         string   `json:"export"`
+		Records        []any    `json:"records"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
 		t.Fatalf("decode records: %v (%s)", err, raw)
 	}
-	if len(body.Records) != 2 {
-		t.Fatalf("len(records) = %d, want 2", len(body.Records))
+	if !body.ExportRequired || body.Segments != 1 || len(body.Formats) != 3 || body.Export == "" {
+		t.Fatalf("export-required notice = %+v", body)
 	}
-	if !bytes.Equal(body.Records[0].PayloadHead, fullPayload) {
-		t.Errorf("full record payload_head = %q, want %q", body.Records[0].PayloadHead, fullPayload)
+	if len(body.Records) != 0 {
+		t.Errorf("records must not be returned (no decode): %v", body.Records)
 	}
-	if body.Records[1].PayloadStatus != capture.PayloadTrimmed || body.Records[1].PayloadBytes != 128 {
-		t.Errorf("trimmed record status=%q bytes=%d", body.Records[1].PayloadStatus, body.Records[1].PayloadBytes)
-	}
-	if !bytes.Equal(body.Records[1].PayloadHead, longPayload[:64]) {
-		t.Errorf("trimmed record payload_head len = %d, want 64 prefix", len(body.Records[1].PayloadHead))
-	}
-
-	// Verify the JSON wire key is literally "payload_head" (base64).
-	var rawDoc struct {
-		Records []map[string]any `json:"records"`
-	}
-	if err := json.Unmarshal(raw, &rawDoc); err != nil {
-		t.Fatal(err)
-	}
-	gotB64, ok := rawDoc.Records[0]["payload_head"].(string)
-	if !ok || gotB64 != base64.StdEncoding.EncodeToString(fullPayload) {
-		t.Errorf("raw JSON payload_head = %#v, want base64 %q", rawDoc.Records[0]["payload_head"], base64.StdEncoding.EncodeToString(fullPayload))
+	if code, _ := e.req("GET", "/api/evidence/sessions/w1/s-nope/records", nil, nil); code != 404 {
+		t.Errorf("unknown session = %d, want 404", code)
 	}
 }
 
-func TestEvidenceSharedSegmentExactSessionCounts(t *testing.T) {
+// A shared BINARY segment yields exact per-session counts from container
+// metadata with no packet decode.
+func TestEvidenceSharedBinarySegmentExactSessionCounts(t *testing.T) {
 	e := newObsEnv(t, nil)
-	t0 := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	prev := evidence.OnPacketRecordDecode
+	evidence.OnPacketRecordDecode = func(m, f string) { t.Errorf("packet decoded listing sessions: %s/%s", m, f) }
+	defer func() { evidence.OnPacketRecordDecode = prev }()
 
-	// One segment shared between s-alpha (3 records) and s-beta (2 records),
-	// plus a dedicated segment for s-alpha (1 record).
-	shared := []capture.Record{
-		synthRecord(t, "s-alpha", t0, 0),
-		synthRecord(t, "s-beta", t0.Add(time.Millisecond), 1),
-		synthRecord(t, "s-alpha", t0.Add(2*time.Millisecond), 2),
-		synthRecord(t, "s-beta", t0.Add(3*time.Millisecond), 3),
-		synthRecord(t, "s-alpha", t0.Add(4*time.Millisecond), 4),
-	}
-	archiveRecords(t, e, "w1", "seg-shared.ndjson", shared)
-	archiveRecords(t, e, "w1", "seg-alpha.ndjson", []capture.Record{
-		synthRecord(t, "s-alpha", t0.Add(time.Second), 5),
+	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	archiveBinarySegment(t, e.obs.Archive, "w1", "shared", []fx.PacketSpec{
+		{Session: "s-alpha", Time: t0, Payload: []byte("a0")},
+		{Session: "s-beta", Time: t0.Add(time.Second), Payload: []byte("b0")},
+		{Session: "s-alpha", Time: t0.Add(2 * time.Second), Payload: []byte("a1")},
+		{Session: "s-beta", Time: t0.Add(3 * time.Second), Payload: []byte("b1")},
+		{Session: "s-alpha", Time: t0.Add(4 * time.Second), Payload: []byte("a2")},
 	})
 
 	var resp struct {
@@ -143,18 +130,68 @@ func TestEvidenceSharedSegmentExactSessionCounts(t *testing.T) {
 	for _, s := range resp.Sessions {
 		byID[s.Session] = s
 	}
-	alpha, ok := byID["s-alpha"]
-	if !ok {
-		t.Fatalf("missing s-alpha in %+v", resp.Sessions)
+	alpha := byID["s-alpha"]
+	if !alpha.Shared || !alpha.PacketsKnown || alpha.Packets != 3 {
+		t.Errorf("s-alpha = %+v, want shared=true packets=3 known", alpha)
 	}
-	if !alpha.Shared || alpha.Segments != 2 || alpha.Packets != 4 {
-		t.Errorf("s-alpha = %+v, want shared=true segments=2 packets=4", alpha)
+	beta := byID["s-beta"]
+	if !beta.Shared || !beta.PacketsKnown || beta.Packets != 2 {
+		t.Errorf("s-beta = %+v, want shared=true packets=2 known", beta)
 	}
-	beta, ok := byID["s-beta"]
-	if !ok {
-		t.Fatalf("missing s-beta in %+v", resp.Sessions)
+}
+
+// TestEvidenceEndpointsNeverDecode proves the metadata Evidence APIs
+// (sessions, manifest, sync, the retired records preview) never open a
+// packet-record decoder, over a binary archive.
+func TestEvidenceEndpointsNeverDecode(t *testing.T) {
+	e := newObsEnv(t, nil)
+	prev := evidence.OnPacketRecordDecode
+	evidence.OnPacketRecordDecode = func(m, f string) { t.Errorf("packet decoded on a metadata API: %s/%s", m, f) }
+	defer func() { evidence.OnPacketRecordDecode = prev }()
+
+	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	archiveBinarySegment(t, e.obs.Archive, "w1", "shared", []fx.PacketSpec{
+		{Session: "s-a", Time: t0, Payload: []byte("a0")},
+		{Session: "s-b", Time: t0.Add(time.Second), Payload: []byte("b0")},
+		{Session: "s-a", Time: t0.Add(2 * time.Second), Payload: []byte("a1")},
+	})
+	for _, p := range []string{
+		"/api/evidence/sessions",
+		"/api/evidence/sessions?machine=w1&q=s-a",
+		"/api/evidence/manifest/w1",
+		"/api/evidence/sync",
+		"/api/evidence/sessions/w1/s-a/records",
+	} {
+		if code, _, body := e.raw(p); code != 200 {
+			t.Errorf("GET %s = %d (%s)", p, code, body)
+		}
 	}
-	if !beta.Shared || beta.Segments != 1 || beta.Packets != 2 {
-		t.Errorf("s-beta = %+v, want shared=true segments=1 packets=2", beta)
+}
+
+// A shared LEGACY NDJSON segment cannot be split per session without decoding,
+// so the exact per-session count is honestly unavailable (never guessed).
+func TestEvidenceLegacySharedSegmentCountsUnknown(t *testing.T) {
+	e := newObsEnv(t, nil)
+	t0 := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	shared := []capture.Record{
+		synthRecord(t, "s-alpha", t0, 0),
+		synthRecord(t, "s-beta", t0.Add(time.Millisecond), 1),
+		synthRecord(t, "s-alpha", t0.Add(2*time.Millisecond), 2),
+	}
+	archiveRecords(t, e, "w1", "seg-shared.ndjson", shared)
+
+	var resp struct {
+		Sessions []evSession `json:"sessions"`
+	}
+	if code, _ := e.req("GET", "/api/evidence/sessions", nil, &resp); code != 200 {
+		t.Fatalf("sessions status = %d", code)
+	}
+	for _, s := range resp.Sessions {
+		if !s.Shared {
+			t.Errorf("%s should be shared", s.Session)
+		}
+		if s.PacketsKnown {
+			t.Errorf("%s packets must be unavailable for a legacy shared segment, got known=%v packets=%d", s.Session, s.PacketsKnown, s.Packets)
+		}
 	}
 }

@@ -201,17 +201,20 @@ func TestReportHasEverySectionAndCorrectNumbers(t *testing.T) {
 		t.Errorf("worker-1 usage = %+v", w)
 	}
 
-	// commands with packet / flow counts (per command, per machine, total)
-	if d.Commands[0].Packets != 5 || d.Commands[0].Flows != 2 || d.Commands[0].PayloadBytes != 500 {
-		t.Errorf("command 1 = %+v, want 5 packets / 2 flows / 500 B", d.Commands[0])
+	// Commands with packet counts from legacy (NDJSON) metadata: the per-session
+	// record count is exact from the manifest, but flows and payload bytes need
+	// per-record metadata the legacy object lacks, so they are honestly unknown
+	// (T-0106, metadata-only; no packet decode).
+	if d.Commands[0].Packets != 5 || !d.Commands[0].PacketsKnown || d.Commands[0].FlowsKnown || d.Commands[0].PayloadBytesKnown {
+		t.Errorf("command 1 = %+v, want 5 packets known, flows/payload unknown", d.Commands[0])
 	}
-	if d.Commands[1].Packets != 4 || d.Commands[1].Flows != 3 {
-		t.Errorf("command 2 = %+v, want 4 packets / 3 flows", d.Commands[1])
+	if d.Commands[1].Packets != 4 || !d.Commands[1].PacketsKnown || d.Commands[1].FlowsKnown {
+		t.Errorf("command 2 = %+v, want 4 packets known, flows unknown", d.Commands[1])
 	}
-	if d.Totals.Packets != 9 || d.Totals.Flows != 5 {
-		t.Errorf("totals = %d packets / %d flows, want 9 / 5", d.Totals.Packets, d.Totals.Flows)
+	if d.Totals.Packets != 9 || !d.Totals.PacketsKnown || d.Totals.FlowsKnown {
+		t.Errorf("totals = %+v, want 9 packets known, flows unknown", d.Totals)
 	}
-	mustContain(t, html, "wrk -t4 -c64 -d20s", "S-w1-1", `<td class="num">5</td><td class="num">2</td><td class="num">500 B</td>`)
+	mustContain(t, html, "wrk -t4 -c64 -d20s", "S-w1-1", `<td class="num">5</td><td class="num">unknown</td><td class="num">unknown</td>`)
 
 	// monitor: stats, both charts, command overlay + watchdog marker
 	if !d.Monitor.Available || d.Monitor.Probes != 72 || d.Monitor.OK != 71 {

@@ -52,8 +52,8 @@
     <div class="stats">
       <div class="stat"><div class="stat__label">Worker agents</div><div class="stat__value">{{.D.Totals.Workers}}</div></div>
       <div class="stat"><div class="stat__label">Commands</div><div class="stat__value">{{.D.Totals.Commands}}</div></div>
-      <div class="stat"><div class="stat__label">Packets</div><div class="stat__value">{{.D.Totals.Packets}}</div></div>
-      <div class="stat"><div class="stat__label">Flows</div><div class="stat__value">{{.D.Totals.Flows}}</div></div>
+      <div class="stat"><div class="stat__label">Packets</div><div class="stat__value">{{count .D.Totals.Packets .D.Totals.PacketsKnown}}</div></div>
+      <div class="stat"><div class="stat__label">Flows</div><div class="stat__value">{{count .D.Totals.Flows .D.Totals.FlowsKnown}}</div></div>
       <div class="stat"><div class="stat__label">Peak CPU (aggregate)</div><div class="stat__value">{{printf "%.2f" .D.Totals.PeakCores}} <small>cores</small></div></div>
       <div class="stat"><div class="stat__label">Peak RAM (aggregate)</div><div class="stat__value">{{printf "%.2f" .D.Totals.PeakRAMGB}} <small>GB</small></div></div>
       <div class="stat"><div class="stat__label">Availability</div><div class="stat__value">{{if ge .D.Totals.Availability 0.0}}{{printf "%.2f" .D.Totals.Availability}} <small>%</small>{{else}}-{{end}}</div></div>
@@ -102,7 +102,7 @@
       {{range .D.Workers}}
       <tr>
         <td><span class="mono">{{.Machine}}</span>{{if .Label}}<br><span class="muted">{{.Label}}</span>{{end}}</td>
-        <td class="num">{{.Commands}}</td><td class="num">{{.Packets}}</td><td class="num">{{.Flows}}</td>
+        <td class="num">{{.Commands}}</td><td class="num">{{count .Packets .PacketsKnown}}</td><td class="num">{{count .Flows .FlowsKnown}}</td>
         <td class="num">{{if .Samples}}{{cores .MeanCores}}{{else}}-{{end}}</td><td class="num">{{if .Samples}}{{cores .PeakCores}}{{else}}-{{end}}</td>
         <td class="num">{{if .Samples}}{{gb .MeanRAMGB}}{{else}}-{{end}}</td><td class="num">{{if .Samples}}{{gb .PeakRAMGB}}{{else}}-{{end}}</td>
         <td class="num">{{.Dropped}}</td>
@@ -139,11 +139,11 @@
       <tr>
         <td>{{stamp .Start}}</td><td class="mono">{{.Machine}}</td><td class="cmd">{{.Command}}</td><td>{{.Mode}}</td>
         <td class="num">{{.Duration}}</td><td class="num">{{.ExitCode}}</td>
-        <td class="num">{{.Packets}}</td><td class="num">{{.Flows}}</td><td class="num">{{bytes .PayloadBytes}}</td>
+        <td class="num">{{count .Packets .PacketsKnown}}</td><td class="num">{{count .Flows .FlowsKnown}}</td><td class="num">{{countBytes .PayloadBytes .PayloadBytesKnown}}</td>
         <td class="mono">{{.SessionID}}</td>
       </tr>
       {{end}}
-      <tr class="sum"><td colspan="6">Total</td><td class="num">{{.D.Totals.Packets}}</td><td class="num">{{.D.Totals.Flows}}</td><td class="num">{{bytes .D.Totals.PayloadBytes}}</td><td></td></tr>
+      <tr class="sum"><td colspan="6">Total</td><td class="num">{{count .D.Totals.Packets .D.Totals.PacketsKnown}}</td><td class="num">{{count .D.Totals.Flows .D.Totals.FlowsKnown}}</td><td class="num">{{countBytes .D.Totals.PayloadBytes .D.Totals.PayloadBytesKnown}}</td><td></td></tr>
       </tbody>
     </table>
     <p class="muted">A flow is a distinct protocol / source / destination triple on one worker agent among the packets of the session. The total counts distinct flows across all commands.</p>
@@ -184,7 +184,7 @@
       <dl class="kv">
         <dt>Manifest</dt><dd class="mono">{{.Manifest}}</dd>
         <dt>Manifest digest</dt><dd class="mono">{{.Digest}}</dd>
-        <dt>Packets / flows</dt><dd>{{.Packets}} / {{.Flows}}</dd>
+        <dt>Packets / flows</dt><dd>{{count .Packets .PacketsKnown}} / {{count .Flows .FlowsKnown}}</dd>
         <dt>Capture drops</dt><dd>{{.Dropped}}</dd>
       </dl>
       <div class="tbl">
@@ -192,7 +192,7 @@
         <thead><tr><th>Segment</th><th>SHA-256</th><th class="num">Bytes</th><th class="num">Records</th><th class="num">Dropped</th><th>First record</th><th>Last record</th><th>Archive path</th></tr></thead>
         <tbody>
         {{range .Segments}}
-        <tr><td class="mono">{{.File}}</td><td class="hash">{{.SHA256}}</td><td class="num">{{.Bytes}}</td><td class="num">{{.Records}}</td><td class="num">{{.Dropped}}</td><td>{{stamp .Start}}</td><td>{{stamp .End}}</td><td class="mono">{{.Path}}</td></tr>
+        <tr><td class="mono">{{.File}}</td><td class="hash">{{.SHA256}}</td><td class="num">{{.Bytes}}</td><td class="num">{{count .Records .RecordsKnown}}</td><td class="num">{{.Dropped}}</td><td>{{stamp .Start}}</td><td>{{stamp .End}}</td><td class="mono">{{.Path}}</td></tr>
         {{end}}
         </tbody>
       </table>

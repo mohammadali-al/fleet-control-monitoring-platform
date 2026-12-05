@@ -34,6 +34,21 @@ var page = template.Must(template.New("report").Funcs(template.FuncMap{
 	"bytes":  humanBytes,
 	"dur":    func(d time.Duration) string { return d.Round(time.Millisecond).String() },
 	"join":   strings.Join,
+	// count/countBytes render a figure only when it is known from binary
+	// metadata; an unavailable legacy figure shows "unknown" rather than a
+	// misleading zero (T-0106).
+	"count": func(n int, known bool) string {
+		if !known {
+			return "unknown"
+		}
+		return strconv.Itoa(n)
+	},
+	"countBytes": func(n int64, known bool) string {
+		if !known {
+			return "unknown"
+		}
+		return humanBytes(n)
+	},
 }).Parse(pageTemplate))
 
 func fmtTime(t time.Time) string {
