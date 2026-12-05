@@ -47,3 +47,15 @@ the check in a verification command. Scope now includes `scripts/build-agents.sh
 specific integration. Preserve version/commit/time output and CGO-off conventions.
 
 All deployment checks must use isolated roots/fake services, never the operator's host or evidence.
+
+## T-0105 worker-local verification cache integration
+
+The native writer uses bounded `.native-receipts` metadata to avoid rereading closed packet
+bodies on each roll or startup replay. Receipts bind verified bytes and a LOCAL file-change
+stamp; they are not portable verification authority. Copy/restore can invalidate the stamp.
+T-0108 worker restore integration must explicitly verify/refresh such caches before resuming
+unfinished journals, preserving evidence and exact IDs throughout. Normal startup deliberately
+reports revalidation-required and retains the journal rather than silently scanning closed
+bodies. Completed evidence remains readable through the ordinary fully verifying APIs.
+Re-audit the final writer/store API and existing-file scope before implementing that integration.
+This note records a dependency; T-0108 has not been started.

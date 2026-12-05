@@ -5,7 +5,7 @@
 ## Now (running / in review)
 - **T-0103** binary-evidence-format  `after: [T-0100]` (review)
 - **T-0104** opaque-evidence-sync-backup  `after: [T-0103, T-0102]` (review)
-- **T-0105** agent-binary-evidence-writer  `after: [T-0104]` (running)
+- **T-0105** agent-binary-evidence-writer  `after: [T-0104]` (review)
 
 ## Next (ready, in order)
 - **T-0106** evidence-export-only-decoding  `after: [T-0105]`
