@@ -1,7 +1,7 @@
 ---
 id: T-0110
 title: command-runner-keep-finished-cards
-state: draft            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/pages/CommandsPage.jsx, web/assets/js/live.js, web/pages/commands.html, web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
 after: []
