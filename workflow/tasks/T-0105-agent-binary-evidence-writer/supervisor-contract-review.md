@@ -41,6 +41,14 @@ while permitting null; packet endpoints 4/5 and other required values remain str
 corrects the prototype before any native runtime activation; existing valid golden bytes
 must remain unchanged, and the final record contract must document the nullable attribution.
 
+Early recovery audit: PacketReader expands context values by copying them into each record.
+Buffering a full block of expanded Records can amplify a legal 64KiB dictionary across 16,384
+records to roughly 1GiB, exceeding the proposed per-writer reservation. `reader.go` scope is
+approved narrowly for shared guarded parser factoring: validate bounded raw block contents,
+then emit one expanded record at a time. Never emit a prefix of a block whose last record is
+invalid. Combined recovery decoder/output-writer scratch must fit one reserved lease, not two
+independent per-tool limits. This is a resource-contract correction, not a new format or parser.
+
 No packet filtering, sampling, trimming or retention change is approved. No merge, trial merge,
 push, release, real-data conversion or live-host work is approved. Parent will review the final
 fault/recovery tests, source scope, full suite and reproducible builds before the next task.
