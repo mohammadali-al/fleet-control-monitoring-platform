@@ -376,6 +376,10 @@ func (s *Syncer) syncBinary(ctx context.Context, env channel.Envelope) (Result, 
 		manifest = &v
 		manifestPart = p
 	}
+	needs, e := store.Needs(ctx, msg.Objects)
+	if e != nil {
+		return res, e
+	}
 	for _, o := range msg.Objects {
 		if o.Kind == 3 {
 			continue
@@ -399,10 +403,7 @@ func (s *Syncer) syncBinary(ctx context.Context, env channel.Envelope) (Result, 
 				return res, errors.New("evidence: missing source entry")
 			}
 		}
-		need, e := store.Need(ctx, o)
-		if e != nil {
-			return res, e
-		}
+		need := needs[o.Key()]
 		if !need {
 			if o.Kind == 1 {
 				if e = store.ValidateEntry(ctx, o, offeredRow); e != nil {

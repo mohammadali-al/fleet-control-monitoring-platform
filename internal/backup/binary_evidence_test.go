@@ -167,3 +167,24 @@ func mustFiles(t *testing.T, p string) []os.DirEntry {
 	}
 	return v
 }
+
+func TestFlatWorkerBinaryLayoutBackupRestore(t *testing.T) {
+	e := newEnv(t, false)
+	root := filepath.Join(e.dir, "archive", "flat")
+	o, row := fx.Segment(t, root, "flat", "S", 1, []byte("flat worker fixture"))
+	fx.Manifest(t, root, "flat", []f.Fields{row})
+	fx.Session(t, root, "flat", "S", 1, true, []st.Object{o})
+	e.add()
+	e.backup()
+	dest := t.TempDir()
+	if _, err := e.svc.Restore(context.Background(), RestoreOptions{Dest: dest}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{st.ManifestName, f.SessionFilename("S"), o.File} {
+		a, _ := os.ReadFile(filepath.Join(root, name))
+		b, err := os.ReadFile(filepath.Join(dest, "archive", "flat", name))
+		if err != nil || string(a) != string(b) {
+			t.Fatal("flat worker bytes changed", name, err)
+		}
+	}
+}

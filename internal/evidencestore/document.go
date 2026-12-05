@@ -213,6 +213,9 @@ func SessionObject(d *Document) (Object, error) {
 		return Object{}, e
 	}
 	o := Object{Kind: 2, ID: logical, SHA256: Hex(d.Digest), Bytes: d.Bytes, File: f.SessionFilename(id), Session: id}
+	if gen, e := field[uint64](d.Identity, 24); e == nil {
+		o.Generation = gen
+	}
 	if raw, ok := d.Identity[NativeSessionState]; ok {
 		s, e := f.DecodeFields(raw)
 		if e != nil || len(s) != 2 {

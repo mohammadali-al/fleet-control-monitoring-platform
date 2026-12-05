@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	f "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat"
 	st "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore"
@@ -303,5 +305,122 @@ func TestOldSourceManifestResolvesImmutableSessionVersion(t *testing.T) {
 	native, _ := st.SessionObject(current)
 	if native.Generation != 2 {
 		t.Fatal("old source manifest regressed current session")
+	}
+}
+
+func TestConcurrentSessionPublicationPreservesFreshIndexAfterNeedsSnapshot(t *testing.T) {
+	ctx := context.Background()
+	source := t.TempDir()
+	dest := t.TempDir()
+	store, _ := st.Open(dest, "m", 2)
+	var offers []st.Object
+	var parts []string
+	for _, id := range []string{"first", "second"} {
+		fx.Session(t, source, "m", id, 1, true, nil)
+		d, e := st.ReadFile(ctx, filepath.Join(source, f.SessionFilename(id)), true)
+		if e != nil {
+			t.Fatal(e)
+		}
+		o, e := st.SessionObject(d)
+		if e != nil {
+			t.Fatal(e)
+		}
+		p, _ := store.Partial(o)
+		cp(t, filepath.Join(source, o.File), p)
+		offers = append(offers, o)
+		parts = append(parts, p)
+	}
+	snapshot, e := store.Needs(ctx, offers)
+	if e != nil || !snapshot[offers[0].Key()] || !snapshot[offers[1].Key()] {
+		t.Fatal(snapshot, e)
+	}
+	errs := make(chan error, 2)
+	for i, o := range offers {
+		go func(i int, o st.Object) {
+			other, e := st.Open(dest, "m", 2)
+			if e == nil {
+				e = other.CommitSession(ctx, o, parts[i])
+			}
+			errs <- e
+		}(i, o)
+	}
+	for range offers {
+		if e := <-errs; e != nil {
+			t.Fatal(e)
+		}
+	}
+	snapshot, e = store.Needs(ctx, offers)
+	if e != nil || snapshot[offers[0].Key()] || snapshot[offers[1].Key()] {
+		t.Fatal("publication lost concurrent session/index", snapshot, e)
+	}
+}
+
+type gatedContext struct {
+	context.Context
+	calls            atomic.Int64
+	at               int64
+	entered, release chan struct{}
+}
+
+func (c *gatedContext) Err() error {
+	if c.calls.Add(1) == c.at {
+		close(c.entered)
+		<-c.release
+	}
+	return nil
+}
+func TestNeedsReleasesSnapshotLockBeforeOpaqueHash(t *testing.T) {
+	ctx := context.Background()
+	source := t.TempDir()
+	o, row := fx.Segment(t, source, "m", "s", 1, []byte("fixture"))
+	store, _ := st.Open(t.TempDir(), "m", 2)
+	part, _ := store.Partial(o)
+	cp(t, filepath.Join(source, o.File), part)
+	if e := store.CommitObject(ctx, o, part, row); e != nil {
+		t.Fatal(e)
+	}
+	counter := &gatedContext{Context: ctx}
+	if _, e := store.Needs(counter, nil); e != nil {
+		t.Fatal(e)
+	}
+	gate := &gatedContext{Context: ctx, at: counter.calls.Load() + 1, entered: make(chan struct{}), release: make(chan struct{})}
+	checked := make(chan error, 1)
+	defer func() {
+		close(gate.release)
+		select {
+		case e := <-checked:
+			if e != nil {
+				t.Error(e)
+			}
+		case <-time.After(time.Second):
+			t.Error("hash worker did not exit")
+		}
+	}()
+	go func() { _, e := store.Needs(gate, []st.Object{o}); checked <- e }()
+	select {
+	case <-gate.entered:
+	case <-time.After(time.Second):
+		t.Fatal("hash did not reach deterministic gate")
+	}
+	fx.Session(t, source, "m", "independent", 1, true, nil)
+	d, e := st.ReadFile(ctx, filepath.Join(source, f.SessionFilename("independent")), true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	session, e := st.SessionObject(d)
+	if e != nil {
+		t.Fatal(e)
+	}
+	sp, _ := store.Partial(session)
+	cp(t, filepath.Join(source, session.File), sp)
+	published := make(chan error, 1)
+	go func() { published <- store.CommitSession(ctx, session, sp) }()
+	select {
+	case e := <-published:
+		if e != nil {
+			t.Fatal(e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("opaque hash held manifest publication lock")
 	}
 }

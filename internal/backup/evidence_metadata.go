@@ -52,7 +52,17 @@ func validateBinaryMetadata(ctx context.Context, base, rel, file string, selecte
 	if e != nil {
 		return e
 	}
-	store, e := st.Open(root, parts[1], f.ArchiveManifest)
+	layout := f.ArchiveManifest
+	indexPath := filepath.Join(root, st.ManifestName)
+	if len(selected) > 0 {
+		indexPath = filepath.Join(selected[0], "archive", parts[1], st.ManifestName)
+	}
+	if index, err := st.ReadFile(ctx, indexPath, false); err == nil {
+		layout = index.Kind
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	store, e := st.Open(root, parts[1], layout)
 	if e != nil {
 		return e
 	}
@@ -111,6 +121,8 @@ func validateBinaryMetadata(ctx context.Context, base, rel, file string, selecte
 						path, _ := f.Get[string](r, 21)
 						if path.Present {
 							p, e = store.Path(path.Value)
+						} else if selectedIndex.Kind == f.WorkerManifest {
+							p, e = store.Path(v.File)
 						}
 					}
 					return nil

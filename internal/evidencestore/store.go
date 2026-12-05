@@ -539,7 +539,11 @@ func (s *Store) sessionDependencies(ctx context.Context, d *Document, selected .
 			if path.Present && !path.Null && path.Value != "" {
 				p, e = s.Path(path.Value)
 			} else {
-				p, e = s.objectPath(ctx, o)
+				if index.Kind == f.WorkerManifest {
+					p, e = s.Path(o.File)
+				} else {
+					p, e = s.objectPath(ctx, o)
+				}
 			}
 			if e != nil {
 				return e
@@ -788,6 +792,18 @@ func (s *Store) ImportManifest(ctx context.Context, o Object, part string) error
 		if id != got.Session {
 			return f.Corrupt
 		}
+		size, e := field[uint64](r, 4)
+		if e != nil || size != got.Bytes {
+			return f.Corrupt
+		}
+		logical, e := digest(r, 6)
+		if e != nil || logical != got.ID {
+			return f.Corrupt
+		}
+		gen, e := field[uint64](r, 5)
+		if e != nil || gen != got.Generation {
+			return f.Corrupt
+		}
 		return nil
 	}); e != nil {
 		return e
@@ -1016,4 +1032,89 @@ func (s *Store) validateEntry(ctx context.Context, o Object, row f.Fields) error
 		return e
 	}
 	return bindEntry(h, o, row, m)
+}
+
+// Needs validates a bounded offer page against one consistent manifest snapshot.
+// This avoids rereading/parsing the complete archive index once per metadata-only
+// session during replay. Physical object verification remains linear opaque I/O.
+func (s *Store) Needs(ctx context.Context, objects []Object) (map[string]bool, error) {
+	if len(objects) > MaxObjects {
+		return nil, ErrLimit
+	}
+	s.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			s.mu.Unlock()
+		}
+	}()
+	index, e := s.manifest(ctx)
+	if e != nil {
+		return nil, e
+	}
+	paths := map[string]string{}
+	if e = index.Rows(2, func(row f.Fields) error {
+		typ, _ := field[uint64](row, 253)
+		if typ != 0 {
+			return nil
+		}
+		o, e := EntryObject(row)
+		if e != nil {
+			return e
+		}
+		rel := o.File
+		if s.Kind == f.ArchiveManifest {
+			rel, e = field[string](row, 21)
+			if e != nil {
+				return e
+			}
+		}
+		paths[o.Key()] = rel
+		return nil
+	}); e != nil {
+		return nil, e
+	}
+	refs := map[string]f.Fields{}
+	if e = index.Rows(5, func(row f.Fields) error {
+		id, e := field[string](row, 1)
+		if e != nil {
+			return e
+		}
+		refs[id] = row
+		return nil
+	}); e != nil {
+		return nil, e
+	}
+	s.mu.Unlock()
+	locked = false
+	out := make(map[string]bool, len(objects))
+	for _, o := range objects {
+		if e = o.Validate(); e != nil {
+			return nil, e
+		}
+		need := true
+		var rel string
+		switch o.Kind {
+		case 1:
+			rel = paths[o.Key()]
+		case 2:
+			row := refs[o.Session]
+			sum, _ := digest(row, 3)
+			id, _ := digest(row, 6)
+			gen, _ := field[uint64](row, 5)
+			size, _ := field[uint64](row, 4)
+			if sum == o.SHA256 && id == o.ID && gen == o.Generation && size == o.Bytes {
+				rel = o.File
+			}
+		}
+		if rel != "" {
+			p, e := s.Path(rel)
+			if e != nil {
+				return nil, e
+			}
+			need = Verify(ctx, p, o, s.Machine) != nil
+		}
+		out[o.Key()] = need
+	}
+	return out, nil
 }
