@@ -2,7 +2,7 @@
 id: T-0105
 title: agent-binary-evidence-writer
 state: running
-touches: [internal/capture/capture.go, internal/capture/capture_live.go, internal/capture/capture_other.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json, internal/evidenceformat/writer.go, internal/evidenceformat/compression.go]
+touches: [internal/capture/capture.go, internal/capture/capture_live.go, internal/capture/capture_other.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json, internal/evidenceformat/writer.go, internal/evidenceformat/compression.go, internal/evidenceformat/record.go]
 tests: [agent, server]
 after: [T-0104]
 shares: {}
@@ -90,5 +90,9 @@ Preflight scope includes the codec writer/compression files because T-0103 curre
 compression level 1 internally. Expose bounded configuration without changing the level-1
 default or existing portable golden bytes. Any recovery API must keep finalized packet reads
 out of normal startup; journal/tail recovery is the explicit limited exception.
+`record.go` scope permits only the pre-activation native correction for attribution field 14:
+the field must be present, but explicit null represents a legitimately unresolved source-IP
+attribution. Packet endpoints remain required nonnull valid IPs; do not fabricate an address
+or switch packets into legacy mode. Add a mapping/validation regression for known versus null.
 Read `preflight-audit.md` for source-buffer scope, configuration retry semantics, shared
 capture-generation resource limits and durable session-start recovery requirements.

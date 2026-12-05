@@ -2,7 +2,7 @@
 id: T-0107
 title: offline-evidence-converter
 state: ready
-touches: [internal/evidence/archive.go, internal/evidence/binary_archive.go]
+touches: [internal/evidence/archive.go, internal/evidence/binary_archive.go, internal/evidencestore/store.go, internal/evidenceformat/schema.go]
 tests: [server, agent, scripts/test-evidence-converter.sh]
 after: [T-0106]
 shares: {}
@@ -21,7 +21,8 @@ exception to export-only packet decoding. Full contract: shared binary design's 
 
 1. Add `cmd/fleet-evidence-convert/` and `scripts/convert-evidence.sh`, backed by T-0103's shared
    codec/legacy adapters (no shell/Python duplicate parser). Add a new conversion package if needed.
-   Existing archive files are in touches solely for verified converted-replica deduplication below;
+   Existing archive/store/schema files are in touches solely for verified converted-replica
+   mapping validation/publication and deduplication below;
    request an explicit scope amendment if another existing shared API is missing.
    Package integration is T-0108, but the wrapper must accept an explicit converter binary path.
 2. Provide `inventory`, `convert`, `verify` subcommands as specified in the shared design. Multiple
@@ -130,7 +131,7 @@ No changing original backup histories/indexes. No reproduction of missing raw pa
 
 ## Notes for the doer
 Read AGENTS.md, enforced rules, D-0002/D-0006, shared design and merged codec/reader specs. New
-files are free; existing archive scope is limited to the migration deduplication handoff, and
+files are free; existing archive/store/schema scope is limited to the migration handoff, and
 other existing-file touches must not broaden silently. No installation or real-data run
 is authorized. Stop on hook refusal, append log + wf footer, commit the utility/tests/docs within
 scope; supervisor handles whole-suite trial merge and publication through T-0108.
