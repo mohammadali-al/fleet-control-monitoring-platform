@@ -2,7 +2,7 @@
 id: T-0108
 title: binary-evidence-rollout-benchmarks
 state: ready
-touches: [scripts/build.sh, .github/workflows/release.yml, deploy/install-server.sh, deploy/upgrade-server.sh, deploy/uninstall-server.sh, deploy/README.md, deploy/REQUIREMENTS.md, README.md, internal/config/testdata/sample.json]
+touches: [scripts/build.sh, scripts/build-agents.sh, .github/workflows/release.yml, deploy/install-server.sh, deploy/upgrade-server.sh, deploy/uninstall-server.sh, deploy/README.md, deploy/REQUIREMENTS.md, README.md, internal/config/testdata/sample.json]
 tests: [server, agent, scripts/test-binary-evidence.sh, scripts/test-evidence-converter.sh]
 after: [T-0107]
 shares: {}
@@ -24,6 +24,9 @@ estimates. See `workflow/design/binary-evidence-storage.md` for release-wide req
    and checksums alongside existing releases. Ensure installed helper locations and standalone
    use are explicit. No network download at converter runtime unless the operator separately asks
    to fetch an asset; no Python or system zstd dependency for converting evidence.
+   Keep embedded build provenance independent of checkout location: explicit version/commit/time
+   metadata must not conflict with Go's automatic VCS discovery in linked worktrees. Test clean
+   checkouts and worktrees; see the observed T-0104 build issue in `preflight-audit.md`.
 2. Add isolated install/repeat/upgrade/rollback/uninstall checks for the helper and storage settings.
    Preserve operator configs, data roots, secrets/drop-ins, binary/legacy files and metadata; no
    automatic bulk conversion on install/start/upgrade. Respect package consent and DESTDIR. Remove

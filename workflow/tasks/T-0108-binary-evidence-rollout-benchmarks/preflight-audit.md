@@ -30,5 +30,20 @@ Read-only audit of `main` at 3499a18. Recheck line references after predecessors
   selection for Linux/Darwin independently of Linux deployment. Existing GNU `date -d`
   build timestamp handling is not proof of portable native build execution.
 
-No additional production-file scope was required by this preflight. All deployment checks
-must use isolated roots/fake services, never the operator's host or evidence.
+## Observed build provenance issue — 2026-12-05
+
+During independent T-0104 verification, an isolated linked worktree under `/tmp` failed Go VCS
+discovery: installed Go 1.26.8 recognized the ancestor `/tmp/.git` directory rather than the
+worktree's `.git` file. No binary was produced by that attempt; its checkout was removed.
+The normal task worktree inside the repository built successfully and reproducibly, but Go's
+automatic module/VCS information referred to the enclosing main checkout while the scripts'
+explicit linker metadata referred to the task commit. Read-only module-stat cache warnings
+were nonfatal. These are build-environment observations, not failures of the evidence codec.
+
+T-0108 must make provenance deterministic across checkout locations, for example by disabling
+automatic VCS stamping when supplying the project's explicit reproducible metadata. Cover
+native server, standalone agent matrix, converter and release recipes; do not merely bypass
+the check in a verification command. Scope now includes `scripts/build-agents.sh` for this
+specific integration. Preserve version/commit/time output and CGO-off conventions.
+
+All deployment checks must use isolated roots/fake services, never the operator's host or evidence.
