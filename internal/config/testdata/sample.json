@@ -4,6 +4,7 @@
   },
   "agent": {
     "role": "monitor",
+    "capture": { "storage_format": "legacy", "compression_level": 1, "block_target_bytes": 1048576, "max_active_sessions": 4, "memory_budget_bytes": 1073741824, "scratch_budget_bytes": 268435456 },
     "log": { "level": "warn", "format": "text" }
   }
 }

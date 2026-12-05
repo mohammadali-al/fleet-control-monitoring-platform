@@ -58,7 +58,9 @@ func (w *worker) apply(p channel.ConfigPayload) error {
 		return errors.New("agent is shutting down")
 	}
 	// Capture first: a new executor's session hooks read the capturer.
-	w.applyCaptureLocked(p.Capture)
+	if err := w.applyCaptureLocked(p.Capture); err != nil {
+		return err
+	}
 	return w.applyGateLocked(p.GateSecret)
 }
 
@@ -104,42 +106,45 @@ func (w *worker) applyGateLocked(secret string) error {
 	return nil
 }
 
-// applyCaptureLocked (re)builds the capture subsystem when the effective
-// capture config changes. A pushed section replaces the local one. Capture is
-// best-effort: when it cannot run (not root, no nft) the agent logs that and
-// runs commands uncaptured; that is not a config error.
-func (w *worker) applyCaptureLocked(pushed *config.CaptureConfig) {
+// applyCaptureLocked validates desired settings and schedules bounded work.
+// It performs no capture storage, recovery, construction or controller closing.
+func (w *worker) applyCaptureLocked(pushed *config.CaptureConfig) error {
 	eff := w.cfg.Capture
+	if w.capSet {
+		eff = w.capDesired
+	}
 	if pushed != nil {
 		eff = *pushed
-	}
-	if w.capTried && reflect.DeepEqual(eff, w.capCfg) {
-		return
-	}
-	w.capTried, w.capCfg = true, eff
-	if w.capt != nil {
-		w.retCapt = append(w.retCapt, w.capt)
-		w.capt = nil
-	}
-	c, err := w.cfg.CaptureFactory(w.base, captureConfig(w.cfg, eff, w.log))
-	switch {
-	case errors.Is(err, ErrCaptureUnavailable):
-		w.log.Warn("evidence capture is off", "component", "fleet-agent", "reason", err.Error())
-	case err != nil:
-		w.log.Error("evidence capture could not start", "component", "fleet-agent", "err", err)
-	default:
-		w.capt = c
-		if w.cfg.CgroupRoot == "" {
-			w.log.Warn("evidence capture has no cgroup root: sessions run without cgroups and are not captured", "component", "fleet-agent")
+		if eff.Reset {
+			eff = w.cfg.Capture
 		}
 	}
-	w.bindPublicIP(w.capt)
-	w.bindDiskState(w.capt)
+	if err := eff.Validate(); err != nil {
+		return err
+	}
+	if w.capSet && !w.capPending && reflect.DeepEqual(eff, w.capCfg) {
+		return nil
+	}
+	w.capDesired = eff
+	w.capSet = true
+	w.capEpoch++
+	w.capPending = true
+	// A pending first native activation must not silently use the legacy policy.
+	if eff.StorageConfig.Native() && !w.capCfg.StorageConfig.Native() && w.capt != nil {
+		w.queueRetirementLocked()
+	}
+	if eff.Disabled {
+		w.queueRetirementLocked()
+	}
+	w.scheduleCaptureLocked()
+	w.log.Info("capture settings accepted; reconciliation pending", "desired", eff.StorageFormat, "active", w.capCfg.StorageFormat, "pending", true)
+	return nil
 }
 
 // captureConfig maps the config-file/push shape to capture.Config.
 func captureConfig(cfg Config, c config.CaptureConfig, log *slog.Logger) capture.Config {
 	return capture.Config{
+		Storage:       c.StorageConfig,
 		DataDir:       cfg.DataDir,
 		Machine:       cfg.MachineID,
 		TrimThreshold: c.TrimThresholdBytes,
@@ -160,10 +165,10 @@ func captureConfig(cfg Config, c config.CaptureConfig, log *slog.Logger) capture
 // capability is checked here, up front, so an unprivileged agent says so once
 // instead of failing every session (and never starts the public-IP refresh).
 func liveFactory(ctx context.Context, cfg capture.Config) (Capturer, error) {
-	if os.Geteuid() != 0 {
+	if !cfg.Storage.Native() && os.Geteuid() != 0 {
 		return nil, fmt.Errorf("%w: needs root (CAP_NET_ADMIN)", ErrCaptureUnavailable)
 	}
-	if _, err := osexec.LookPath("nft"); err != nil {
+	if _, err := osexec.LookPath("nft"); !cfg.Storage.Native() && err != nil {
 		return nil, fmt.Errorf("%w: the nft binary was not found", ErrCaptureUnavailable)
 	}
 	c, err := capture.NewController(cfg)
@@ -205,3 +210,7 @@ func (l liveCapturer) SetOnDiskState(fn func(capture.DiskStatus)) (capture.DiskS
 }
 
 func (l liveCapturer) CheckDisk() (capture.DiskStatus, error) { return l.c.CheckDisk() }
+
+func (l liveCapturer) Retire() <-chan struct{} { return l.c.Retire() }
+
+func (l liveCapturer) NativeStorage() bool { return l.c.NativeStorage() }

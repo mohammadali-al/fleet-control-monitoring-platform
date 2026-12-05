@@ -418,7 +418,12 @@ func ValidateRecord(r Record, legacy bool) error {
 		return e
 	}
 	if !legacy {
-		if e = require(f, 1, 2, 3, 4, 5, 6, 10, 11, 12, 14); e != nil {
+		// Attribution can be unknown before a reflector/route result exists.
+		// Presence remains mandatory; null never substitutes a packet endpoint.
+		if _, ok := f[14]; !ok {
+			return Corrupt
+		}
+		if e = require(f, 1, 2, 3, 4, 5, 6, 10, 11, 12); e != nil {
 			return e
 		}
 	}

@@ -3,6 +3,7 @@
 package capture
 
 import (
+	"encoding/binary"
 	"log/slog"
 	"os"
 	"testing"
@@ -57,5 +58,24 @@ func TestLiveSourceCloseUnblocksReader(t *testing.T) {
 	// A second Close must be a harmless no-op.
 	if err := s.Close(); err != nil {
 		t.Errorf("second Close: %v", err)
+	}
+}
+
+// Synthetic attribute dispatch only: no socket/NFLOG/cgroup is created.
+func TestNativeSourceQueueOverflowSeparateFromKernelNotifications(t *testing.T) {
+	s := &liveSource{pkts: make(chan capturedPacket, 1)}
+	payload := []byte{0x45, 0, 0, 0}
+	body := make([]byte, 8+len(payload))
+	binary.LittleEndian.PutUint16(body[4:6], uint16(4+len(payload)))
+	binary.LittleEndian.PutUint16(body[6:8], nfulaPayload)
+	copy(body[8:], payload)
+	s.forward(body)
+	s.forward(body)
+	if s.Drops() != 1 {
+		t.Fatal("queue overflow not exact", s.Drops())
+	}
+	s.overruns.Add(1)
+	if s.Drops() != 1 || s.KernelOverruns() != 1 {
+		t.Fatal("kernel notifications became lost packets")
 	}
 }

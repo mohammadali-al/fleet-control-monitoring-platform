@@ -26,7 +26,7 @@ func TestLoadSample(t *testing.T) {
 	}
 	want := Config{
 		Server: ServerConfig{ListenAddr: DefaultListenAddr, Log: LogConfig{Level: "debug", Format: "json"}},
-		Agent:  AgentConfig{Role: "monitor", Log: LogConfig{Level: "warn", Format: "text"}},
+		Agent:  AgentConfig{Role: "monitor", Log: LogConfig{Level: "warn", Format: "text"}, Capture: CaptureConfig{StorageConfig: StorageConfig{StorageFormat: "legacy", CompressionLevel: 1, BlockTargetBytes: 1048576, MaxActiveSessions: 4, MemoryBudgetBytes: 1073741824, ScratchBudgetBytes: 268435456}}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)

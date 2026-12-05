@@ -60,24 +60,39 @@ type worker struct {
 	base context.Context
 	stop context.CancelFunc
 
-	mu        sync.Mutex // guards everything below
-	closed    bool
-	secret    string // the applied gate secret (memory only, never logged)
-	ex        *exec.Executor
-	retired   []*exec.Executor // executors replaced by a secret change, kept until their sessions end
-	capCfg    config.CaptureConfig
-	capTried  bool // capCfg has been applied (successfully or not)
-	capt      Capturer
-	retCapt   []Capturer
-	ready     chan struct{} // closed when the first executor exists
-	readyOnce sync.Once
+	mu            sync.Mutex // guards everything below
+	closed        bool
+	secret        string // the applied gate secret (memory only, never logged)
+	ex            *exec.Executor
+	retired       []*exec.Executor // executors replaced by a secret change, kept until their sessions end
+	capCfg        config.CaptureConfig
+	capDesired    config.CaptureConfig
+	capPending    bool
+	capActivated  bool
+	capCompatible bool
+	capSet        bool
+	capEpoch      uint64
+	capWake       chan struct{}
+	capJobStarted bool
+	capIO         func(context.Context, string) error
+	capReplies    chan channel.Envelope
+	capStop       context.CancelFunc
+	capCleanup    []captureRetirement
+	capResources  *capture.Resources
+	capTried      bool // capCfg has been applied (successfully or not)
+	capt          Capturer
+	retCapt       []Capturer
+	ready         chan struct{} // closed when the first executor exists
+	readyOnce     sync.Once
 
 	cmu  sync.Mutex // guards caps and live
 	caps map[string]SessionCapture
 	live map[string]struct{} // sessions running now (the idle-push condition)
 
-	ev     *evidence.Agent // evidence sync endpoint (evidence.go); nil when unavailable
-	evDone chan struct{}   // closed when the idle-push loop has ended
+	ev            *evidence.Agent // evidence sync endpoint (evidence.go); nil when unavailable
+	evDone        chan struct{}
+	recoveryMu    sync.Mutex
+	recoveryReady bool // closed when the idle-push loop has ended
 
 	svcMu sync.Mutex // guards svc
 	svc   ServiceController
@@ -109,11 +124,12 @@ func newWorker(cfg Config) *worker {
 	w := &worker{
 		cfg: cfg, log: cfg.Logger, sender: &lazySender{},
 		base: base, stop: stop,
-		ready:      make(chan struct{}),
-		caps:       map[string]SessionCapture{},
-		live:       map[string]struct{}{},
-		svc:        defaultServiceController(),
-		resSampler: watchdog.NewSystemSampler("", ""),
+		capResources: capture.NewResources(),
+		ready:        make(chan struct{}),
+		caps:         map[string]SessionCapture{},
+		live:         map[string]struct{}{},
+		svc:          defaultServiceController(),
+		resSampler:   watchdog.NewSystemSampler("", ""),
 	}
 	w.pip = newPublicIPReporter(w.sender, w.log, func() context.Context {
 		w.mu.Lock()
@@ -127,6 +143,7 @@ func newWorker(cfg Config) *worker {
 		defer w.mu.Unlock()
 		return w.base
 	}, w.serviceController, cfg.Update)
+	w.capResources.Configure(cfg.Capture.StorageConfig)
 	w.initEvidence()
 	return w
 }
@@ -142,6 +159,9 @@ func (w *worker) serviceController() ServiceController {
 func (w *worker) start(ctx context.Context) {
 	w.stop()
 	w.base, w.stop = context.WithCancel(ctx)
+	w.mu.Lock()
+	w.scheduleCaptureLocked()
+	w.mu.Unlock()
 	w.startEvidence()
 	w.startDiskMonitor()
 	w.startResourceMonitor()
@@ -154,6 +174,10 @@ func (w *worker) start(ctx context.Context) {
 // onConnect runs when the main server's connection is established: it asks for
 // the config (the server answers with a config message).
 func (w *worker) onConnect(peer string) {
+	w.mu.Lock()
+	w.capCompatible = false
+	w.scheduleCaptureLocked()
+	w.mu.Unlock()
 	if w.ev != nil {
 		w.ev.ResetConnection()
 	}
@@ -180,6 +204,7 @@ func (w *worker) onConnect(peer string) {
 
 // handle is the channel.Handler. It never blocks on a running command.
 func (w *worker) handle(ctx context.Context, env channel.Envelope) {
+	w.observeCaptureTransport(env.Transport)
 	if w.ev != nil {
 		w.ev.ObserveTransport(env.Transport)
 	}
@@ -271,13 +296,15 @@ func (w *worker) shutdown() {
 	if w.ex != nil {
 		exs = append(exs, w.ex)
 	}
+	w.mu.Unlock()
+
+	w.wg.Wait()
+	w.mu.Lock()
 	capts := append([]Capturer(nil), w.retCapt...)
 	if w.capt != nil {
 		capts = append(capts, w.capt)
 	}
 	w.mu.Unlock()
-
-	w.wg.Wait()
 	if w.evDone != nil {
 		<-w.evDone
 	}
@@ -315,7 +342,10 @@ func (w *worker) sessionStart(s *exec.Session) {
 		return
 	}
 	cg := s.CgroupPath()
-	if cg == "" {
+	w.mu.Lock()
+	native := w.capDesired.StorageConfig.Native()
+	w.mu.Unlock()
+	if cg == "" && !native {
 		w.log.Debug("evidence capture skipped: session has no cgroup", "component", "fleet-agent", "session_id", s.ID)
 		return
 	}
@@ -334,9 +364,14 @@ func (w *worker) sessionStart(s *exec.Session) {
 func captureSession(c Capturer, s *exec.Session, cg string) (SessionCapture, error) {
 	if mc, ok := c.(metaCapturer); ok {
 		start := s.Info().Start
-		if start.IsZero() {
+		native := false
+		if nc, ok := c.(interface{ NativeStorage() bool }); ok {
+			native = nc.NativeStorage()
+		}
+		if start.IsZero() && !native {
 			start = time.Now()
 		}
+
 		return mc.CaptureWithMeta(s.ID, cg, capture.SessionMeta{
 			Command:    s.Command,
 			User:       s.User,
