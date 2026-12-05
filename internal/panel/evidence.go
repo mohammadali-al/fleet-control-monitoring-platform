@@ -1,29 +1,25 @@
 package panel
 
 import (
-	"bufio"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/capture"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidence"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/fleet"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/registry"
 )
 
-// Evidence page API (internal/evidence, T-0009): the session browser, packet
-// records of one session, pull + sync status, the segment manifest and
-// exports.
+// Evidence page API (internal/evidence, T-0009): the session browser, pull +
+// sync status, the segment manifest and exports. Packet detail is obtained only
+// through an explicit export (T-0106): no API path decodes packet records.
 //
 //	GET  /api/evidence/sessions?machine=&kind=&q=            sessions in the archive
-//	GET  /api/evidence/sessions/{machine}/{session}/records  first packet records of a session
+//	GET  /api/evidence/sessions/{machine}/{session}/records  export-required notice (no decoding)
 //	GET  /api/evidence/sync                                  per worker agent sync status + archive disk
 //	POST /api/evidence/pull {machine}                        start a pull (machine empty = every online worker)
 //	GET  /api/evidence/manifest/{machine}                    archived segments of a machine
@@ -46,13 +42,57 @@ type evSession struct {
 	Started  time.Time `json:"started"`
 	Ended    time.Time `json:"ended"`
 	Segments int       `json:"segments"`
-	// Packets is the number of captured records belonging to this session
-	// across its segments (exact even when Shared is true).
-	Packets int    `json:"packets"`
-	Shared  bool   `json:"shared"`
-	Dropped uint64 `json:"dropped"`
+	// Packets is the number of captured records attributed to this session from
+	// binary metadata and manifest counts (never by decoding packet records).
+	// When PacketsKnown is false the exact count is unavailable — a legacy
+	// segment shared across sessions hides the per-session split until an
+	// explicit offline conversion builds its metadata — and Packets is only the
+	// known lower bound, not an exact total. The UI shows it as unknown/partial.
+	Packets      int  `json:"packets"`
+	PacketsKnown bool `json:"packets_known"`
+	Shared       bool `json:"shared"`
+	// Dropped is the summed drop count of the session's segments; DroppedKnown
+	// is false when a contributing segment carries no drop summary.
+	Dropped      uint64 `json:"dropped"`
+	DroppedKnown bool   `json:"dropped_known"`
 	// Online is whether the worker agent is connected now.
 	Online bool `json:"online"`
+}
+
+// segmentSessionPackets returns the per-session record counts a segment
+// contributes, from binary metadata and manifest counts only — never by
+// decoding packet records. known is false when the segment carries no usable
+// per-session summary (a legacy object, or a legacy segment shared across
+// sessions): the caller must then treat the session's count as unavailable
+// rather than inventing a zero or an exact total.
+func segmentSessionPackets(arch *evidence.Archive, machine string, seg evidence.ArchivedSegment, ids []string) (counts map[string]int, known bool) {
+	switch seg.Format {
+	case "fev":
+		stats, err := arch.SessionSegmentStats(machine, seg)
+		if err != nil {
+			return nil, false
+		}
+		counts = map[string]int{}
+		for _, id := range ids {
+			st, ok := stats[id]
+			if !ok {
+				return nil, false
+			}
+			counts[id] = st.Records
+		}
+		return counts, true
+	case "legacy":
+		// Byte-preserved legacy object in the binary store: no metadata until an
+		// explicit offline conversion builds it.
+		return nil, false
+	default:
+		// Classic NDJSON segment: the manifest's whole-segment record count is
+		// authoritative only when the segment belongs to a single session.
+		if len(ids) == 1 {
+			return map[string]int{ids[0]: seg.Records}, true
+		}
+		return nil, false
+	}
 }
 
 func (s *server) evSessions(w http.ResponseWriter, r *http.Request, ob observer, o *fleet.Observe) {
@@ -90,20 +130,14 @@ func (s *server) evSessions(w http.ResponseWriter, r *http.Request, ob observer,
 			if len(ids) == 0 {
 				ids = []string{seg.Session}
 			}
-			var counts map[string]int
-			if len(ids) > 1 {
-				var cerr error
-				counts, cerr = sessionPacketCounts(o.Archive, machine, seg)
-				if cerr != nil {
-					s.log.Warn("evidence: count shared segment records", "component", "panel", "machine", machine, "file", seg.File, "err", cerr)
-					counts = nil
-				}
-			}
+			counts, known := segmentSessionPackets(o.Archive, machine, seg, ids)
+			shared := len(ids) > 1
 			for _, id := range ids {
 				key := machine + "/" + id
 				e := agg[key]
 				if e == nil {
-					e = &evSession{Session: id, Machine: machine, Started: seg.StartTime, Ended: seg.EndTime, Online: online[machine]}
+					e = &evSession{Session: id, Machine: machine, Started: seg.StartTime, Ended: seg.EndTime,
+						Online: online[machine], PacketsKnown: true, DroppedKnown: true}
 					if c, ok := cmds[id]; ok {
 						e.Kind, e.Command, e.User = c.Mode, c.Command, c.User
 					}
@@ -116,13 +150,16 @@ func (s *server) evSessions(w http.ResponseWriter, r *http.Request, ob observer,
 					e.Ended = seg.EndTime
 				}
 				e.Segments++
-				if counts != nil {
+				if known {
 					e.Packets += counts[id]
+					e.Dropped += seg.Dropped
 				} else {
-					e.Packets += seg.Records
+					// Do not coerce a missing per-session summary to zero; mark
+					// the total unavailable and leave Packets as the known floor.
+					e.PacketsKnown = false
+					e.DroppedKnown = false
 				}
-				e.Dropped += seg.Dropped
-				if len(ids) > 1 {
+				if shared {
 					e.Shared = true
 				}
 			}
@@ -147,98 +184,42 @@ func (s *server) evSessions(w http.ResponseWriter, r *http.Request, ob observer,
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": out})
 }
 
-type evRecord struct {
-	Time          time.Time `json:"time"`
-	Protocol      string    `json:"protocol"`
-	Src           string    `json:"src"`
-	Dst           string    `json:"dst"`
-	Flags         string    `json:"flags,omitempty"`
-	Seq           uint32    `json:"seq,omitempty"`
-	Ack           uint32    `json:"ack,omitempty"`
-	PayloadStatus string    `json:"payload_status"`
-	PayloadBytes  int       `json:"payload_bytes"`
-	PayloadSHA256 string    `json:"payload_sha256"`
-	PayloadHead   []byte    `json:"payload_head,omitempty"`
-	SrcIPUsed     string    `json:"src_ip_used,omitempty"`
-}
-
-func sessionPacketCounts(arch *evidence.Archive, machine string, seg evidence.ArchivedSegment) (map[string]int, error) {
-	f, err := arch.OpenSegment(machine, seg)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	counts := map[string]int{}
-	br := bufio.NewReaderSize(f, 64<<10)
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			var row struct {
-				SessionID string `json:"session_id"`
-			}
-			if jerr := json.Unmarshal(line, &row); jerr != nil {
-				return nil, jerr
-			}
-			counts[row.SessionID]++
-		}
-		if err == io.EOF {
-			return counts, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-}
-
-const (
-	defaultRecordLimit = 200
-	maxRecordLimit     = 2000
-)
-
-var errEnough = errors.New("enough records")
-
-// evRecords returns the first records of one session. The archive only offers
-// a streaming export, so the JSON export is read through a pipe and closed once
-// enough records have been decoded.
+// evRecords no longer previews packet records: reading packet bytes is reserved
+// for an explicit operator export (T-0106, binary-evidence-storage contract), so
+// ordinary Evidence-page navigation never decodes evidence. It verifies the
+// session exists (from the segment index, no decode) and returns an explicit
+// export-required notice naming the export the operator can run.
 func (s *server) evRecords(w http.ResponseWriter, r *http.Request, _ observer, o *fleet.Observe) {
 	if o.Archive == nil {
 		notConfigured(w, "the evidence archive")
 		return
 	}
 	machine, session := r.PathValue("machine"), r.PathValue("session")
-	limit := defaultRecordLimit
-	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 {
-		limit = min(v, maxRecordLimit)
-	}
 	segs, err := o.Archive.Segments(machine)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, errBody("unknown machine in the archive"))
 		return
 	}
-	sel := evidence.Selector{Machine: machine, Session: session}
-	pr, pw := io.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, err := evidence.ExportJSON(pw, o.Archive, sel)
-		pw.CloseWithError(err) // nil closes with EOF
-	}()
-	recs, total, derr := decodeRecords(pr, limit)
-	_ = pr.CloseWithError(errEnough)
-	<-done
-	if derr != nil && !errors.Is(derr, errEnough) {
-		s.log.Warn("evidence: read records", "component", "panel", "machine", machine, "session", session, "err", derr)
-		writeJSON(w, http.StatusBadGateway, errBody("the archive could not be read: "+derr.Error()))
-		return
-	}
-	// A segment is filed in the archive only after its SHA-256 matched, so
-	// every archived segment of the session counts as verified.
-	count := 0
+	// A segment is filed only after its SHA-256 matched, so every archived
+	// segment of the session is already verified. Count membership from the
+	// index, including segments whose membership is not yet attributed.
+	count, membershipKnown := 0, true
 	for _, sg := range segs {
-		for _, id := range append([]string{sg.Session}, sg.Sessions...) {
+		ids := sg.Sessions
+		if len(ids) == 0 {
+			ids = []string{sg.Session}
+		}
+		matched := false
+		for _, id := range ids {
 			if id == session {
-				count++
+				matched = true
 				break
+			}
+		}
+		if matched {
+			count++
+			if !sg.MembershipKnown {
+				membershipKnown = false
 			}
 		}
 	}
@@ -246,41 +227,15 @@ func (s *server) evRecords(w http.ResponseWriter, r *http.Request, _ observer, o
 		writeJSON(w, http.StatusNotFound, errBody("no such session in the archive"))
 		return
 	}
+	export := "/api/evidence/export?format=pcapng&machine=" + url.QueryEscape(machine) + "&session=" + url.QueryEscape(session)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"machine": machine, "session": session, "records": recs, "returned": len(recs), "more": total > len(recs),
-		"segments": count,
+		"machine": machine, "session": session, "segments": count,
+		"export_required":  true,
+		"membership_known": membershipKnown,
+		"formats":          []string{"pcapng", "csv", "json"},
+		"export":           export,
+		"detail":           "Packet records stay binary at rest. Export this session to pcapng, CSV or JSON to read packet detail.",
 	})
-}
-
-// decodeRecords reads up to limit records from the JSON array stream and
-// reports how many it saw (stopping one past the limit to know there is more).
-func decodeRecords(rd io.Reader, limit int) ([]evRecord, int, error) {
-	dec := json.NewDecoder(rd)
-	if _, err := dec.Token(); err != nil { // '['
-		return nil, 0, err
-	}
-	out := []evRecord{}
-	total := 0
-	for dec.More() {
-		var row struct {
-			Machine string `json:"machine"`
-			capture.Record
-		}
-		if err := dec.Decode(&row); err != nil {
-			return out, total, err
-		}
-		total++
-		if len(out) >= limit {
-			return out, total, nil
-		}
-		rec := row.Record
-		out = append(out, evRecord{
-			Time: rec.Timestamp, Protocol: rec.Protocol, Src: rec.Src, Dst: rec.Dst, Flags: rec.Flags,
-			Seq: rec.Seq, Ack: rec.Ack, PayloadStatus: rec.PayloadStatus, PayloadBytes: rec.PayloadBytesFull,
-			PayloadSHA256: rec.PayloadSHA256, PayloadHead: rec.PayloadHead, SrcIPUsed: rec.SrcIPUsed,
-		})
-	}
-	return out, total, nil
 }
 
 type evSyncRow struct {
@@ -389,13 +344,17 @@ func (s *server) evManifest(w http.ResponseWriter, r *http.Request, _ observer, 
 		End     time.Time `json:"end"`
 		Bytes   int64     `json:"bytes"`
 		Records int       `json:"records"`
-		Dropped uint64    `json:"dropped"`
-		SHA256  string    `json:"sha256"`
+		// RecordsKnown is false for a byte-preserved legacy object with no
+		// metadata; the UI shows an unknown record count rather than zero.
+		RecordsKnown bool   `json:"records_known"`
+		Dropped      uint64 `json:"dropped"`
+		SHA256       string `json:"sha256"`
 	}
 	out := make([]seg, 0, len(segs))
 	for _, sg := range segs {
+		recordsKnown := sg.Format != "legacy"
 		out = append(out, seg{File: sg.File, Session: sg.Session, Start: sg.StartTime, End: sg.EndTime,
-			Bytes: sg.Bytes, Records: sg.Records, Dropped: sg.Dropped, SHA256: sg.SHA256})
+			Bytes: sg.Bytes, Records: sg.Records, RecordsKnown: recordsKnown, Dropped: sg.Dropped, SHA256: sg.SHA256})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"machine": machine, "segments": out})
 }

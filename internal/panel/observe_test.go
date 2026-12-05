@@ -369,21 +369,16 @@ func TestEvidenceLive(t *testing.T) {
 		t.Errorf("machine filter = %+v", sess.Sessions)
 	}
 
-	// Packet records of one session.
-	var recs struct {
-		Records  []evRecord `json:"records"`
-		More     bool       `json:"more"`
-		Segments int        `json:"segments"`
+	// Packet detail requires an explicit export (T-0106): /records never decodes
+	// packet records, it returns an export-required notice for a known session.
+	var rec struct {
+		ExportRequired bool     `json:"export_required"`
+		Segments       int      `json:"segments"`
+		Formats        []string `json:"formats"`
+		Export         string   `json:"export"`
 	}
-	if code, _ := e.req("GET", "/api/evidence/sessions/w1/s-100/records", nil, &recs); code != 200 || len(recs.Records) != 3 || recs.More || recs.Segments != 1 {
-		t.Fatalf("records = %d %+v", code, recs)
-	}
-	if r := recs.Records[0]; r.Protocol != "TCP" || !strings.HasSuffix(r.Dst, ":443") || r.PayloadSHA256 == "" || r.SrcIPUsed != "10.0.0.5" {
-		t.Errorf("record = %+v", r)
-	}
-	e.req("GET", "/api/evidence/sessions/w1/s-100/records?limit=2", nil, &recs)
-	if len(recs.Records) != 2 || !recs.More {
-		t.Errorf("limited records = %d more=%v", len(recs.Records), recs.More)
+	if code, _ := e.req("GET", "/api/evidence/sessions/w1/s-100/records", nil, &rec); code != 200 || !rec.ExportRequired || rec.Segments != 1 || len(rec.Formats) != 3 || rec.Export == "" {
+		t.Fatalf("records export-required = %d %+v", code, rec)
 	}
 	if code, _ := e.req("GET", "/api/evidence/sessions/w1/s-nope/records", nil, nil); code != 404 {
 		t.Errorf("unknown session = %d, want 404", code)

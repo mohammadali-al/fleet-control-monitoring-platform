@@ -1,19 +1,14 @@
 package panel
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/capture"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/channel"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidence"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/fleet"
@@ -412,11 +407,19 @@ type discoveredSession struct {
 	end       time.Time
 }
 
+// discoverArchiveSessions lists the sessions held in the archive for the test's
+// workers, from the binary segment index only — it never opens a packet-record
+// decoder (T-0106). Per-record maneuver attribution (run id, item id) is not in
+// the metadata index, so discovered sessions carry none: the caller labels them
+// with default command text and a captured mode. Session time bounds come from
+// the finalized container metadata when available, else from the segment's
+// index start/end. runID no longer filters discovery (it cannot be read from
+// metadata); the window does.
 func discoverArchiveSessions(
 	archive *evidence.Archive,
 	workerIDs []string,
 	from, to time.Time,
-	runID string,
+	_ string,
 	alreadySeen map[string]bool,
 ) []discoveredSession {
 	held, err := archive.Machines()
@@ -432,6 +435,29 @@ func discoverArchiveSessions(
 	found := map[key]*discoveredSession{}
 	var order []key
 
+	windowed := !from.IsZero() && !to.IsZero()
+	see := func(machine, session string, start, end time.Time) {
+		if session == "" || session == evidence.UnattributedSession || alreadySeen[session] {
+			return
+		}
+		if windowed && (end.Before(from) || start.After(to)) {
+			return
+		}
+		k := key{machine, session}
+		ds := found[k]
+		if ds == nil {
+			found[k] = &discoveredSession{sessionID: session, machine: machine, start: start.UTC(), end: end.UTC()}
+			order = append(order, k)
+			return
+		}
+		if start.Before(ds.start) {
+			ds.start = start.UTC()
+		}
+		if end.After(ds.end) {
+			ds.end = end.UTC()
+		}
+	}
+
 	for _, machine := range workerIDs {
 		if !inArchive[machine] {
 			continue
@@ -441,56 +467,28 @@ func discoverArchiveSessions(
 			continue
 		}
 		for _, seg := range segs {
-			if !from.IsZero() && !to.IsZero() && (seg.EndTime.Before(from) || seg.StartTime.After(to)) {
+			if windowed && (seg.EndTime.Before(from) || seg.StartTime.After(to)) {
 				continue
 			}
-			f, err := archive.OpenSegment(machine, seg)
-			if err != nil {
-				continue
+			if !seg.MembershipKnown {
+				continue // unattributed membership: cannot name a session without a decode
 			}
-			_ = scanSegmentRecords(f, func(rec capture.Record) {
-				if rec.SessionID == "" || alreadySeen[rec.SessionID] {
-					return
-				}
-				if runID != "" && rec.RunID != "" {
-					if rec.RunID != runID {
-						return
+			var stats map[string]evidence.SessionSegmentStat
+			if seg.Format == "fev" {
+				stats, _ = archive.SessionSegmentStats(machine, seg)
+			}
+			for _, id := range segmentSessions(seg) {
+				start, end := seg.StartTime, seg.EndTime
+				if st, ok := stats[id]; ok {
+					if !st.Start.IsZero() {
+						start = st.Start
 					}
-				} else if !from.IsZero() && !to.IsZero() {
-					if rec.Timestamp.Before(from) || rec.Timestamp.After(to) {
-						return
+					if !st.End.IsZero() {
+						end = st.End
 					}
 				}
-				k := key{machine, rec.SessionID}
-				ds := found[k]
-				if ds == nil {
-					ds = &discoveredSession{
-						sessionID: rec.SessionID,
-						machine:   machine,
-						itemID:    rec.ItemID,
-						runID:     rec.RunID,
-						start:     rec.Timestamp.UTC(),
-						end:       rec.Timestamp.UTC(),
-					}
-					found[k] = ds
-					order = append(order, k)
-					return
-				}
-				ts := rec.Timestamp.UTC()
-				if ts.Before(ds.start) {
-					ds.start = ts
-				}
-				if ts.After(ds.end) {
-					ds.end = ts
-				}
-				if ds.itemID == "" && rec.ItemID != "" {
-					ds.itemID = rec.ItemID
-				}
-				if ds.runID == "" && rec.RunID != "" {
-					ds.runID = rec.RunID
-				}
-			})
-			_ = f.Close()
+				see(machine, id, start, end)
+			}
 		}
 	}
 
@@ -499,25 +497,6 @@ func discoverArchiveSessions(
 		out = append(out, *found[k])
 	}
 	return out
-}
-
-func scanSegmentRecords(r io.Reader, fn func(capture.Record)) error {
-	br := bufio.NewReaderSize(r, 64<<10)
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
-			var rec capture.Record
-			if jerr := json.Unmarshal(line, &rec); jerr == nil {
-				fn(rec)
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
 }
 
 func alignmentFromManeuverRun(run *fleet.ManeuverRun) *report.Alignment {

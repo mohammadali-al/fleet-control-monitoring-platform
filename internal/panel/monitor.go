@@ -1,11 +1,8 @@
 package panel
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"slices"
 	"sort"
@@ -139,9 +136,14 @@ func (a *monAgent) stallFrom(h *fleet.MonitorHealth) {
 const overlayIntervals = 12
 
 type monInterval struct {
-	Start   time.Time `json:"start"`
-	End     time.Time `json:"end"`
-	Packets int       `json:"packets"`
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`
+	// Packets is the summed archived packet count of this interval over the
+	// sessions whose per-interval count is known from binary metadata.
+	// PacketsKnown is false when a contributing bin is unavailable, so the UI
+	// does not read the sum as an exact total.
+	Packets      int  `json:"packets"`
+	PacketsKnown bool `json:"packets_known"`
 }
 
 type monCommand struct {
@@ -152,12 +154,16 @@ type monCommand struct {
 	Mode    string     `json:"mode"`
 	Start   time.Time  `json:"start"`
 	End     *time.Time `json:"end,omitempty"` // nil: still running
-	// Packets is the archived packet count of the session; nil until its
-	// evidence has been pulled to the main server.
+	// Packets is the archived packet count of the session from binary metadata
+	// (never a packet decode); nil when no evidence is archived yet OR when the
+	// exact count is unavailable (a legacy object, or a legacy segment shared
+	// across sessions). It is never coerced to zero.
 	Packets *int `json:"packets"`
-	// IntervalPackets holds the archived packet count for this session in
-	// each of the live window's intervals; nil until evidence is archived.
-	IntervalPackets []int `json:"interval_packets,omitempty"`
+	// IntervalPackets holds the archived packet count for this session in each
+	// of the live window's intervals. It is nil until evidence is archived; a
+	// nil element is an interval whose count the whole-second metadata index
+	// cannot answer (unknown), never a coerced zero.
+	IntervalPackets []*int `json:"interval_packets,omitempty"`
 }
 
 func (s *server) monLive(w http.ResponseWriter, r *http.Request, _ observer, o *fleet.Observe) {
@@ -487,133 +493,75 @@ func buildIntervals(since, now time.Time) []monInterval {
 	return intervals
 }
 
-func intervalIndex(ts, since, now time.Time, step time.Duration) (int, bool) {
-	if step <= 0 || ts.Before(since) || ts.After(now) {
-		return 0, false
-	}
-	idx := int(ts.Sub(since) / step)
-	if idx >= overlayIntervals {
-		idx = overlayIntervals - 1
-	}
-	return idx, true
-}
-
+// populateCommandPacketStats fills each live command's archived packet total and
+// per-interval overlay from binary container metadata only — it never opens a
+// packet-record decoder. A session's total comes from an all-time metadata
+// query; each overlay interval from a whole-second windowed query. Any figure
+// the index cannot answer exactly (a legacy object, a legacy shared segment, or
+// a sub-second interval boundary) is left unknown (nil), never coerced to zero.
 func populateCommandPacketStats(arch *evidence.Archive, cmds []monCommand, intervals []monInterval, since, now time.Time) {
-	type sessKey struct{ machine, session string }
-	byMachine := map[string]map[string]bool{}
-	for _, c := range cmds {
-		m := byMachine[c.Machine]
-		if m == nil {
-			m = map[string]bool{}
-			byMachine[c.Machine] = m
-		}
-		m[c.Session] = true
-	}
-	totals := map[sessKey]int{}
-	found := map[sessKey]bool{}
-	bins := map[sessKey][]int{}
-	step := now.Sub(since) / overlayIntervals
-
-	for machine, wanted := range byMachine {
-		segs, err := arch.Segments(machine)
-		if err != nil {
-			continue
-		}
-		for _, sg := range segs {
-			ids := segmentSessions(sg)
-			var matched []string
-			for _, id := range ids {
-				if wanted[id] {
-					matched = append(matched, id)
-				}
-			}
-			if len(matched) == 0 {
-				continue
-			}
-			for _, id := range matched {
-				k := sessKey{machine, id}
-				found[k] = true
-				if bins[k] == nil {
-					bins[k] = make([]int, overlayIntervals)
-				}
-			}
-			shared := len(ids) > 1
-			inWindow := !sg.EndTime.Before(since) && !sg.StartTime.After(now)
-			if !shared && !inWindow {
-				totals[sessKey{machine, matched[0]}] += sg.Records
-				continue
-			}
-			f, err := arch.OpenSegment(machine, sg)
-			if err != nil {
-				if !shared {
-					totals[sessKey{machine, matched[0]}] += sg.Records
-				}
-				continue
-			}
-			br := bufio.NewReaderSize(f, 64<<10)
-			for {
-				line, rerr := br.ReadBytes('\n')
-				if len(line) > 0 {
-					var row struct {
-						SessionID string    `json:"session_id"`
-						Timestamp time.Time `json:"timestamp"`
-					}
-					if jerr := json.Unmarshal(line, &row); jerr == nil && wanted[row.SessionID] {
-						k := sessKey{machine, row.SessionID}
-						totals[k]++
-						if idx, ok := intervalIndex(row.Timestamp, since, now, step); ok {
-							bins[k][idx]++
-							intervals[idx].Packets++
-						}
-					}
-				}
-				if rerr == io.EOF {
-					break
-				}
-				if rerr != nil {
-					break
-				}
-			}
-			_ = f.Close()
-		}
+	for i := range intervals {
+		intervals[i].PacketsKnown = true
 	}
 	for i := range cmds {
-		k := sessKey{cmds[i].Machine, cmds[i].Session}
-		if found[k] {
-			n := totals[k]
-			cmds[i].Packets = &n
-			cmds[i].IntervalPackets = bins[k]
+		machine, session := cmds[i].Machine, cmds[i].Session
+		if !sessionArchived(arch, machine, session) {
+			continue // no evidence on the main server yet
 		}
-	}
-}
-
-// archivedPackets counts the archived records belonging to session on machine;
-// ok is false when none of its evidence is on the main server yet. When a
-// segment is shared across multiple sessions, only records of session are
-// counted.
-func archivedPackets(o *fleet.Observe, machine, session string) (int, bool) {
-	segs, err := o.Archive.Segments(machine)
-	if err != nil {
-		return 0, false
-	}
-	n, found := 0, false
-	for _, sg := range segs {
-		ids := segmentSessions(sg)
-		if !slices.Contains(ids, session) {
-			continue
-		}
-		found = true
-		if len(ids) <= 1 {
-			n += sg.Records
-			continue
-		}
-		counts, err := sessionPacketCounts(o.Archive, machine, sg)
+		total, err := arch.SessionTotalsFor(machine, session, time.Time{}, time.Time{})
 		if err != nil {
 			continue
 		}
-		n += counts[session]
+		if total.Known {
+			n := total.Records
+			cmds[i].Packets = &n
+		} // else leave Packets nil: exact total unavailable, never 0
+
+		bins := make([]*int, len(intervals))
+		for j := range intervals {
+			w, err := arch.SessionTotalsFor(machine, session, intervals[j].Start, intervals[j].End)
+			if err != nil || !w.Known {
+				intervals[j].PacketsKnown = false
+				continue // nil bin: this interval's count is unavailable
+			}
+			n := w.Records
+			bins[j] = &n
+			intervals[j].Packets += n
+		}
+		cmds[i].IntervalPackets = bins
 	}
-	return n, found
+}
+
+// sessionArchived reports whether any archived segment on machine is attributed
+// to session (from the segment index, no decode). Unattributed membership does
+// not count as an attribution.
+func sessionArchived(arch *evidence.Archive, machine, session string) bool {
+	segs, err := arch.Segments(machine)
+	if err != nil {
+		return false
+	}
+	for _, sg := range segs {
+		if sg.MembershipKnown && slices.Contains(segmentSessions(sg), session) {
+			return true
+		}
+	}
+	return false
+}
+
+// archivedPackets returns the archived record count attributed to session on
+// machine from binary metadata only; known is false when no evidence is on the
+// main server yet or when the exact per-session count is unavailable (a legacy
+// object, or a legacy segment shared across sessions). It never decodes packets
+// and never coerces a missing count to zero.
+func archivedPackets(o *fleet.Observe, machine, session string) (int, bool) {
+	if !sessionArchived(o.Archive, machine, session) {
+		return 0, false
+	}
+	total, err := o.Archive.SessionTotalsFor(machine, session, time.Time{}, time.Time{})
+	if err != nil || !total.Known {
+		return 0, false
+	}
+	return total.Records, true
 }
 
 func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o *fleet.Observe) {

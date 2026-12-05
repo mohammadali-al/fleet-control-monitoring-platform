@@ -316,10 +316,13 @@ func TestProjectReportGenerationAndErrors(t *testing.T) {
 		},
 	}, 4)
 
+	// The unrelated run's evidence sits outside the test window. Metadata-only
+	// report discovery cannot read per-record run ids, so it scopes by time
+	// window + worker; an out-of-window segment is excluded without decoding.
 	otherSHA := commitReportSegment("seg-other.ndjson", []capture.Record{
 		{
 			SessionID:        "S-other-99",
-			Timestamp:        mid,
+			Timestamp:        winEnd.Add(time.Hour),
 			Protocol:         capture.ProtoTCP,
 			Src:              "10.0.0.1:42000",
 			Dst:              "203.0.113.50:80",
@@ -376,7 +379,10 @@ func TestProjectReportGenerationAndErrors(t *testing.T) {
 	if err := json.Unmarshal([]byte(m[1]), &embedded); err != nil {
 		t.Fatalf("unmarshal embedded report data: %v", err)
 	}
-	if embedded.TestID != "t-run" || embedded.Totals.Packets != 2 || embedded.Totals.Flows != 2 || embedded.Totals.Dropped != 4 {
+	// Packet totals for the single-session legacy segment are exact from the
+	// manifest count; flows need per-record metadata the legacy object lacks, so
+	// they are honestly unknown (never counted as an exact value).
+	if embedded.TestID != "t-run" || embedded.Totals.Packets != 2 || !embedded.Totals.PacketsKnown || embedded.Totals.FlowsKnown || embedded.Totals.Dropped != 4 {
 		t.Errorf("unexpected embedded totals: %+v", embedded.Totals)
 	}
 	if !embedded.Monitor.Available || embedded.Monitor.Probes != 3 || embedded.Monitor.OK != 2 {

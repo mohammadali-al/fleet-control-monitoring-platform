@@ -18,19 +18,15 @@
 package report
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/capture"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidence"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/monitor"
 )
@@ -197,35 +193,42 @@ type Data struct {
 	Notes []string `json:"notes,omitempty"`
 }
 
-// Totals are the headline numbers.
+// Totals are the headline numbers. The *Known flags mirror EvidenceData: false
+// means the figure is a known lower bound because some legacy evidence lacks the
+// metadata to count it exactly.
 type Totals struct {
-	Workers      int     `json:"workers"`
-	Commands     int     `json:"commands"`
-	Packets      int     `json:"packets"`
-	Flows        int     `json:"flows"`
-	PayloadBytes int64   `json:"payload_bytes"`
-	Dropped      uint64  `json:"dropped"`
-	PeakCores    float64 `json:"peak_cores"`
-	PeakRAMGB    float64 `json:"peak_ram_gb"`
-	Missed       int     `json:"missed"`
-	Watchdog     int     `json:"watchdog_events"`
-	Availability float64 `json:"availability_percent"` // -1 when no monitor data
+	Workers           int     `json:"workers"`
+	Commands          int     `json:"commands"`
+	Packets           int     `json:"packets"`
+	PacketsKnown      bool    `json:"packets_known"`
+	Flows             int     `json:"flows"`
+	FlowsKnown        bool    `json:"flows_known"`
+	PayloadBytes      int64   `json:"payload_bytes"`
+	PayloadBytesKnown bool    `json:"payload_bytes_known"`
+	Dropped           uint64  `json:"dropped"`
+	PeakCores         float64 `json:"peak_cores"`
+	PeakRAMGB         float64 `json:"peak_ram_gb"`
+	Missed            int     `json:"missed"`
+	Watchdog          int     `json:"watchdog_events"`
+	Availability      float64 `json:"availability_percent"` // -1 when no monitor data
 }
 
 // WorkerRow is one participating worker agent.
 type WorkerRow struct {
-	Machine   string  `json:"machine"`
-	Label     string  `json:"label,omitempty"`
-	Commands  int     `json:"commands"`
-	Packets   int     `json:"packets"`
-	Flows     int     `json:"flows"`
-	Dropped   uint64  `json:"dropped"`
-	Samples   int     `json:"usage_samples"`
-	MeanCores float64 `json:"mean_cores"`
-	PeakCores float64 `json:"peak_cores"`
-	MeanRAMGB float64 `json:"mean_ram_gb"`
-	PeakRAMGB float64 `json:"peak_ram_gb"`
-	Missed    bool    `json:"missed,omitempty"`
+	Machine      string  `json:"machine"`
+	Label        string  `json:"label,omitempty"`
+	Commands     int     `json:"commands"`
+	Packets      int     `json:"packets"`
+	PacketsKnown bool    `json:"packets_known"`
+	Flows        int     `json:"flows"`
+	FlowsKnown   bool    `json:"flows_known"`
+	Dropped      uint64  `json:"dropped"`
+	Samples      int     `json:"usage_samples"`
+	MeanCores    float64 `json:"mean_cores"`
+	PeakCores    float64 `json:"peak_cores"`
+	MeanRAMGB    float64 `json:"mean_ram_gb"`
+	PeakRAMGB    float64 `json:"peak_ram_gb"`
+	Missed       bool    `json:"missed,omitempty"`
 }
 
 // Point is one chart point: epoch milliseconds and a value.
@@ -255,19 +258,26 @@ type UsageData struct {
 }
 
 // CommandRow is one command with its packet / flow counts from the archive.
+// The *Known flags are false when the figure is unavailable from binary
+// metadata (a legacy object, or a legacy segment shared across sessions): the
+// renderer then shows "unknown", never a zero or an invented exact count. The
+// counts are derived from container metadata only — no packet records decoded.
 type CommandRow struct {
-	SessionID    string    `json:"session_id"`
-	Machine      string    `json:"machine"`
-	Command      string    `json:"command"`
-	User         string    `json:"user,omitempty"`
-	Mode         string    `json:"mode,omitempty"`
-	Start        time.Time `json:"start"`
-	End          time.Time `json:"end"`
-	ExitCode     int       `json:"exit_code"`
-	Packets      int       `json:"packets"`
-	Flows        int       `json:"flows"`
-	PayloadBytes int64     `json:"payload_bytes"`
-	Duration     string    `json:"duration"`
+	SessionID         string    `json:"session_id"`
+	Machine           string    `json:"machine"`
+	Command           string    `json:"command"`
+	User              string    `json:"user,omitempty"`
+	Mode              string    `json:"mode,omitempty"`
+	Start             time.Time `json:"start"`
+	End               time.Time `json:"end"`
+	ExitCode          int       `json:"exit_code"`
+	Packets           int       `json:"packets"`
+	PacketsKnown      bool      `json:"packets_known"`
+	Flows             int       `json:"flows"`
+	FlowsKnown        bool      `json:"flows_known"`
+	PayloadBytes      int64     `json:"payload_bytes"`
+	PayloadBytesKnown bool      `json:"payload_bytes_known"`
+	Duration          string    `json:"duration"`
 }
 
 // MonitorData is the availability and response-time view of the target's
@@ -291,39 +301,49 @@ type MonitorData struct {
 // SegmentRef is one archive segment the report relies on: the manifest entry
 // that pins its content hash.
 type SegmentRef struct {
-	Machine  string    `json:"machine"`
-	File     string    `json:"file"`
-	Path     string    `json:"path"` // <session>/<file> under archive/<machine>/
-	SHA256   string    `json:"sha256"`
-	Bytes    int64     `json:"bytes"`
-	Records  int       `json:"records"`
-	Dropped  uint64    `json:"dropped"`
-	Start    time.Time `json:"start_time"`
-	End      time.Time `json:"end_time"`
-	Sessions []string  `json:"sessions,omitempty"`
+	Machine string `json:"machine"`
+	File    string `json:"file"`
+	Path    string `json:"path"` // <session>/<file> under archive/<machine>/
+	SHA256  string `json:"sha256"`
+	Bytes   int64  `json:"bytes"`
+	Records int    `json:"records"`
+	// RecordsKnown is false for a byte-preserved legacy object with no metadata;
+	// the renderer shows its record count as unknown rather than zero.
+	RecordsKnown bool      `json:"records_known"`
+	Dropped      uint64    `json:"dropped"`
+	Start        time.Time `json:"start_time"`
+	End          time.Time `json:"end_time"`
+	Sessions     []string  `json:"sessions,omitempty"`
 }
 
 // MachineEvidence is one machine's evidence references.
 type MachineEvidence struct {
-	Machine  string       `json:"machine"`
-	Manifest string       `json:"manifest"` // archive-relative manifest path
-	Digest   string       `json:"manifest_digest"`
-	Dropped  uint64       `json:"dropped"`
-	Packets  int          `json:"packets"` // this test's packets on the machine
-	Flows    int          `json:"flows"`   // distinct flows among them
-	Segments []SegmentRef `json:"segments"`
+	Machine      string       `json:"machine"`
+	Manifest     string       `json:"manifest"` // archive-relative manifest path
+	Digest       string       `json:"manifest_digest"`
+	Dropped      uint64       `json:"dropped"`
+	Packets      int          `json:"packets"` // this test's packets on the machine
+	PacketsKnown bool         `json:"packets_known"`
+	Flows        int          `json:"flows"` // distinct flows among them
+	FlowsKnown   bool         `json:"flows_known"`
+	Segments     []SegmentRef `json:"segments"`
 }
 
 // EvidenceData is the hash / manifest-reference section plus drop counts.
+// PacketsKnown/FlowsKnown are false when any contributing figure was
+// unavailable from binary metadata; the totals are then a known lower bound,
+// not an exact count, and the renderer labels them accordingly.
 type EvidenceData struct {
-	Available bool              `json:"available"`
-	Root      string            `json:"archive_root,omitempty"`
-	Digest    string            `json:"digest,omitempty"` // over every machine digest
-	Machines  []MachineEvidence `json:"machines,omitempty"`
-	Segments  int               `json:"segments"`
-	Dropped   uint64            `json:"dropped"`
-	Packets   int               `json:"packets"`
-	Flows     int               `json:"flows"` // distinct (protocol, src, dst) across the test
+	Available    bool              `json:"available"`
+	Root         string            `json:"archive_root,omitempty"`
+	Digest       string            `json:"digest,omitempty"` // over every machine digest
+	Machines     []MachineEvidence `json:"machines,omitempty"`
+	Segments     int               `json:"segments"`
+	Dropped      uint64            `json:"dropped"`
+	Packets      int               `json:"packets"`
+	PacketsKnown bool              `json:"packets_known"`
+	Flows        int               `json:"flows"` // distinct (protocol, src, dst) across the test
+	FlowsKnown   bool              `json:"flows_known"`
 }
 
 // AgentAlign is one agent's start offset relative to the committed T.
@@ -479,11 +499,13 @@ func workerList(spec Spec, cmds []Command) []Worker {
 
 // ---- evidence ----
 
-// flowKey identifies a flow: the same tuple on two workers is two flows.
-type flowKey struct{ machine, proto, src, dst string }
-
+// gatherEvidence builds the evidence section from binary container metadata
+// only (T-0106): it lists segments and reads per-session record/payload/flow
+// summaries from the metadata/index, and never opens a packet-record decoder.
+// A figure that legacy evidence cannot answer exactly stays unknown (a *Known
+// flag of false) instead of being counted as zero or an invented exact total.
 func gatherEvidence(a *evidence.Archive, d *Data, workers []Worker, notes *[]string) EvidenceData {
-	ev := EvidenceData{}
+	ev := EvidenceData{PacketsKnown: true, FlowsKnown: true}
 	if a == nil {
 		return ev
 	}
@@ -497,8 +519,6 @@ func gatherEvidence(a *evidence.Archive, d *Data, workers []Worker, notes *[]str
 			bySession[id] = i
 		}
 	}
-	cmdFlows := make([]map[flowKey]bool, len(d.Commands))
-	allFlows := map[flowKey]bool{}
 
 	// Archive.Segments creates the machine's directory on first use; only ask
 	// for machines the archive already holds so a report never writes to it.
@@ -512,6 +532,31 @@ func gatherEvidence(a *evidence.Archive, d *Data, workers []Worker, notes *[]str
 		inArchive[m] = true
 	}
 
+	// Per-command packet/flow/payload totals from metadata only.
+	anyUnknown := false
+	for i := range d.Commands {
+		c := &d.Commands[i]
+		if c.SessionID == "" || c.Machine == "" || !inArchive[c.Machine] {
+			continue // nothing archived for this command: leave *Known false
+		}
+		tot, err := a.SessionTotalsFor(c.Machine, c.SessionID, time.Time{}, time.Time{})
+		if err != nil {
+			*notes = append(*notes, fmt.Sprintf("Evidence totals for %s/%s could not be read: %v", c.Machine, c.SessionID, err))
+			continue
+		}
+		c.Packets, c.PacketsKnown = tot.Records, tot.Known
+		c.PayloadBytes, c.PayloadBytesKnown = tot.FullBytes, tot.Known && tot.FullBytesKnown
+		flows, fknown, ferr := a.SessionFlows(c.Machine, c.SessionID)
+		if ferr != nil {
+			*notes = append(*notes, fmt.Sprintf("Flow union for %s/%s could not be read: %v", c.Machine, c.SessionID, ferr))
+		} else {
+			c.Flows, c.FlowsKnown = flows, fknown
+		}
+		if !c.PacketsKnown || !c.FlowsKnown {
+			anyUnknown = true
+		}
+	}
+
 	var machineDigests []string
 	for _, w := range workers {
 		if !inArchive[w.Machine] {
@@ -522,51 +567,42 @@ func gatherEvidence(a *evidence.Archive, d *Data, workers []Worker, notes *[]str
 			*notes = append(*notes, fmt.Sprintf("Evidence for %s could not be read: %v", w.Machine, err))
 			continue
 		}
-		me := MachineEvidence{Machine: w.Machine, Manifest: w.Machine + "/" + evidence.ArchiveManifestName}
-		machFlows := map[flowKey]bool{}
+		me := MachineEvidence{Machine: w.Machine, Manifest: w.Machine + "/" + evidence.ArchiveManifestName, PacketsKnown: true, FlowsKnown: true}
 		for _, s := range segs {
 			if !wantSegment(s, bySession, d.Start, d.End, len(d.Commands) == 0) {
 				continue
 			}
 			ref := SegmentRef{
 				Machine: w.Machine, File: s.File, Path: s.Path, SHA256: s.SHA256, Bytes: s.Bytes,
-				Records: s.Records, Dropped: s.Dropped,
+				Records: s.Records, RecordsKnown: s.Format != "legacy", Dropped: s.Dropped,
 				Start: s.StartTime.UTC(), End: s.EndTime.UTC(), Sessions: s.Sessions,
 			}
 			me.Segments = append(me.Segments, ref)
 			me.Dropped += s.Dropped
-
-			if len(bySession) == 0 {
+		}
+		// Machine rollups sum the per-command metadata figures for this machine.
+		for i := range d.Commands {
+			c := d.Commands[i]
+			if c.Machine != w.Machine {
 				continue
 			}
-			f, err := a.OpenSegment(w.Machine, s)
-			if err != nil {
-				*notes = append(*notes, fmt.Sprintf("Segment %s/%s could not be opened: %v", w.Machine, s.File, err))
-				continue
+			me.Packets += c.Packets
+			me.Flows += c.Flows
+			if !c.PacketsKnown {
+				me.PacketsKnown = false
 			}
-			err = scanRecords(f, func(r capture.Record) {
-				i, ok := bySession[r.SessionID]
-				if !ok {
-					return
-				}
-				d.Commands[i].Packets++
-				me.Packets++
-				d.Commands[i].PayloadBytes += int64(r.PayloadBytesFull)
-				k := flowKey{w.Machine, r.Protocol, r.Src, r.Dst}
-				if cmdFlows[i] == nil {
-					cmdFlows[i] = map[flowKey]bool{}
-				}
-				cmdFlows[i][k] = true
-				allFlows[k] = true
-				machFlows[k] = true
-			})
-			f.Close()
-			if err != nil {
-				*notes = append(*notes, fmt.Sprintf("Segment %s/%s could not be fully read: %v", w.Machine, s.File, err))
+			if !c.FlowsKnown {
+				me.FlowsKnown = false
 			}
 		}
-		me.Flows = len(machFlows)
 		ev.Packets += me.Packets
+		ev.Flows += me.Flows
+		if !me.PacketsKnown {
+			ev.PacketsKnown = false
+		}
+		if !me.FlowsKnown {
+			ev.FlowsKnown = false
+		}
 		if len(me.Segments) == 0 {
 			continue
 		}
@@ -582,10 +618,9 @@ func gatherEvidence(a *evidence.Archive, d *Data, workers []Worker, notes *[]str
 		ev.Dropped += me.Dropped
 		ev.Machines = append(ev.Machines, me)
 	}
-	for i := range d.Commands {
-		d.Commands[i].Flows = len(cmdFlows[i])
+	if anyUnknown {
+		*notes = append(*notes, "Some evidence is legacy and not yet converted: packet, flow or payload totals shown as unknown are not counted, so headline totals are a lower bound. Run the offline converter to build complete metadata.")
 	}
-	ev.Flows = len(allFlows)
 	if len(machineDigests) > 0 {
 		sum := sha256.Sum256([]byte(strings.Join(machineDigests, "\n")))
 		ev.Digest = hex.EncodeToString(sum[:])
@@ -610,26 +645,6 @@ func wantSegment(s evidence.ArchivedSegment, sessions map[string]int, from, to t
 		return false
 	}
 	return !s.EndTime.Before(from) && !s.StartTime.After(to)
-}
-
-func scanRecords(r io.Reader, fn func(capture.Record)) error {
-	br := bufio.NewReaderSize(r, 64<<10)
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(strings.TrimSpace(string(line))) > 0 {
-			var rec capture.Record
-			if jerr := json.Unmarshal(line, &rec); jerr != nil {
-				return fmt.Errorf("bad record: %w", jerr)
-			}
-			fn(rec)
-		}
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	}
 }
 
 // manifestDigest is the SHA-256 over the sorted "file sha256" lines of the
@@ -903,7 +918,7 @@ func workerRows(d *Data, workers []Worker) []WorkerRow {
 	idx := map[string]int{}
 	for _, w := range workers {
 		idx[w.Machine] = len(rows)
-		rows = append(rows, WorkerRow{Machine: w.Machine, Label: w.Label})
+		rows = append(rows, WorkerRow{Machine: w.Machine, Label: w.Label, PacketsKnown: true, FlowsKnown: true})
 	}
 	for _, c := range d.Commands {
 		if i, ok := idx[c.Machine]; ok {
@@ -914,7 +929,9 @@ func workerRows(d *Data, workers []Worker) []WorkerRow {
 		if i, ok := idx[me.Machine]; ok {
 			rows[i].Dropped = me.Dropped
 			rows[i].Packets = me.Packets
+			rows[i].PacketsKnown = me.PacketsKnown
 			rows[i].Flows = me.Flows
+			rows[i].FlowsKnown = me.FlowsKnown
 		}
 	}
 	for _, s := range d.Usage.WorkerCores {
@@ -969,8 +986,13 @@ func totals(d *Data) Totals {
 		Availability: -1,
 	}
 	t.Packets, t.Flows = d.Evidence.Packets, d.Evidence.Flows
+	t.PacketsKnown, t.FlowsKnown = d.Evidence.PacketsKnown, d.Evidence.FlowsKnown
+	t.PayloadBytesKnown = true
 	for _, c := range d.Commands {
 		t.PayloadBytes += c.PayloadBytes
+		if c.SessionID != "" && !c.PayloadBytesKnown {
+			t.PayloadBytesKnown = false
+		}
 	}
 	if d.Align != nil {
 		t.Missed = len(d.Align.Missed)

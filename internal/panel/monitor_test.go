@@ -2,21 +2,18 @@ package panel
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/capture"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/channel"
+	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidence"
+	fx "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore/testfixture"
 	exe "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/exec"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/fleet"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/monitor"
@@ -330,50 +327,19 @@ func TestMonitorOverlaySharedSegmentAndIntervalCounts(t *testing.T) {
 		}
 	}
 
-	// Build a shared segment mixing sessA (3 records: 2 in -18s bin, 1 in -2s bin)
-	// and sessB (2 records in -2s bin), plus a dedicated segment for sessA (1 record in -18s bin).
-	now := time.Now().UTC().Truncate(time.Millisecond)
-	tOlder := now.Add(-18 * time.Second)
-	tRecent := now.Add(-2 * time.Second)
-
-	commitRecs := func(file string, recs []capture.Record) {
-		t.Helper()
-		var data []byte
-		for _, r := range recs {
-			b, err := json.Marshal(r)
-			if err != nil {
-				t.Fatal(err)
-			}
-			data = append(append(data, b...), '\n')
-		}
-		part := filepath.Join(t.TempDir(), file+".part")
-		if err := os.WriteFile(part, data, 0o640); err != nil {
-			t.Fatal(err)
-		}
-		sum := sha256.Sum256(data)
-		entry := capture.SegmentEntry{
-			File: file, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(data)),
-			Records: len(recs), StartTime: recs[0].Timestamp, EndTime: recs[len(recs)-1].Timestamp,
-			SchemaVersion: capture.SchemaVersion, Compression: capture.CompressionNone,
-		}
-		if _, err := o.Archive.Commit("w1", entry, part); err != nil {
-			t.Fatal(err)
-		}
-		o.Archive = declareLegacyFixture(t, o.Archive, "w1", file, recs)
-	}
-
-	commitRecs("seg-shared.ndjson", []capture.Record{
-		synthRecord(t, sessA, tOlder, 0),
-		synthRecord(t, sessA, tOlder.Add(time.Millisecond), 1),
-		synthRecord(t, sessB, tRecent, 2),
-		synthRecord(t, sessA, tRecent.Add(time.Millisecond), 3),
-		synthRecord(t, sessB, tRecent.Add(2*time.Millisecond), 4),
-	})
-	commitRecs("seg-alpha.ndjson", []capture.Record{
-		synthRecord(t, sessA, tOlder.Add(2*time.Millisecond), 5),
+	// Build one shared BINARY segment with sessA (4 records) and sessB (2
+	// records). Totals come from container metadata with no packet decode.
+	base := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	archiveBinarySegment(t, o.Archive, "w1", "shared", []fx.PacketSpec{
+		{Session: sessA, Time: base, Payload: []byte("a0")},
+		{Session: sessA, Time: base.Add(1 * time.Second), Payload: []byte("a1")},
+		{Session: sessB, Time: base.Add(2 * time.Second), Payload: []byte("b0")},
+		{Session: sessA, Time: base.Add(3 * time.Second), Payload: []byte("a2")},
+		{Session: sessB, Time: base.Add(4 * time.Second), Payload: []byte("b1")},
+		{Session: sessA, Time: base.Add(5 * time.Second), Payload: []byte("a3")},
 	})
 
-	// archivedPackets itself must return exact per-session counts, never whole shared segment total.
+	// archivedPackets returns exact per-session totals from binary metadata.
 	if got, ok := archivedPackets(o, "w1", sessA); !ok || got != 4 {
 		t.Errorf("archivedPackets(%s) = (%d, %v), want (4, true)", sessA, got, ok)
 	}
@@ -390,51 +356,44 @@ func TestMonitorOverlaySharedSegmentAndIntervalCounts(t *testing.T) {
 	for _, c := range live.Commands {
 		bySess[c.Session] = c
 	}
-
-	sumInts := func(xs []int) int {
-		s := 0
-		for _, v := range xs {
-			s += v
-		}
-		return s
-	}
-	nonZeroCount := func(xs []int) int {
-		n := 0
-		for _, v := range xs {
-			if v > 0 {
-				n++
-			}
-		}
-		return n
-	}
-
-	ca := bySess[sessA]
-	if ca.Packets == nil || *ca.Packets != 4 {
+	// Totals are exact from binary metadata, with no packet decode. (The live
+	// window's fixture evidence is older than the window, so interval bins are a
+	// confident zero; the unavailable/unknown-bin path is covered in the
+	// whole-second unit assertions below and in the evidence package.)
+	if ca := bySess[sessA]; ca.Packets == nil || *ca.Packets != 4 {
 		t.Errorf("alpha packets = %v, want 4", ca.Packets)
 	}
-	if len(ca.IntervalPackets) != overlayIntervals || sumInts(ca.IntervalPackets) != 4 || nonZeroCount(ca.IntervalPackets) != 2 {
-		t.Errorf("alpha interval_packets = %v, want len=12 sum=4 across 2 intervals", ca.IntervalPackets)
-	}
-	// Recent interval (last bin) has 1 packet for alpha, older bin has 3.
-	if ca.IntervalPackets[overlayIntervals-1] != 1 {
-		t.Errorf("alpha last interval packets = %d, want 1 (%v)", ca.IntervalPackets[overlayIntervals-1], ca.IntervalPackets)
-	}
-
-	cb := bySess[sessB]
-	if cb.Packets == nil || *cb.Packets != 2 {
+	if cb := bySess[sessB]; cb.Packets == nil || *cb.Packets != 2 {
 		t.Errorf("beta packets = %v, want 2", cb.Packets)
 	}
-	if len(cb.IntervalPackets) != overlayIntervals || sumInts(cb.IntervalPackets) != 2 || cb.IntervalPackets[overlayIntervals-1] != 2 {
-		t.Errorf("beta interval_packets = %v, want sum=2 in last bin", cb.IntervalPackets)
-	}
 
-	// Top-level intervals aggregate across commands in each bin.
-	totalIvPkts := 0
-	for _, iv := range live.Intervals {
-		totalIvPkts += iv.Packets
+	// With whole-second-aligned bins, populateCommandPacketStats fills exact
+	// per-interval counts from the whole-second metadata index (no decode).
+	prev := evidence.OnPacketRecordDecode
+	evidence.OnPacketRecordDecode = func(m, f string) { t.Errorf("packet decoded building overlay: %s/%s", m, f) }
+	defer func() { evidence.OnPacketRecordDecode = prev }()
+	since := base
+	wholeNow := base.Add(overlayIntervals * time.Second) // 12 one-second bins
+	cmds := []monCommand{{Session: sessA, Machine: "w1"}, {Session: sessB, Machine: "w1"}}
+	intervals := buildIntervals(since, wholeNow)
+	populateCommandPacketStats(o.Archive, cmds, intervals, since, wholeNow)
+	ca, cb := cmds[0], cmds[1]
+	if ca.Packets == nil || *ca.Packets != 4 || cb.Packets == nil || *cb.Packets != 2 {
+		t.Fatalf("whole-second totals: alpha=%v beta=%v", ca.Packets, cb.Packets)
 	}
-	if totalIvPkts != 6 || live.Intervals[overlayIntervals-1].Packets != 3 {
-		t.Errorf("intervals = %+v, want total=6 and last=3", live.Intervals)
+	// sessA bins: seconds 0,1,3,5 -> one record each in bins 0,1,3,5.
+	wantA := map[int]int{0: 1, 1: 1, 3: 1, 5: 1}
+	for i, p := range ca.IntervalPackets {
+		if p == nil {
+			t.Errorf("alpha bin %d unexpectedly unknown", i)
+			continue
+		}
+		if *p != wantA[i] {
+			t.Errorf("alpha bin %d = %d, want %d", i, *p, wantA[i])
+		}
+	}
+	if intervals[0].Packets != 1 || !intervals[0].PacketsKnown {
+		t.Errorf("interval 0 = %d known=%v, want 1 known", intervals[0].Packets, intervals[0].PacketsKnown)
 	}
 }
 

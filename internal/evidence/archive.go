@@ -1,13 +1,10 @@
 package evidence
 
 import (
-	"bufio"
-	"encoding/json"
 	"errors"
 	"fmt"
 	f "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat"
 	st "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -278,49 +275,6 @@ func (a *Archive) Commit(machine string, e capture.SegmentEntry, partial string)
 		return ArchivedSegment{}, err
 	}
 	return seg, nil
-}
-
-// scanSessions returns the distinct session ids of a segment's records, in
-// first-seen order.
-func scanSessions(path string) ([]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("evidence: scan segment: %w", err)
-	}
-	defer f.Close()
-	var out []string
-	seen := map[string]bool{}
-	err = readRecords(f, func(r capture.Record) error {
-		if r.SessionID != "" && !seen[r.SessionID] {
-			seen[r.SessionID] = true
-			out = append(out, r.SessionID)
-		}
-		return nil
-	})
-	return out, err
-}
-
-// readRecords decodes a segment's newline-delimited JSON records.
-func readRecords(r io.Reader, fn func(capture.Record) error) error {
-	br := bufio.NewReaderSize(r, 64<<10)
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			var rec capture.Record
-			if jerr := json.Unmarshal(line, &rec); jerr != nil {
-				return fmt.Errorf("evidence: bad record: %w", jerr)
-			}
-			if ferr := fn(rec); ferr != nil {
-				return ferr
-			}
-		}
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("evidence: read segment: %w", err)
-		}
-	}
 }
 
 // Machines lists the machines that have archived segments, sorted.

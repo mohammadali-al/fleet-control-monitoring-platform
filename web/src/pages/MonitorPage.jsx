@@ -534,10 +534,16 @@ export function MonitorPage() {
         }
       }
 
+      // Interval packet counts come from binary metadata (T-0106): a bin the
+      // whole-second index cannot answer is unknown, never a coerced zero, so an
+      // interval that includes any unknown bin reads "unavailable".
       let colPackets = 0;
+      let colPacketsKnown = true;
       if (matchedIdx.length > 0) {
         matchedIdx.forEach((j) => {
-          colPackets += snapIvs[j]?.packets || 0;
+          const iv = snapIvs[j];
+          colPackets += iv?.packets || 0;
+          if (iv && iv.packetsKnown === false) colPacketsKnown = false;
         });
       }
 
@@ -547,18 +553,26 @@ export function MonitorPage() {
         if (c.packets != null) {
           anyPulled = true;
           let cp = 0;
-          if (Array.isArray(c.interval_packets) && matchedIdx.length > 0) {
+          let cpKnown = Array.isArray(c.interval_packets) && matchedIdx.length > 0;
+          if (cpKnown) {
             matchedIdx.forEach((j) => {
-              cp += c.interval_packets[j] || 0;
+              const v = c.interval_packets[j];
+              if (v == null) cpKnown = false; // unknown bin: do not treat as 0
+              else cp += v;
             });
           }
-          cmdBreakdowns.push(`${c.command.slice(0, 24)} (${c.machine}): ${cp.toLocaleString()}`);
+          cmdBreakdowns.push(`${c.command.slice(0, 24)} (${c.machine}): ${cpKnown ? cp.toLocaleString() : 'unavailable'}`);
         }
       });
 
       let pktLine;
       if (inCol.length > 0 && !anyPulled) {
         pktLine = 'Packets: evidence not pulled yet';
+      } else if (!colPacketsKnown) {
+        pktLine =
+          anyPulled && inCol.length > 1
+            ? `Packets in interval: unavailable (${cmdBreakdowns.join('; ').slice(0, 120)})`
+            : 'Packets in interval: unavailable';
       } else if (anyPulled && inCol.length > 1) {
         pktLine = `Packets in interval: ${colPackets.toLocaleString()} (${cmdBreakdowns.join('; ').slice(0, 120)})`;
       } else {
@@ -585,9 +599,11 @@ export function MonitorPage() {
       const left = ((a - from) / winMs) * 100;
       const width = Math.min(Math.max(0.8, ((b - a) / winMs) * 100), 100 - left);
       const dur = Math.max(0, Math.round(((c.endMs || now) - c.startMs) / 1000));
+      // packets is null when the exact total is unavailable: evidence not pulled
+      // yet, or legacy evidence whose per-session count needs conversion.
       const pkLine =
         c.packets == null
-          ? 'packets: evidence not pulled yet'
+          ? 'packets: unavailable (evidence not pulled, or legacy evidence not converted)'
           : `${c.packets.toLocaleString()} packets archived for the session`;
 
       const tipLines = [
@@ -597,19 +613,29 @@ export function MonitorPage() {
       ];
       if (c.packets != null && Array.isArray(c.interval_packets)) {
         const parts = [];
+        let anyUnknown = false;
         c.interval_packets.forEach((cnt, idx) => {
-          if (cnt > 0 && snapIvs[idx]) {
-            if (snapIvs[idx].endMs < from || snapIvs[idx].startMs > to) return;
+          if (!snapIvs[idx] || snapIvs[idx].endMs < from || snapIvs[idx].startMs > to) return;
+          if (cnt == null) {
+            anyUnknown = true; // unknown bin: never shown as 0
+            return;
+          }
+          if (cnt > 0) {
             const sA = fmtClock(snapIvs[idx].startMs);
             const sB = fmtClock(snapIvs[idx].endMs);
             parts.push(`${sA}..${sB}: ${cnt}`);
           }
         });
-        tipLines.push(
-          parts.length
-            ? `Per interval: ${parts.slice(0, 6).join(', ')}${parts.length > 6 ? '...' : ''}`
-            : 'Per interval: 0 packets in current window'
-        );
+        let line;
+        if (parts.length) {
+          line = `Per interval: ${parts.slice(0, 6).join(', ')}${parts.length > 6 ? '...' : ''}`;
+          if (anyUnknown) line += ' (some intervals unavailable)';
+        } else {
+          line = anyUnknown
+            ? 'Per interval: unavailable in current window'
+            : 'Per interval: 0 packets in current window';
+        }
+        tipLines.push(line);
       }
       return {
         session: c.session,
