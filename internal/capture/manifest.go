@@ -22,6 +22,8 @@ const CompressionNone = "none"
 
 // SegmentEntry describes one finalized segment file in the manifest (§7.1).
 type SegmentEntry struct {
+	RecordsKnown  bool      `json:"-"`
+	DroppedKnown  bool      `json:"-"`
 	SessionID     string    `json:"session_id"`     // empty for legacy segments of unknown session
 	File          string    `json:"file"`           // basename, relative to the machine dir
 	SHA256        string    `json:"sha256"`         // hex SHA-256 of the segment bytes
@@ -88,6 +90,8 @@ func dirLock(dir string) *sync.Mutex {
 // per-machine lock serializes a read-merge-write cycle, so the on-disk manifest
 // is re-read before the entry is appended and no other writer's entry is lost.
 func (m *Manifest) Add(e SegmentEntry) error {
+	e.RecordsKnown = true
+	e.DroppedKnown = true
 	if m.dir != "" {
 		l := dirLock(m.dir)
 		l.Lock()

@@ -279,7 +279,7 @@ func (e *obsEnv) writeAgentSegment(machine, name, session string, t0 time.Time, 
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := mf.Add(capture.SegmentEntry{File: name, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(data)), Records: n,
+	if err := mf.Add(capture.SegmentEntry{SessionID: session, File: name, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(data)), Records: n,
 		StartTime: first, EndTime: last, SchemaVersion: capture.SchemaVersion, Compression: capture.CompressionNone}); err != nil {
 		e.t.Fatal(err)
 	}

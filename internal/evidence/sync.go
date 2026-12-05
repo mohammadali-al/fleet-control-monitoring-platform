@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	st "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore"
 	"io"
 	"log/slog"
 	"os"
@@ -53,6 +54,7 @@ const DefaultTimeout = 30 * time.Second
 // ErrTimeout means the peer went quiet mid-exchange. Partial segment bytes are
 // kept so the next sync resumes where this one stopped.
 var ErrTimeout = errors.New("evidence: timed out waiting for the peer")
+var ErrQueueOverflow = errors.New("evidence: bounded queue overflow; retry retained objects")
 
 func send(ctx context.Context, s Sender, typ, id string, payload any) error {
 	env, err := channel.NewEnvelope(typ, id, payload)
@@ -76,14 +78,19 @@ type AgentConfig struct {
 
 // Agent serves the sync protocol from a worker agent's local evidence.
 type Agent struct {
-	cfg AgentConfig
-	log *slog.Logger
+	life context.Context
+	stop context.CancelFunc
+	cfg  AgentConfig
+	log  *slog.Logger
 
 	pushSeq     atomic.Uint64
 	bytesServed atomic.Int64
 
-	mu     sync.Mutex
-	synced map[string]bool // file+"@"+sha the server confirmed in ev-verify
+	mu            sync.Mutex
+	bin           binaryAgent
+	legacyOffered map[string]string
+	legacyAck     map[string]string
+	synced        map[string]bool // file+"@"+sha the server confirmed in ev-verify
 }
 
 // NewAgent validates cfg.
@@ -98,7 +105,8 @@ func NewAgent(cfg AgentConfig) (*Agent, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Agent{cfg: cfg, log: log, synced: map[string]bool{}}, nil
+	life, stop := context.WithCancel(context.Background())
+	return &Agent{life: life, stop: stop, cfg: cfg, log: log, synced: map[string]bool{}, legacyOffered: map[string]string{}, legacyAck: map[string]string{}, bin: binaryAgent{offered: map[string]st.Object{}, acked: map[string]bool{}}}, nil
 }
 
 // BytesServed is the total segment bytes sent in chunks so far.
@@ -108,11 +116,15 @@ func (a *Agent) BytesServed() int64 { return a.bytesServed.Load() }
 // envelope was an evidence-sync message; install it (alongside the other
 // handlers) as the channel Handler. It never blocks the read loop on bulk work.
 func (a *Agent) Handle(ctx context.Context, env channel.Envelope) bool {
+	if a.handleBinary(ctx, env) {
+		return true
+	}
 	switch env.Type {
+	case "ev-session-ack":
+		a.saveLegacyAck(env)
 	case channel.TypeEvManifestReq:
-		if err := a.sendManifest(ctx, env.ID, a.allEntries); err != nil {
-			a.log.Warn("evidence: manifest reply failed", "err", err)
-			_ = send(ctx, a.cfg.Sender, channel.TypeEvManifest, env.ID, ManifestMsg{Machine: a.cfg.Machine, Err: err.Error()})
+		if len(env.Payload) <= 16384 {
+			a.queueWork(func() { a.replyInventory(ctx, env) })
 		}
 	case channel.TypeEvRange:
 		var r RangeMsg
@@ -120,18 +132,18 @@ func (a *Agent) Handle(ctx context.Context, env channel.Envelope) bool {
 			a.log.Warn("evidence: bad ev-range", "err", err)
 			return true
 		}
-		go func() {
+		a.queueWork(func() {
 			if err := a.serveRange(ctx, env.ID, r); err != nil {
-				a.log.Warn("evidence: serve range failed", "file", r.File, "err", err)
+				a.log.Warn("evidence: serve range failed", "err", err)
 			}
-		}()
+		})
 	case channel.TypeEvVerify:
 		var v VerifyMsg
 		if err := json.Unmarshal(env.Payload, &v); err != nil {
 			return true
 		}
 		if v.OK {
-			a.markSynced(v.File)
+			a.queueWork(func() { a.markSynced(v.File) })
 		} else {
 			a.log.Warn("evidence: server rejected segment", "file", v.File, "err", v.Err)
 		}
@@ -215,12 +227,23 @@ func (a *Agent) PushIfIdle(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	pending, err := a.pendingEntries()
-	if err != nil || len(pending) == 0 {
-		return false, err
+	meta, metaErr := a.pendingLegacySessions()
+	if metaErr != nil {
+		return false, metaErr
 	}
 	id := fmt.Sprintf("push-%d", a.pushSeq.Add(1))
-	// Independent metadata offers/acknowledgments are deferred to T-0104.
-	err = sendManifest(ctx, a.cfg.Sender, id, ManifestMsg{Machine: a.cfg.Machine, Segments: pending})
+	binarySent, binaryErr := a.binaryInventory(ctx, id, true, "")
+	if binarySent && binaryErr == nil {
+		return true, nil
+	}
+	if binaryErr != nil {
+		_ = send(ctx, a.cfg.Sender, channel.TypeEvManifest, id, ManifestMsg{Machine: a.cfg.Machine, BinaryPending: true})
+		return false, binaryErr
+	}
+	if err != nil || len(pending) == 0 && !meta {
+		return false, err
+	}
+	err = a.sendManifest(ctx, id, func() ([]capture.SegmentEntry, error) { return pending, nil })
 	return err == nil, err
 }
 
@@ -247,6 +270,10 @@ func (a *Agent) Run(ctx context.Context, interval time.Duration) {
 // flagged eof. Only segments listed in the manifest are served, and only up to
 // the manifest's byte count.
 func (a *Agent) serveRange(ctx context.Context, id string, req RangeMsg) error {
+	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	defer cancel()
+	stop := context.AfterFunc(a.life, cancel)
+	defer stop()
 	fail := func(msg string) error {
 		_ = send(ctx, a.cfg.Sender, channel.TypeEvChunk, id, ChunkMsg{File: req.File, Offset: req.Offset, Err: msg})
 		return errors.New(msg)
@@ -328,9 +355,10 @@ type Result struct {
 
 // Syncer is the main-server side of the sync protocol for one machine.
 type Syncer struct {
-	cfg SyncerConfig
-	log *slog.Logger
-	seq atomic.Uint64
+	cfg    SyncerConfig
+	log    *slog.Logger
+	seq    atomic.Uint64
+	active atomic.Bool
 
 	syncMu sync.Mutex // one sync at a time per machine
 
@@ -339,8 +367,11 @@ type Syncer struct {
 }
 
 type mailbox struct {
-	ch   chan channel.Envelope
-	done chan struct{}
+	overflow chan struct{}
+	bytes    atomic.Int64
+	failed   atomic.Bool
+	ch       chan channel.Envelope
+	done     chan struct{}
 }
 
 // NewSyncer validates cfg.
@@ -359,7 +390,7 @@ func NewSyncer(cfg SyncerConfig) (*Syncer, error) {
 }
 
 func (s *Syncer) register(id string) *mailbox {
-	m := &mailbox{ch: make(chan channel.Envelope, 256), done: make(chan struct{})}
+	m := &mailbox{ch: make(chan channel.Envelope, 1024), done: make(chan struct{}), overflow: make(chan struct{})}
 	s.mu.Lock()
 	s.mb[id] = m
 	s.mu.Unlock()
@@ -378,11 +409,20 @@ func (s *Syncer) unregister(id string) {
 
 // next waits for the mailbox's next envelope.
 func (s *Syncer) next(ctx context.Context, m *mailbox) (channel.Envelope, error) {
+	if m.failed.Load() {
+		return channel.Envelope{}, ErrQueueOverflow
+	}
 	t := time.NewTimer(s.cfg.Timeout)
 	defer t.Stop()
 	select {
 	case env := <-m.ch:
+		m.bytes.Add(-int64(envelopeBytes(env)))
+		if m.failed.Load() {
+			return channel.Envelope{}, ErrQueueOverflow
+		}
 		return env, nil
+	case <-m.overflow:
+		return channel.Envelope{}, ErrQueueOverflow
 	case <-t.C:
 		return channel.Envelope{}, ErrTimeout
 	case <-ctx.Done():
@@ -394,7 +434,7 @@ func (s *Syncer) next(ctx context.Context, m *mailbox) (channel.Envelope, error)
 // envelope was an evidence-sync message; install it as the channel Handler.
 func (s *Syncer) Handle(ctx context.Context, env channel.Envelope) bool {
 	switch env.Type {
-	case channel.TypeEvManifest, channel.TypeEvChunk:
+	case channel.TypeEvManifest, channel.TypeEvChunk, channel.TypeEvInventory, channel.TypeEvBinary:
 	default:
 		return false
 	}
@@ -402,10 +442,39 @@ func (s *Syncer) Handle(ctx context.Context, env channel.Envelope) bool {
 	m := s.mb[env.ID]
 	s.mu.Unlock()
 	if m != nil {
+		n := int64(envelopeBytes(env))
+		limit := int64(1 << 20)
+		if env.Type != channel.TypeEvBinary && env.Type != channel.TypeEvChunk {
+			limit = MaxManifestBytes
+		}
+		if m.bytes.Add(n) > limit {
+			m.bytes.Add(-n)
+			if m.failed.CompareAndSwap(false, true) {
+				close(m.overflow)
+			}
+			return true
+		}
 		select {
 		case m.ch <- env:
-		case <-m.done:
-		case <-ctx.Done():
+		default:
+			m.bytes.Add(-n)
+			if m.failed.CompareAndSwap(false, true) {
+				close(m.overflow)
+			}
+		}
+		return true
+	}
+	if env.Type == channel.TypeEvInventory {
+		if _, err := decodeInventory(env, s.cfg.Machine); err == nil {
+			if s.active.CompareAndSwap(false, true) {
+				go func() {
+					defer s.active.Store(false)
+					res, err := s.syncBinaryPages(ctx, env)
+					if s.cfg.OnPush != nil {
+						s.cfg.OnPush(res, err)
+					}
+				}()
+			}
 		}
 		return true
 	}
@@ -416,7 +485,19 @@ func (s *Syncer) Handle(ctx context.Context, env channel.Envelope) bool {
 			s.log.Warn("evidence: ignoring push offer", "machine", s.cfg.Machine, "claimed", msg.Machine, "err", err)
 			return true
 		}
+		if !s.active.CompareAndSwap(false, true) {
+			return true
+		}
 		go func() {
+			defer s.active.Store(false)
+			var hint struct {
+				BinaryPending bool `json:"binary_pending"`
+			}
+			_ = json.Unmarshal(env.Payload, &hint)
+			if hint.BinaryPending {
+				_, _ = s.pull(ctx)
+				return
+			}
 			res, err := s.syncFrom(ctx, msg.Segments, msg.Sessions)
 			if s.cfg.OnPush != nil {
 				s.cfg.OnPush(res, err)
@@ -430,6 +511,13 @@ func (s *Syncer) Handle(ctx context.Context, env channel.Envelope) bool {
 // Pull syncs the machine: request its manifest, then fetch what the archive
 // lacks or holds with a different digest.
 func (s *Syncer) Pull(ctx context.Context) (Result, error) {
+	if !s.active.CompareAndSwap(false, true) {
+		return Result{}, errors.New("evidence: sync active; retry")
+	}
+	defer s.active.Store(false)
+	return s.pull(ctx)
+}
+func (s *Syncer) pull(ctx context.Context) (Result, error) {
 	id := fmt.Sprintf("pull-%d", s.seq.Add(1))
 	m := s.register(id)
 	defer s.unregister(id)
@@ -437,8 +525,12 @@ func (s *Syncer) Pull(ctx context.Context) (Result, error) {
 		return Result{}, fmt.Errorf("evidence: request manifest: %w", err)
 	}
 	env, err := s.next(ctx, m)
+	s.unregister(id)
 	if err != nil {
 		return Result{}, fmt.Errorf("evidence: await manifest: %w", err)
+	}
+	if env.Type == channel.TypeEvInventory {
+		return s.syncBinaryPages(ctx, env)
 	}
 	if env.Type != channel.TypeEvManifest {
 		return Result{}, errors.New("evidence: expected manifest reply")
@@ -490,7 +582,21 @@ func (s *Syncer) syncFrom(ctx context.Context, remote []capture.SegmentEntry, se
 			return res, err
 		}
 	}
+	for _, m := range sessions {
+		sum, _ := legacyDigest(m)
+		_ = send(ctx, s.cfg.Sender, "ev-session-ack", "", struct {
+			Session, Digest string
+			OK              bool
+		}{m.SessionID, sum, true})
+	}
 	return res, nil
+}
+
+func envelopeBytes(env channel.Envelope) int {
+	if env.Binary != nil {
+		return channel.BinaryHeaderSize + len(env.Binary.Data)
+	}
+	return len(env.Payload)
 }
 
 // fetch brings one segment into the archive: resume from whatever partial
@@ -614,4 +720,35 @@ func verifyFile(path string, e capture.SegmentEntry) string {
 		return fmt.Sprintf("sha256 %s != manifest %s", got, e.SHA256)
 	}
 	return ""
+}
+
+func (a *Agent) replyInventory(ctx context.Context, env channel.Envelope) {
+	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	defer cancel()
+	stop := context.AfterFunc(a.life, cancel)
+	defer stop()
+
+	var request struct {
+		Legacy bool `json:"legacy"`
+	}
+	_ = json.Unmarshal(env.Payload, &request)
+	if env.Transport.Binary && !request.Legacy {
+		if sent, err := a.binaryInventory(ctx, env.ID, false, func() string {
+			var q struct {
+				Cursor string `json:"cursor"`
+			}
+			_ = json.Unmarshal(env.Payload, &q)
+			return q.Cursor
+		}()); sent || err != nil {
+			if err != nil {
+				_ = send(ctx, a.cfg.Sender, channel.TypeEvInventory, env.ID, inventoryMsg{Error: err.Error()})
+			}
+			return
+		}
+	}
+	if err := a.sendManifest(ctx, env.ID, a.allEntries); err != nil {
+		a.log.Warn("evidence: manifest reply failed", "err", err)
+		_ = send(ctx, a.cfg.Sender, channel.TypeEvManifest, env.ID, ManifestMsg{Machine: a.cfg.Machine, Err: err.Error()})
+	}
+
 }

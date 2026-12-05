@@ -1,7 +1,7 @@
 ---
 id: T-0104
 title: opaque-evidence-sync-backup
-state: review
+state: merged
 touches: [internal/evidence/sync.go, internal/evidence/manifest.go, internal/evidence/archive.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/channel/envelope.go, internal/channel/agent.go, internal/channel/agentdial.go, internal/channel/server.go, internal/agent/evidence.go, internal/agent/worker.go, internal/fleet/fleet.go, internal/fleet/observe.go, internal/backup/backup.go, internal/backup/restore.go, internal/backup/diff.go]
 tests: [agent, server]
 after: [T-0103, T-0102]

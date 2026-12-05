@@ -61,6 +61,7 @@ func archiveRecords(t *testing.T, e *obsEnv, machine, segFile string, recs []cap
 	if _, err := e.obs.Archive.Commit(machine, entry, part); err != nil {
 		t.Fatalf("Archive.Commit: %v", err)
 	}
+	e.obs.Archive = declareLegacyFixture(t, e.obs.Archive, machine, segFile, recs)
 }
 
 // GAP-34: evRecords must include payload_head (both full and trimmed payloads),

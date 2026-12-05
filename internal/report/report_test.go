@@ -37,7 +37,7 @@ func fileSegment(t *testing.T, a *evidence.Archive, machine, name string, recs [
 	}
 	sum := sha256.Sum256(buf.Bytes())
 	e := capture.SegmentEntry{
-		File: name, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(buf.Len()), Records: len(recs),
+		SessionID: recs[0].SessionID, RecordsKnown: true, DroppedKnown: true, File: name, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(buf.Len()), Records: len(recs),
 		Dropped: dropped, StartTime: recs[0].Timestamp, EndTime: recs[len(recs)-1].Timestamp,
 		SchemaVersion: capture.SchemaVersion, Compression: capture.CompressionNone,
 	}

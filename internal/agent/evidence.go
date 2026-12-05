@@ -95,7 +95,7 @@ func (w *worker) idle() bool {
 // to the sync agent. It reports whether the envelope was handled.
 func (w *worker) handleEvidence(ctx context.Context, env channel.Envelope) bool {
 	switch env.Type {
-	case channel.TypeEvManifestReq, channel.TypeEvRange, channel.TypeEvVerify:
+	case channel.TypeEvManifestReq, channel.TypeEvRange, channel.TypeEvVerify, channel.TypeEvObjectRange, channel.TypeEvObjectAck, "ev-session-ack":
 		if w.ev != nil {
 			w.ev.Handle(ctx, env)
 		}

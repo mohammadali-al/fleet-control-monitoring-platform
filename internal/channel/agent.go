@@ -149,6 +149,7 @@ func (l *Listener) handle(w http.ResponseWriter, r *http.Request) {
 		return // Accept already wrote the HTTP error
 	}
 	defer c.CloseNow()
+	defer transports.Delete(c)
 	c.SetReadLimit(maxMessageBytes)
 	ctx := r.Context()
 

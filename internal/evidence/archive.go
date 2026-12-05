@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	f "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat"
+	st "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore"
 	"io"
 	"log/slog"
 	"os"
@@ -97,6 +99,11 @@ func OpenArchive(dataDir string, opts ArchiveOptions) (*Archive, error) {
 	if err := os.MkdirAll(root, 0o750); err != nil {
 		return nil, fmt.Errorf("evidence: archive dir: %w", err)
 	}
+	canonical, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	root = canonical
 	return &Archive{root: root, opts: opts, log: log, manifests: map[string]*ArchiveManifest{}}, nil
 }
 
@@ -158,7 +165,7 @@ func (a *Archive) machineDir(machine string) (string, error) {
 	if !safeComponent(machine) {
 		return "", fmt.Errorf("evidence: unsafe machine id %q", machine)
 	}
-	return filepath.Join(a.root, machine), nil
+	return st.Confined(a.root, machine)
 }
 
 // manifest returns the machine's manifest copy, loading it on first use.
@@ -204,8 +211,8 @@ func (a *Archive) partialPath(machine string, e capture.SegmentEntry) (string, e
 		return "", fmt.Errorf("evidence: unsafe segment name %q", e.File)
 	}
 	sum := e.SHA256
-	if len(sum) > 16 {
-		sum = sum[:16]
+	if _, err := f.ParseDigest(sum); err != nil {
+		return "", err
 	}
 	return filepath.Join(dir, partialDir, e.File+"."+sum+".part"), nil
 }
@@ -218,16 +225,24 @@ func (a *Archive) Commit(machine string, e capture.SegmentEntry, partial string)
 	if err != nil {
 		return ArchivedSegment{}, err
 	}
-	sessions, err := scanSessions(partial)
+	if why := verifyFile(partial, e); why != "" {
+		return ArchivedSegment{}, errors.New(why)
+	}
+	// Legacy attribution comes only from explicit source metadata. Never inspect
+	// packet records while receiving. Missing membership remains unknown.
+	var sessions []string
+	session := UnattributedSession
+	if e.SessionID != "" {
+		sessions = []string{e.SessionID}
+		if safeComponent(e.SessionID) {
+			session = e.SessionID
+		}
+	}
+	dir, _ := a.machineDir(machine)
+	destDir, err := st.Confined(dir, session)
 	if err != nil {
 		return ArchivedSegment{}, err
 	}
-	session := UnattributedSession
-	if len(sessions) > 0 && safeComponent(sessions[0]) {
-		session = sessions[0]
-	}
-	dir, _ := a.machineDir(machine)
-	destDir := filepath.Join(dir, session)
 	if err := os.MkdirAll(destDir, 0o750); err != nil {
 		return ArchivedSegment{}, fmt.Errorf("evidence: session dir: %w", err)
 	}
@@ -240,13 +255,25 @@ func (a *Archive) Commit(machine string, e capture.SegmentEntry, partial string)
 		}
 	}
 	dest := filepath.Join(destDir, e.File)
+	h, err := st.OpenRegular(partial)
+	if err != nil {
+		return ArchivedSegment{}, err
+	}
+	err = h.Sync()
+	h.Close()
+	if err != nil {
+		return ArchivedSegment{}, err
+	}
 	if err := os.Rename(partial, dest); err != nil {
 		return ArchivedSegment{}, fmt.Errorf("evidence: file segment: %w", err)
 	}
 	if old != "" && old != dest {
 		_ = os.Remove(old)
 	}
-	seg := ArchivedSegment{SegmentEntry: e, Session: session, Sessions: sessions, Path: session + "/" + e.File}
+	if err := st.SyncDir(destDir); err != nil {
+		return ArchivedSegment{}, err
+	}
+	seg := ArchivedSegment{SegmentEntry: e, Session: session, Sessions: sessions, Path: session + "/" + e.File, MembershipKnown: e.SessionID != "", CountsKnown: e.RecordsKnown && e.DroppedKnown}
 	if err := m.put(seg); err != nil {
 		return ArchivedSegment{}, err
 	}
@@ -318,7 +345,13 @@ func (a *Archive) Segments(machine string) ([]ArchivedSegment, error) {
 	if err != nil {
 		return nil, err
 	}
-	return m.snapshot(), nil
+	out := m.snapshot()
+	binary, err := a.binarySegments(machine)
+	if err != nil {
+		return nil, err
+	}
+	out = append(out, binary...)
+	return out, nil
 }
 
 // OpenSegment opens an archived segment's bytes.
@@ -327,5 +360,9 @@ func (a *Archive) OpenSegment(machine string, s ArchivedSegment) (*os.File, erro
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(filepath.Join(dir, filepath.FromSlash(s.Path)))
+	p, e := st.Confined(dir, s.Path)
+	if e != nil {
+		return nil, e
+	}
+	return st.OpenRegular(p)
 }

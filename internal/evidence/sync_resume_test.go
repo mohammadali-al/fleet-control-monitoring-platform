@@ -209,7 +209,7 @@ func TestArchiveLayoutPerMachineSession(t *testing.T) {
 	root := r.archive.Root()
 	for _, p := range []string{
 		filepath.Join(testAgent, "sess-A", "seg-1.ndjson"),
-		filepath.Join(testAgent, "sess-B", "seg-2.ndjson"),
+		filepath.Join(testAgent, UnattributedSession, "seg-2.ndjson"),
 		filepath.Join(testAgent, ArchiveManifestName),
 	} {
 		if _, err := os.Stat(filepath.Join(root, p)); err != nil {
@@ -217,7 +217,7 @@ func TestArchiveLayoutPerMachineSession(t *testing.T) {
 		}
 	}
 	segs, _ := r.archive.Segments(testAgent)
-	if len(segs) != 2 || !sameSet(segs[1].Sessions, "sess-B", "sess-C") {
+	if len(segs) != 2 || len(segs[1].Sessions) != 0 || segs[1].MembershipKnown {
 		t.Errorf("archive manifest sessions wrong: %+v", segs)
 	}
 	// A new archive over the same dir sees the persisted manifest.

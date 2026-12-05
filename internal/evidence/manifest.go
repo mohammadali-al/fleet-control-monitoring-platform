@@ -31,10 +31,11 @@ const UnattributedSession = "_unattributed"
 // session metadata. Old peers omit or ignore Sessions. Err reports an offer
 // which could not be built completely; it must never be treated as an empty one.
 type ManifestMsg struct {
-	Machine  string                    `json:"machine"`
-	Segments []capture.SegmentEntry    `json:"segments"`
-	Sessions []capture.SessionManifest `json:"sessions,omitempty"`
-	Err      string                    `json:"error,omitempty"`
+	BinaryPending bool                      `json:"binary_pending,omitempty"`
+	Machine       string                    `json:"machine"`
+	Segments      []capture.SegmentEntry    `json:"segments"`
+	Sessions      []capture.SessionManifest `json:"sessions,omitempty"`
+	Err           string                    `json:"error,omitempty"`
 }
 
 // RangeMsg is the payload of ev-range: send File from Offset to the end. SHA256
@@ -68,9 +69,13 @@ type VerifyMsg struct {
 // plus where it was filed.
 type ArchivedSegment struct {
 	capture.SegmentEntry
-	Session  string   `json:"session"`            // archive directory: first record's session
-	Sessions []string `json:"sessions,omitempty"` // every session with a record in the segment
-	Path     string   `json:"path"`               // <session>/<file>, relative to the machine dir
+	Format          string   `json:"format,omitempty"`
+	LogicalID       string   `json:"logical_id,omitempty"`
+	MembershipKnown bool     `json:"membership_known"`
+	CountsKnown     bool     `json:"counts_known"`
+	Session         string   `json:"session"`            // archive directory: first record's session
+	Sessions        []string `json:"sessions,omitempty"` // every session with a record in the segment
+	Path            string   `json:"path"`               // <session>/<file>, relative to the machine dir
 }
 
 // ArchiveManifest is one machine's manifest copy on the main server.

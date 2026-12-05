@@ -141,6 +141,7 @@ func (d *Dialer) runOnce(ctx context.Context) (connected bool, err error) {
 		return false, fmt.Errorf("channel: dial: %w", err)
 	}
 	defer c.CloseNow()
+	defer transports.Delete(c)
 	c.SetReadLimit(maxMessageBytes)
 
 	// The agent's identity is the CN of its verified server cert, not anything
