@@ -97,3 +97,18 @@ Read AGENTS.md, enforced rules, shared binary design and predecessor specs. All 
 are synthetic fixtures. Stop on hook refusal. Touches includes existing backend/UI consumers;
 new sample/tests are free. If another existing consumer reads packet files, report missing touches
 before editing it. Append log + wf footer; supervisor owns sample review, state and trial merge.
+
+- 2026-12-05 supervisor re-audit (predecessors now MERGED into `main`): T-0102, T-0103,
+  T-0104 and T-0105 are merged — base this task on **current `main`**, not on a stacked
+  `task/T-0105` branch. All binary metadata (`internal/evidenceformat`,
+  `internal/evidencestore`), T-0102 session/command carry, and the opaque store are available
+  on `main`. Fact anchors re-verified against `main`; symbols are correct with minor line drift
+  (`internal/panel/evidence.go` ~165/258, `internal/report/report.go` ~487/544,
+  `internal/panel/monitor.go` :501 exact, `web/src/pages/MonitorPage.jsx` :540 exact,
+  `web/src/pages/EvidencePage.jsx` :291 exact). **`internal/evidence/archive.go:220` is now `Commit`** —
+  T-0104 already removed the session-scan-at-commit for the binary path, so do NOT reintroduce a
+  packet scan there; use the binary metadata index as the brief requires.
+- **Two-phase frontend gate**: do the full backend (steps 1–5) and then step 6 (create the
+  Evidence sample from existing markup + record the proposed route/interaction in `review-1.md`),
+  then **STOP and hand back for supervisor sample approval**. Do NOT edit `EvidencePage.jsx` /
+  `MonitorPage.jsx` / `useMonitor.js` or rebuild `web/assets/dist/*` until that approval.
