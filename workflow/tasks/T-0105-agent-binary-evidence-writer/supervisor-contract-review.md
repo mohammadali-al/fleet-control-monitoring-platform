@@ -52,3 +52,15 @@ independent per-tool limits. This is a resource-contract correction, not a new f
 No packet filtering, sampling, trimming or retention change is approved. No merge, trial merge,
 push, release, real-data conversion or live-host work is approved. Parent will review the final
 fault/recovery tests, source scope, full suite and reproducible builds before the next task.
+
+Publication audit: repeated CommitSession calls currently rehash every previous closed object,
+creating quadratic packet I/O and violating startup recovery's metadata-only rule. Approved the
+narrow store.go transaction factoring and worker-only receipt path described in the amended
+brief. Receipts bind machine, full physical ID/digest/bytes, verified index identity and exact
+single-session membership/count claims. New objects remain fully verified; ordinary archive/
+network validation is unchanged. Local file stamps detect local changes but are not semantic
+evidence identity. Copy/restore cache mismatch is an explicit revalidation-required condition,
+not invalid evidence; integration of explicit revalidation belongs to later deployment work.
+Object/index success followed by receipt failure must retain a retryable pending journal.
+Final approval requires no old packet-body reads across repeated rolls and restart replay.
+The operator has explicitly requested stopping after T-0105; do not start a successor task.

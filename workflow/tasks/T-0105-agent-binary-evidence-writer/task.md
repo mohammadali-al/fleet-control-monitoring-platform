@@ -2,7 +2,7 @@
 id: T-0105
 title: agent-binary-evidence-writer
 state: running
-touches: [internal/capture/capture.go, internal/capture/capture_live.go, internal/capture/capture_other.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json, internal/evidenceformat/writer.go, internal/evidenceformat/compression.go, internal/evidenceformat/record.go, internal/evidenceformat/reader.go]
+touches: [internal/capture/capture.go, internal/capture/capture_live.go, internal/capture/capture_other.go, internal/capture/segments.go, internal/capture/records.go, internal/capture/manifest.go, internal/capture/session_manifest.go, internal/agent/worker.go, internal/agent/config_apply.go, internal/agent/evidence.go, internal/config/config.go, internal/config/testdata/sample.json, internal/evidenceformat/writer.go, internal/evidenceformat/compression.go, internal/evidenceformat/record.go, internal/evidenceformat/reader.go, internal/evidencestore/store.go]
 tests: [agent, server]
 after: [T-0104]
 shares: {}
@@ -101,3 +101,13 @@ last record must not leak an accepted prefix of that block. Recovery reader and 
 scratch use one aggregate reservation. Keep ordinary decoding strict and golden bytes unchanged.
 Read `preflight-audit.md` for source-buffer scope, configuration retry semantics, shared
 capture-generation resource limits and durable session-start recovery requirements.
+
+`internal/evidencestore/store.go` scope permits factoring the existing session transaction to
+accept a private dependency validator, for a worker-local native publication API. New/pending
+objects still receive full physical verification. Previously verified immutable objects use
+bounded durable local receipts plus current manifest claims and local file-change checks;
+normal rolls and restart replay must not rehash closed packet bodies. Receipts are local
+verification caches, never network/import authority or semantic evidence identity. Missing or
+changed receipts fail explicitly as revalidation-required, retain journals/data, and never
+trigger an automatic startup scan. Public network/archive CommitSession remains fully verified.
+Cover roll/restart old-body read rejection, receipt failures, changed files and exact replay.
