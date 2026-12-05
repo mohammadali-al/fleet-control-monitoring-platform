@@ -992,8 +992,10 @@
         tr.appendChild(td(KIND[s.kind] || (s.kind ? s.kind : 'Unknown'), 'nowrap'));
         tr.appendChild(td(s.command || '', 'mono truncate'));
         tr.appendChild(td(fmtDateTime(s.started), 'nowrap'));
-        tr.appendChild(td((s.shared ? '≤ ' : '') + s.packets.toLocaleString(), 'num'));
-        tr.appendChild(td(String(s.dropped), 'num'));
+        // Packet/dropped counts come from binary metadata; show them only when
+        // known (never coerce legacy unavailable counts to zero).
+        tr.appendChild(td(s.packets_known ? s.packets.toLocaleString() : 'Unavailable', s.packets_known ? 'num' : 'num faint'));
+        tr.appendChild(td(s.dropped_known ? String(s.dropped) : 'Unknown', s.dropped_known ? 'num' : 'num faint'));
         var st = s.online ? chip('ok', s.segments + (s.segments === 1 ? ' segment' : ' segments'), 'check') : chip('danger', 'Agent offline', 'x');
         tr.appendChild(td(st));
         function open() { selected = key; renderSessions(); showSession(s); }
@@ -1003,39 +1005,27 @@
       });
     }
 
+    // showSession renders session metadata only. It issues no request and never
+    // decodes packet records (T-0106); packet detail is obtained by an explicit
+    // export via the "Export this session" action.
     function showSession(s) {
       var box = $('#ev-detail');
       box.hidden = false;
       $('#ev-detail-id').textContent = s.session;
-      $('#ev-detail-sub').textContent = 'On ' + s.machine + '. Each row is one outbound packet.';
+      $('#ev-detail-sub').textContent = 'On ' + s.machine + '.';
       $('#ev-detail-cmd').textContent = s.command || '(not in the command history)';
-      $('#ev-detail-src').textContent = '';
-      $('#ev-detail-dropped').textContent = s.dropped + ' dropped';
-      var rows = $('#ev-records');
-      emptyRow(rows, 8, 'Loading records...');
-      api('GET', '/api/evidence/sessions/' + encodeURIComponent(s.machine) + '/' + encodeURIComponent(s.session) + '/records').then(function (r) {
-        if (!r.ok) { emptyRow(rows, 8, r.data.error || 'Records could not be read.'); return; }
-        var recs = r.data.records || [];
-        if (!recs.length) { emptyRow(rows, 8, 'This session has no packet records.'); return; }
-        clear(rows);
-        var srcs = {};
-        recs.forEach(function (p) {
-          var tr = el('tr');
-          tr.appendChild(td(fmtTime(p.time) + '.' + ('000' + new Date(p.time).getMilliseconds()).slice(-3), 'mono nowrap'));
-          tr.appendChild(td(p.protocol));
-          tr.appendChild(td(p.src, 'mono'));
-          tr.appendChild(td(p.dst, 'mono'));
-          tr.appendChild(td(p.flags || '', 'mono'));
-          tr.appendChild(td(p.protocol === 'TCP' ? p.seq + ' / ' + p.ack : '-', 'num mono'));
-          tr.appendChild(td(chip(p.payload_status === 'trimmed' ? 'warn' : 'outline', p.payload_status + ' · ' + p.payload_bytes + ' B')));
-          var h = p.payload_sha256 || '';
-          tr.appendChild(td(h ? h.slice(0, 8) + '...' + h.slice(-4) : '', 'hash'));
-          rows.appendChild(tr);
-          if (p.src_ip_used) srcs[p.src_ip_used] = true;
-        });
-        $('#ev-detail-src').textContent = Object.keys(srcs).join(', ') || 'not recorded';
-        $('#ev-detail-more').textContent = r.data.more ? 'Showing the first ' + recs.length + ' records; export the session for all of them. ' : '';
-      });
+      $('#ev-detail-count').textContent = s.packets_known ? s.packets.toLocaleString() : 'Unavailable';
+      $('#ev-detail-completeness').textContent = s.dropped_known ? (s.dropped ? s.dropped + ' dropped' : 'No reported drops') : 'Unknown';
+      $('#ev-detail-dropped').textContent = s.dropped_known ? (s.dropped + ' dropped') : 'Drops unknown';
+      $('#ev-detail-legacy').hidden = !!s.packets_known;
+      $('#ev-detail-export').onclick = function () {
+        form.elements.scope.value = 'session';
+        scopeSync();
+        var sel = $('#x-sess');
+        if (sel) sel.value = s.machine + '/' + s.session;
+        var tab = document.getElementById('etab-x');
+        if (tab) tab.click();
+      };
     }
 
     [q, selM, selK].forEach(function (c) { c.addEventListener(c === q ? 'input' : 'change', debounce(loadSessions, 250)); });
@@ -1130,7 +1120,7 @@
           tr.appendChild(td(g.file, 'mono'));
           tr.appendChild(td(fmtTime(g.start) + '-' + fmtTime(g.end), 'nowrap'));
           tr.appendChild(td(fmtBytes(g.bytes), 'num'));
-          tr.appendChild(td(g.records.toLocaleString(), 'num'));
+          tr.appendChild(td(g.records_known ? g.records.toLocaleString() : 'Unknown', g.records_known ? 'num' : 'num faint'));
           tr.appendChild(td(g.sha256 ? g.sha256.slice(0, 6) + '...' + g.sha256.slice(-4) : '', 'hash'));
           tr.appendChild(td(chip('ok', 'Verified', 'check')));
           body.appendChild(tr);
@@ -1611,7 +1601,7 @@
         var a = Math.max(c.start, from), b = Math.min(c.end || now, now);
         var left = (a - from) / win * 100, width = Math.max(0.8, (b - a) / win * 100);
         var dur = Math.max(0, Math.round(((c.end || now) - c.start) / 1000));
-        var pk = c.packets == null ? 'packets: evidence not pulled yet' : c.packets.toLocaleString() + ' packets archived for the session';
+        var pk = c.packets == null ? 'packets: unavailable (evidence not pulled, or legacy evidence not converted)' : c.packets.toLocaleString() + ' packets archived for the session';
         var tip = (c.command.length > 60 ? c.command.slice(0, 60) + '...' : c.command) + '|' + c.machine + ' · ' + dur + ' s' + (c.end ? '' : ' (running)') + '|' + pk;
         var m = el('button', 'ovl__mark');
         m.type = 'button';

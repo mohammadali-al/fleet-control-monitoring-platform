@@ -115,13 +115,21 @@ export function useMonitor() {
         mode: c.mode,
         startMs: new Date(c.start).getTime(),
         endMs: c.end ? new Date(c.end).getTime() : null,
+        // packets is null when the exact total is unavailable (legacy evidence);
+        // interval_packets elements are null for intervals the whole-second
+        // metadata index cannot answer. Both are carried through unchanged -
+        // never coerced to zero (T-0106).
         packets: c.packets,
         interval_packets: Array.isArray(c.interval_packets) ? c.interval_packets : null,
       })),
       intervals: (Array.isArray(d.intervals) ? d.intervals : []).map((iv) => ({
         startMs: new Date(iv.start).getTime(),
         endMs: new Date(iv.end).getTime(),
-        packets: iv.packets || 0,
+        // packets is the sum over the sessions whose bin is known; packetsKnown
+        // is false when a contributing bin was unknown, so the total is not
+        // presented as exact.
+        packets: iv.packets ?? 0,
+        packetsKnown: iv.packets_known !== false,
       })),
     });
     setRenderTick((t) => t + 1);

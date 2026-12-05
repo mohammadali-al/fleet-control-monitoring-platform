@@ -3,13 +3,30 @@ import { StatusAlert } from '../components/StatusAlert';
 import { useMachines } from '../hooks/useMachines';
 import { api } from '../lib/api';
 import { useEvents } from '../lib/events';
-import { decodePayloadHead, fmtAgo, fmtBytes, fmtDateTime, fmtTime, fmtTimeMs } from '../lib/fmt';
+import { fmtAgo, fmtBytes, fmtDateTime, fmtTime } from '../lib/fmt';
 import { usePageTitle } from '../lib/title';
 
 const KIND_LABELS = {
   oneshot: 'One-shot',
   pty: 'Shell',
 };
+
+// Packet evidence stays binary at rest (T-0106): a count is shown only when the
+// binary metadata knows it exactly. A legacy object, or a legacy segment shared
+// across sessions, has no per-session split until the offline converter builds
+// it, so the figure is shown as unavailable - never coerced to zero.
+function packetsLabel(s) {
+  return s && s.packets_known ? Number(s.packets ?? 0).toLocaleString() : 'Unavailable';
+}
+
+function droppedLabel(s) {
+  return s && s.dropped_known ? String(s.dropped ?? 0) : 'Unknown';
+}
+
+function completenessLabel(s) {
+  if (!s || !s.dropped_known) return 'Unknown';
+  return s.dropped ? `${s.dropped} dropped` : 'No reported drops';
+}
 
 function SyncChip({ row }) {
   const s = row.sync || {};
@@ -82,12 +99,9 @@ export function EvidencePage() {
   const [sessionsError, setSessionsError] = useState('');
   const [sessions, setSessions] = useState([]);
 
-  // Selected session packet records
+  // Selected session: metadata-only detail. Opening a session never requests
+  // packet records (/records); packet detail is obtained by an explicit export.
   const [selectedSession, setSelectedSession] = useState(null); // session object
-  const [recordsLoading, setRecordsLoading] = useState(false);
-  const [recordsError, setRecordsError] = useState('');
-  const [records, setRecords] = useState([]);
-  const [recordsMore, setRecordsMore] = useState(false);
 
   // Sync & disk state
   const [syncLoaded, setSyncLoaded] = useState(false);
@@ -281,22 +295,19 @@ export function EvidencePage() {
     }
   );
 
-  const openSession = async (s) => {
+  // Opening a session shows its metadata only; it issues no request and never
+  // decodes packets. Packet detail comes from an explicit export.
+  const openSession = (s) => {
     setSelectedSession(s);
-    setRecordsLoading(true);
-    setRecordsError('');
-    setRecords([]);
-    setRecordsMore(false);
+  };
 
-    const url = `/api/evidence/sessions/${encodeURIComponent(s.machine)}/${encodeURIComponent(s.session)}/records`;
-    const r = await api('GET', url);
-    setRecordsLoading(false);
-    if (!r.ok) {
-      setRecordsError(r.data.error || 'Records could not be read.');
-      return;
-    }
-    setRecords(Array.isArray(r.data.records) ? r.data.records : []);
-    setRecordsMore(Boolean(r.data.more));
+  // Export this session: preselect it and switch to the Export tab.
+  const exportSelectedSession = () => {
+    if (!selectedSession) return;
+    setExportScope('session');
+    setExportSession(`${selectedSession.machine}/${selectedSession.session}`);
+    setActiveTab('export');
+    tabRefs.current.export?.focus();
   };
 
   const handlePull = async (machine) => {
@@ -403,14 +414,6 @@ export function EvidencePage() {
       tabRefs.current[next]?.focus();
     }
   };
-
-  const detailSrcs = useMemo(() => {
-    const set = new Set();
-    records.forEach((p) => {
-      if (p.src_ip_used) set.add(p.src_ip_used);
-    });
-    return Array.from(set).join(', ') || 'not recorded';
-  }, [records]);
 
   const diskPct = diskInfo?.used_percent || 0;
   const diskState = diskInfo?.state || '';
@@ -667,8 +670,13 @@ export function EvidencePage() {
                             </td>
                             <td className="mono truncate">{s.command || ''}</td>
                             <td className="nowrap">{fmtDateTime(s.started)}</td>
-                            <td className="num">{(s.packets ?? 0).toLocaleString()}</td>
-                            <td className="num">{String(s.dropped ?? 0)}</td>
+                            <td
+                              className={`num${s.packets_known ? '' : ' faint'}`}
+                              title={s.packets_known ? undefined : 'Per-session packet count is unavailable for legacy evidence until it is converted.'}
+                            >
+                              {packetsLabel(s)}
+                            </td>
+                            <td className={`num${s.dropped_known ? '' : ' faint'}`}>{droppedLabel(s)}</td>
                             <td>
                               {s.online ? (
                                 <span className="chip chip--ok">
@@ -695,8 +703,9 @@ export function EvidencePage() {
               </div>
               <div className="card__foot">
                 Sessions are read from the archive on the main server, so a session shows here once its segments were
-                pulled (or pushed by an idle agent). Packets is the exact record count of this session across its
-                archived segments. Command and kind come from the command history, which is kept in memory only.
+                pulled (or pushed by an idle agent). Packet and dropped counts come from the binary evidence metadata,
+                never by decoding packets; they read &quot;Unavailable&quot;/&quot;Unknown&quot; for legacy evidence until it is converted.
+                Command and kind come from the command history, which is kept in memory only.
               </div>
             </div>
 
@@ -704,13 +713,10 @@ export function EvidencePage() {
               <div className="card__head">
                 <div>
                   <h2 id="rec-title">
-                    Session <span className="mono" id="ev-detail-id">{selectedSession?.session || ''}</span>: packet
-                    records
+                    Session <span className="mono" id="ev-detail-id">{selectedSession?.session || ''}</span>
                   </h2>
                   <p id="ev-detail-sub">
-                    {selectedSession
-                      ? `On ${selectedSession.machine}. Each row is one outbound packet.`
-                      : 'Each row is one outbound packet.'}
+                    {selectedSession ? `On ${selectedSession.machine}.` : ''}
                   </p>
                 </div>
                 <div className="row">
@@ -720,13 +726,18 @@ export function EvidencePage() {
                     </svg>
                     All segments verified (SHA-256)
                   </span>
-                  <span className="chip chip--outline" id="ev-detail-dropped">
-                    {selectedSession ? `${selectedSession.dropped ?? 0} dropped` : ''}
-                  </span>
+                  {selectedSession && (
+                    <span
+                      className={`chip ${selectedSession.dropped_known ? 'chip--outline' : 'chip--warn'}`}
+                      id="ev-detail-dropped"
+                    >
+                      {selectedSession.dropped_known ? `${selectedSession.dropped ?? 0} dropped` : 'Drops unknown'}
+                    </span>
+                  )}
                 </div>
               </div>
 
-              <div className="card__body">
+              <div className="card__body stack">
                 <dl
                   className="kv"
                   style={{ gridTemplateColumns: 'repeat(auto-fit,minmax(14rem,1fr))', gap: 'var(--sp-3) var(--sp-5)' }}
@@ -738,95 +749,58 @@ export function EvidencePage() {
                     </dd>
                   </div>
                   <div>
-                    <dt>Source address used</dt>
-                    <dd className="mono" style={{ textAlign: 'left' }} id="ev-detail-src">
-                      {recordsLoading ? '' : detailSrcs}
+                    <dt>Captured packets</dt>
+                    <dd style={{ textAlign: 'left' }} id="ev-detail-count">
+                      {packetsLabel(selectedSession)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Capture completeness</dt>
+                    <dd style={{ textAlign: 'left' }} id="ev-detail-completeness">
+                      {completenessLabel(selectedSession)}
                     </dd>
                   </div>
                 </dl>
-              </div>
 
-              <div className="table-wrap">
-                <table className="table">
-                  <caption className="sr-only">Packet records of the selected session</caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">Timestamp</th>
-                      <th scope="col">Proto</th>
-                      <th scope="col">Source</th>
-                      <th scope="col">Destination</th>
-                      <th scope="col">Flags</th>
-                      <th scope="col" className="num">
-                        Seq / Ack
-                      </th>
-                      <th scope="col">Payload</th>
-                      <th scope="col">Payload SHA-256</th>
-                    </tr>
-                  </thead>
-                  <tbody id="ev-records">
-                    {recordsLoading ? (
-                      <tr>
-                        <td colSpan={8} className="faint">
-                          Loading records...
-                        </td>
-                      </tr>
-                    ) : recordsError ? (
-                      <tr>
-                        <td colSpan={8} className="faint">
-                          {recordsError}
-                        </td>
-                      </tr>
-                    ) : records.length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="faint">
-                          This session has no packet records.
-                        </td>
-                      </tr>
-                    ) : (
-                      records.map((p, idx) => {
-                        const hash = p.payload_sha256 || '';
-                        const head = decodePayloadHead(p.payload_head);
-                        return (
-                          <tr key={`${p.time}-${p.src}-${p.dst}-${idx}`}>
-                            <td className="mono nowrap">{fmtTimeMs(p.time)}</td>
-                            <td>{p.protocol}</td>
-                            <td className="mono">{p.src}</td>
-                            <td className="mono">{p.dst}</td>
-                            <td className="mono">{p.flags || ''}</td>
-                            <td className="num mono">
-                              {p.protocol === 'TCP' ? `${p.seq ?? 0} / ${p.ack ?? 0}` : '-'}
-                            </td>
-                            <td>
-                              <span
-                                className={`chip chip--${
-                                  p.payload_status === 'trimmed' ? 'warn' : 'outline'
-                                }`}
-                              >
-                                {`${p.payload_status} · ${p.payload_bytes} B`}
-                              </span>
-                              {head && (
-                                <code className="payload-head" data-payload-head title={head.full}>
-                                  {head.full}
-                                </code>
-                              )}
-                            </td>
-                            <td className="hash" title={hash || undefined}>
-                              {hash ? `${hash.slice(0, 8)}...${hash.slice(-4)}` : ''}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
+                {selectedSession && !selectedSession.packets_known && (
+                  <div className="alert alert--warn" role="status">
+                    <svg className="icon" aria-hidden="true">
+                      <use href="#i-alert" />
+                    </svg>
+                    <div>
+                      Statistics are unavailable for this legacy evidence. Run the offline converter to build metadata.
+                      An export still streams exactly what can be read from the stored bytes.
+                    </div>
+                  </div>
+                )}
+
+                <div className="alert" role="status" id="ev-detail-note">
+                  <svg className="icon" aria-hidden="true">
+                    <use href="#i-info" />
+                  </svg>
+                  <div>
+                    Packet details are available through export. Opening this session does not load packets - evidence
+                    stays binary at rest and is only decoded for an explicit export.
+                  </div>
+                </div>
+
+                <div className="row">
+                  <button
+                    className="btn btn--primary"
+                    type="button"
+                    id="ev-detail-export"
+                    disabled={noBackend}
+                    onClick={exportSelectedSession}
+                  >
+                    <svg className="icon" aria-hidden="true">
+                      <use href="#i-download" />
+                    </svg>
+                    Export this session
+                  </button>
+                </div>
               </div>
 
               <div className="card__foot">
-                <span id="ev-detail-more">
-                  {recordsMore
-                    ? `Showing the first ${records.length} records; export the session for all of them. `
-                    : ''}
-                </span>
                 <strong>Honest scope.</strong> Capture is outbound-only: it proves what the agent sent, including its
                 own half of the TCP handshake, not that the target replied. Target responsiveness is monitor data.
               </div>
@@ -1050,7 +1024,9 @@ export function EvidencePage() {
                               <td className="mono">{g.file}</td>
                               <td className="nowrap">{`${fmtTime(g.start)}-${fmtTime(g.end)}`}</td>
                               <td className="num">{fmtBytes(g.bytes)}</td>
-                              <td className="num">{(g.records ?? 0).toLocaleString()}</td>
+                              <td className={`num${g.records_known ? '' : ' faint'}`}>
+                                {g.records_known ? Number(g.records ?? 0).toLocaleString() : 'Unknown'}
+                              </td>
                               <td className="hash" title={g.sha256 || undefined}>
                                 {g.sha256 ? `${g.sha256.slice(0, 6)}...${g.sha256.slice(-4)}` : ''}
                               </td>

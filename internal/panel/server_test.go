@@ -235,7 +235,10 @@ func TestObserveSPARoutesInBundle(t *testing.T) {
 		"/api/evidence/pull",
 		"/api/evidence/manifest/",
 		"/api/evidence/export",
-		"payload_head",
+		// Packet detail is export-only (T-0106): the Evidence SPA shows an
+		// export-required notice and action instead of a packet-record table.
+		"Export this session",
+		"Packet details are available through export",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("SPA bundle lacks %q", want)
@@ -243,6 +246,10 @@ func TestObserveSPARoutesInBundle(t *testing.T) {
 	}
 	if strings.Contains(js, "when a segment also holds other sessions it is an upper bound") {
 		t.Error("SPA bundle contains stale shared-segment upper-bound copy")
+	}
+	// The retired /records packet preview must not be fetched on navigation.
+	if strings.Contains(js, "/records") {
+		t.Error("SPA bundle still references the retired /records packet preview")
 	}
 }
 
