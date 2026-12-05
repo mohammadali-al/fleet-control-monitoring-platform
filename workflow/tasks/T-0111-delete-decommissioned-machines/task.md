@@ -1,7 +1,7 @@
 ---
 id: T-0111
 title: delete-decommissioned-machines
-state: draft            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/panel/api.go, internal/fleet/fleet.go, web/src/pages/MachinesPage.jsx, web/pages/machines.html, web/assets/dist/app.js, web/assets/css/components.css]
 tests: [server]
 after: []
