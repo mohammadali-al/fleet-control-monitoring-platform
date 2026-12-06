@@ -1,7 +1,7 @@
 ---
 id: T-0122
 title: live-machine-push-stop-redownloading
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/hooks/useMachines.js, web/src/hooks/useMachineDetails.js, web/src/lib/events.jsx, web/src/pages/MachinesPage.jsx]
 tests: []
 after: [T-0121]
