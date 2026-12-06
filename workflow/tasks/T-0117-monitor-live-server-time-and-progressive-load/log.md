@@ -22,4 +22,4 @@ packets. Overlay interval data is therefore refreshed only on the full path; no 
 
 Checks: build.sh ok; monitorChart.test.mjs 11/11; test.sh server see footer. Bundle app.js rebuilt (css not).
 
-<!-- wf: commits=PENDING left=- tests=server:pass blocked=no -->
+<!-- wf: commits=815cd29 left=- tests=server:pass blocked=no -->
