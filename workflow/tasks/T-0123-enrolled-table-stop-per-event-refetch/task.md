@@ -1,7 +1,7 @@
 ---
 id: T-0123
 title: enrolled-table-stop-per-event-refetch
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/pages/MachinesPage.jsx, web/assets/dist/app.js]
 tests: []
 after: [T-0122]
