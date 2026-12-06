@@ -109,6 +109,8 @@ export function useMonitor() {
       targets: d.targets || {},
       commands: (Array.isArray(d.commands) ? d.commands : []).map((c) => ({
         session: c.session,
+        // shot groups sessions launched together (T-0115); '' = legacy/shell, never grouped.
+        shot: c.shot || '',
         machine: c.machine,
         command: c.command,
         user: c.user,

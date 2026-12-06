@@ -222,6 +222,312 @@ function buildSemanticSegments(fromMs, toMs, zoomLevel, metric, primarySeries, o
   });
 }
 
+const OVL_CAP = 5; // machines listed before "+N more"
+
+function ovlPackets(c) {
+  // null stays unknown: never shown as 0 (T-0106)
+  return c.packets == null ? 'packets n/a' : `${c.packets.toLocaleString()} packets`;
+}
+
+function ovlClip(text, n) {
+  return text.length > n ? `${text.slice(0, n)}...` : text;
+}
+
+// Group `cmds` by shot (empty shot = its own group, never merged), compute one bar per group
+// and assign overlapping bars to lanes (first lane free at the bar's start).
+function buildOverlayMarkers(cmds, { from, to, now, winMs, snapIvs }) {
+  const groups = [];
+  const byShot = new Map();
+  cmds.forEach((c) => {
+    if (!c.shot) {
+      groups.push({ key: `session:${c.session}`, members: [c] });
+      return;
+    }
+    let g = byShot.get(c.shot);
+    if (!g) {
+      g = { key: `shot:${c.shot}`, members: [] };
+      byShot.set(c.shot, g);
+      groups.push(g);
+    }
+    g.members.push(c);
+  });
+
+  const markers = groups.map((g) => {
+    const ms = g.members;
+    const running = ms.filter((c) => !c.endMs);
+    const done = ms.filter((c) => c.endMs);
+    const start = Math.min(...ms.map((c) => c.startMs));
+    const end = running.length ? now : Math.max(...ms.map((c) => c.endMs));
+    const a = Math.max(start, from);
+    const b = Math.min(end, to);
+    const left = ((a - from) / winMs) * 100;
+    const width = Math.min(Math.max(0.8, ((b - a) / winMs) * 100), 100 - left);
+    const barPos = (t) => Math.min(100, Math.max(0, ((t - a) / Math.max(1, b - a)) * 100));
+    const durOf = (c) => Math.max(0, Math.round(((c.endMs || now) - c.startMs) / 1000));
+    const ticks = ms.length > 1 ? done.map((c) => barPos(c.endMs)) : [];
+    const lastDone = done.length ? Math.max(...done.map((c) => c.endMs)) : null;
+    const runFrom = running.length ? (lastDone == null ? 0 : barPos(lastDone)) : null;
+    const head = [];
+    const rows = [];
+    if (ms.length === 1) {
+      const c = ms[0];
+      head.push(ovlClip(c.command, 60), `${c.machine} \u00b7 ${durOf(c)} s${c.endMs ? '' : ' (running)'}`, ovlPackets(c));
+      if (c.packets != null && Array.isArray(c.interval_packets)) {
+        const parts = [];
+        let anyUnknown = false;
+        c.interval_packets.forEach((cnt, idx) => {
+          if (!snapIvs[idx] || snapIvs[idx].endMs < from || snapIvs[idx].startMs > to) return;
+          if (cnt == null) {
+            anyUnknown = true; // unknown bin: never shown as 0
+            return;
+          }
+          if (cnt > 0) parts.push(`${fmtClock(snapIvs[idx].startMs)}..${fmtClock(snapIvs[idx].endMs)}: ${cnt}`);
+        });
+        let line;
+        if (parts.length) {
+          line = `Per interval: ${parts.slice(0, 6).join(', ')}${parts.length > 6 ? '...' : ''}`;
+          if (anyUnknown) line += ' (some intervals unavailable)';
+        } else {
+          line = anyUnknown
+            ? 'Per interval: unavailable in current window'
+            : 'Per interval: 0 packets in current window';
+        }
+        head.push(line);
+      }
+    } else {
+      const same = ms.every((c) => c.command === ms[0].command);
+      head.push(same ? ovlClip(ms[0].command, 60) : `${ms.length} machines, ${new Set(ms.map((c) => c.command)).size} commands`);
+      head.push(
+        `${ms.length} machines \u00b7 ${fmtClock(start)} to ${running.length ? 'now' : fmtClock(end)} \u00b7 ${
+          running.length ? `${running.length} running` : 'all finished'
+        }`
+      );
+      // running first, then latest end first
+      [...ms]
+        .sort((x, y) => (!y.endMs - !x.endMs) || ((y.endMs || 0) - (x.endMs || 0)))
+        .forEach((c) => {
+          rows.push(
+            `${c.machine}${same ? '' : ` \u00b7 ${ovlClip(c.command, 30)}`} \u00b7 ${
+              c.endMs ? `ended ${fmtClock(c.endMs)}` : 'running'
+            } \u00b7 ${durOf(c)} s \u00b7 ${c.endMs ? 'finished' : 'running'} \u00b7 ${ovlPackets(c)}`
+          );
+        });
+    }
+    return {
+      key: g.key,
+      a,
+      b,
+      leftPct: left.toFixed(2),
+      widthPct: width.toFixed(2),
+      ticks: ticks.map((t) => t.toFixed(2)),
+      runFromPct: runFrom == null ? null : runFrom.toFixed(2),
+      head,
+      rows,
+      lane: 0,
+    };
+  });
+
+  const laneEnd = [];
+  [...markers]
+    .sort((x, y) => x.a - y.a)
+    .forEach((m) => {
+      let l = laneEnd.findIndex((e) => e <= m.a);
+      if (l < 0) {
+        l = laneEnd.length;
+        laneEnd.push(0);
+      }
+      laneEnd[l] = m.b;
+      m.lane = l;
+    });
+  return { markers, lanes: Math.max(1, laneEnd.length) };
+}
+
+function ovlTipLines(m) {
+  return m.rows.length ? [...m.head, ...m.rows] : m.head;
+}
+
+// Command overlay with lanes and a hoverable tooltip glued to its bar. The shared HoverTip is untouched.
+function CommandOverlay({ markers, lanes, insetL, insetR }) {
+  const VIS_MAX = 2;
+  const scrollRef = useRef(null);
+  const tipRef = useRef(null);
+  const btnRefs = useRef({});
+  const hideTimer = useRef(0);
+  const [activeKey, setActiveKey] = useState(null);
+  const [expanded, setExpanded] = useState(false);
+  const [pos, setPos] = useState({ left: 8, top: 8 });
+  const [hiddenLanes, setHiddenLanes] = useState(0);
+  const active = markers.find((m) => m.key === activeKey) || null;
+
+  const closeTip = useCallback(() => {
+    window.clearTimeout(hideTimer.current);
+    setActiveKey(null);
+    setExpanded(false);
+  }, []);
+  const cancelHide = useCallback(() => window.clearTimeout(hideTimer.current), []);
+  const scheduleHide = useCallback(() => {
+    window.clearTimeout(hideTimer.current);
+    hideTimer.current = window.setTimeout(closeTip, 220);
+  }, [closeTip]);
+  useEffect(() => () => window.clearTimeout(hideTimer.current), []);
+
+  // Glue: recompute from the bar's live rect. Closes when the bar is fully out of view.
+  const place = useCallback(() => {
+    const btn = activeKey && btnRefs.current[activeKey];
+    const tip = tipRef.current;
+    const sc = scrollRef.current;
+    if (!btn || !tip || !sc) return;
+    const r = btn.getBoundingClientRect();
+    const sr = sc.getBoundingClientRect();
+    if (r.bottom <= sr.top + 1 || r.top >= sr.bottom - 1 || r.bottom <= 0 || r.top >= window.innerHeight) {
+      closeTip();
+      return;
+    }
+    const top = Math.max(r.top, sr.top);
+    const left = Math.max(8, Math.min(r.left + r.width / 2 - tip.offsetWidth / 2, window.innerWidth - tip.offsetWidth - 8));
+    setPos({ left, top: Math.max(8, top - tip.offsetHeight - 10) });
+  }, [activeKey, closeTip]);
+
+  useLayoutEffect(() => {
+    if (activeKey && !active) closeTip(); // the marker vanished (window moved on)
+    else place();
+  }, [activeKey, active, expanded, markers, place, closeTip]);
+
+  useEffect(() => {
+    if (!activeKey) return undefined;
+    window.addEventListener('scroll', place, true); // capture: window AND the Commands section
+    window.addEventListener('resize', place);
+    return () => {
+      window.removeEventListener('scroll', place, true);
+      window.removeEventListener('resize', place);
+    };
+  }, [activeKey, place]);
+
+  const updateMore = useCallback(() => {
+    const sc = scrollRef.current;
+    if (!sc) return;
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    const shownBottom = (sc.scrollTop + sc.clientHeight - 0.4 * rem) / (1.2 * rem);
+    setHiddenLanes(lanes > VIS_MAX ? Math.max(0, lanes - Math.floor(shownBottom + 0.05)) : 0);
+  }, [lanes]);
+  useLayoutEffect(() => { updateMore(); }, [updateMore]);
+
+  const open = (m) => {
+    cancelHide();
+    if (activeKey !== m.key) {
+      setActiveKey(m.key);
+      setExpanded(false);
+    }
+  };
+  const focusList = () => {
+    window.requestAnimationFrame(() => {
+      const l = tipRef.current && tipRef.current.querySelector('.tip__list');
+      const target = l && l.tabIndex === 0 ? l : tipRef.current;
+      if (target) target.focus({ preventScroll: true });
+    });
+  };
+  const hasMore = !!active && active.rows.length > OVL_CAP;
+  const isOpen = hasMore && expanded;
+  const vis = Math.min(lanes, VIS_MAX);
+
+  return (
+    <div
+      className={`ovl${lanes > VIS_MAX ? ' ovl--scroll' : ''}${hiddenLanes > 0 ? ' has-below' : ''}`}
+      style={{ marginLeft: `${insetL}px`, marginRight: `${insetR}px`, '--vis': vis }}
+      id="mon-ovl"
+      role="group"
+      aria-label="Command overlay: commands mapped onto this timeline"
+    >
+      <span className="ovl__label">Commands</span>
+      <div className="ovl__scroll" ref={scrollRef} onScroll={updateMore}>
+        <div className="ovl__lanes" style={{ '--lanes': lanes }}>
+          {markers.map((m) => (
+            <button
+              key={m.key}
+              type="button"
+              ref={(el) => { if (el) btnRefs.current[m.key] = el; else delete btnRefs.current[m.key]; }}
+              className="ovl__mark"
+              style={{ left: `${m.leftPct}%`, width: `${m.widthPct}%`, '--lane': m.lane }}
+              aria-label={ovlTipLines(m).join(', ')}
+              aria-describedby={activeKey === m.key ? 'mon-ovl-tip' : undefined}
+              onMouseEnter={() => open(m)}
+              onFocus={() => open(m)}
+              onMouseLeave={scheduleHide}
+              onBlur={(e) => { if (!tipRef.current || !tipRef.current.contains(e.relatedTarget)) scheduleHide(); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') closeTip();
+                if ((e.key === 'Enter' || e.key === 'ArrowDown') && m.rows.length) {
+                  e.preventDefault();
+                  open(m);
+                  setExpanded(true);
+                  focusList();
+                }
+              }}
+            >
+              {m.runFromPct != null ? <span className="ovl__run" style={{ left: `${m.runFromPct}%` }} /> : null}
+              {m.ticks.map((t, i) => <span key={i} className="ovl__tick" style={{ left: `${t}%` }} />)}
+            </button>
+          ))}
+        </div>
+      </div>
+      <span className="ovl__fade" aria-hidden="true" />
+      <span className="ovl__more" aria-live="polite">
+        {hiddenLanes > 0 ? `\u25be ${hiddenLanes} more lane${hiddenLanes > 1 ? 's' : ''}` : ''}
+      </span>
+      {active ? (
+        <div
+          ref={tipRef}
+          id="mon-ovl-tip"
+          className="tip tip--shot"
+          role="tooltip"
+          tabIndex={-1}
+          style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+          onMouseEnter={cancelHide}
+          onMouseLeave={scheduleHide}
+          onFocus={cancelHide}
+          onBlur={(e) => {
+            const b = btnRefs.current[activeKey];
+            if (!tipRef.current.contains(e.relatedTarget) && e.relatedTarget !== b) scheduleHide();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              const b = btnRefs.current[activeKey];
+              closeTip();
+              if (b) b.focus();
+            }
+          }}
+        >
+          <b>{active.head[0]}</b>
+          {active.head.slice(1).map((l, i) => <span key={i}>{l}</span>)}
+          {active.rows.length ? (
+            <div
+              className={`tip__list${isOpen ? ' is-open' : ''}`}
+              role="list"
+              tabIndex={isOpen ? 0 : -1}
+              aria-label="Machines in this shot"
+            >
+              {(isOpen ? active.rows : active.rows.slice(0, OVL_CAP)).map((r, i) => (
+                <span key={i} role="listitem">{r}</span>
+              ))}
+            </div>
+          ) : null}
+          {hasMore && !isOpen ? (
+            <button
+              type="button"
+              className="tip__more"
+              onMouseEnter={() => { setExpanded(true); }}
+              onClick={() => { setExpanded(true); focusList(); }}
+            >
+              {`+${active.rows.length - OVL_CAP} more`}
+            </button>
+          ) : null}
+          {isOpen ? <span className="tip__hint">Scroll for all machines. Esc closes.</span> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function HoverTip({ tip }) {
   const ref = useRef(null);
   const [pos, setPos] = useState({ left: 8, top: 8 });
@@ -593,58 +899,8 @@ export function MonitorPage() {
       cols.push({ key: i, a, b, footer: tipLines });
     }
 
-    // Command overlay markers with session + per-interval packet counts (GAP-22)
-    const markers = cmds.map((c) => {
-      const a = Math.max(c.startMs, from);
-      const b = Math.min(c.endMs || now, to);
-      const left = ((a - from) / winMs) * 100;
-      const width = Math.min(Math.max(0.8, ((b - a) / winMs) * 100), 100 - left);
-      const dur = Math.max(0, Math.round(((c.endMs || now) - c.startMs) / 1000));
-      // packets is null when the exact total is unavailable: evidence not pulled
-      // yet, or legacy evidence whose per-session count needs conversion.
-      const pkLine =
-        c.packets == null
-          ? 'packets: unavailable (evidence not pulled, or legacy evidence not converted)'
-          : `${c.packets.toLocaleString()} packets archived for the session`;
-
-      const tipLines = [
-        c.command.length > 60 ? `${c.command.slice(0, 60)}...` : c.command,
-        `${c.machine} · ${dur} s${c.endMs ? '' : ' (running)'}`,
-        pkLine,
-      ];
-      if (c.packets != null && Array.isArray(c.interval_packets)) {
-        const parts = [];
-        let anyUnknown = false;
-        c.interval_packets.forEach((cnt, idx) => {
-          if (!snapIvs[idx] || snapIvs[idx].endMs < from || snapIvs[idx].startMs > to) return;
-          if (cnt == null) {
-            anyUnknown = true; // unknown bin: never shown as 0
-            return;
-          }
-          if (cnt > 0) {
-            const sA = fmtClock(snapIvs[idx].startMs);
-            const sB = fmtClock(snapIvs[idx].endMs);
-            parts.push(`${sA}..${sB}: ${cnt}`);
-          }
-        });
-        let line;
-        if (parts.length) {
-          line = `Per interval: ${parts.slice(0, 6).join(', ')}${parts.length > 6 ? '...' : ''}`;
-          if (anyUnknown) line += ' (some intervals unavailable)';
-        } else {
-          line = anyUnknown
-            ? 'Per interval: unavailable in current window'
-            : 'Per interval: 0 packets in current window';
-        }
-        tipLines.push(line);
-      }
-      return {
-        session: c.session,
-        leftPct: left.toFixed(2),
-        widthPct: width.toFixed(2),
-        tipLines,
-      };
-    });
+    // Command overlay: one bar per shot (T-0116), lanes for overlapping shots.
+    const { markers, lanes } = buildOverlayMarkers(cmds, { from, to, now, winMs, snapIvs });
 
     // Agent table rows
     const rowMap = {};
@@ -690,6 +946,7 @@ export function MonitorPage() {
       legendProbes,
       cols,
       markers,
+      lanes,
       agentRows,
     };
   }, [renderTick, renderNow, win, activeLiveKey, displaySnapshot, displayMap, frozen, liveBounds.xMin, liveBounds.xMax, viewport.following, paused, hiddenAgents, hiddenProbes, palette]);
@@ -1563,30 +1820,12 @@ export function MonitorPage() {
                   </span>
                 </div>
               </div>
-              <div
-                className="ovl"
-                style={{ marginLeft: `${PLOT_INSET_L}px`, marginRight: `${PLOT_INSET_R}px` }}
-                id="mon-ovl"
-                role="group"
-                aria-label="Command overlay: commands mapped onto this timeline"
-              >
-                <span className="ovl__label">Commands</span>
-                {liveView.markers.map((m) => (
-                  <button
-                    key={m.session}
-                    type="button"
-                    className="ovl__mark"
-                    style={{ left: `${m.leftPct}%`, width: `${m.widthPct}%` }}
-                    data-tip={m.tipLines.join('|')}
-                    aria-label={m.tipLines.join(', ')}
-                    onMouseEnter={(e) => showTipFromEvent(m.tipLines, e)}
-                    onMouseMove={(e) => showTipFromEvent(m.tipLines, e)}
-                    onMouseLeave={hideTip}
-                    onFocus={(e) => showTipFromEvent(m.tipLines, e)}
-                    onBlur={hideTip}
-                  />
-                ))}
-              </div>
+              <CommandOverlay
+                markers={liveView.markers}
+                lanes={liveView.lanes}
+                insetL={PLOT_INSET_L}
+                insetR={PLOT_INSET_R}
+              />
               <p className="field__hint" style={{ marginTop: 'var(--sp-2)' }}>
                 Hover the chart for the agent, probe, value, time and status of a point; the tooltip also lists the
                 commands that ran in that interval and their archived packet counts (evidence must be pulled to the

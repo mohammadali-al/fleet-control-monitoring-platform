@@ -436,10 +436,36 @@ dl.kv dd { white-space: nowrap; font-weight: 700; font-variant-numeric: tabular-
 .plot__cols { position: absolute; inset: 0; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
 .plot__col { border-left: 1px solid transparent; }
 .plot__col:hover { background: color-mix(in srgb, var(--accent) 14%, transparent); border-left-color: var(--accent); }
-.ovl { position: relative; height: 2rem; margin-top: var(--sp-1); border-top: 1px solid var(--border); background: var(--surface); }
-.ovl__label { position: absolute; left: var(--sp-2); top: 50%; translate: 0 -50%; font-size: var(--fs-xs); color: var(--text-faint); font-weight: 700; pointer-events: none; }
-.ovl__mark { position: absolute; top: 0.35rem; bottom: 0.35rem; min-width: 0.9rem; padding: 0; border: 1.5px solid var(--series-2); background: var(--accent-soft); cursor: pointer; }
+/* Height rule: --vis = min(lanes, 2) lanes tall (1 lane by default); beyond 2 lanes the section scrolls. */
+.ovl { position: relative; height: calc(var(--vis, 1) * 1.2rem + 0.4rem); margin-top: var(--sp-1); border-top: 1px solid var(--border); background: var(--surface); }
+.ovl__label { position: absolute; left: var(--sp-2); top: 0.3rem; z-index: 1; font-size: var(--fs-xs); color: var(--text-faint); font-weight: 700; pointer-events: none; }
+.ovl__scroll { position: absolute; inset: 0; overflow: hidden; }
+.ovl--scroll .ovl__scroll { overflow-y: scroll; scrollbar-width: thin; scrollbar-color: var(--series-2) var(--surface-3); overscroll-behavior: contain; }
+.ovl--scroll .ovl__scroll::-webkit-scrollbar { width: 8px; }
+.ovl--scroll .ovl__scroll::-webkit-scrollbar-track { background: var(--surface-3); }
+.ovl--scroll .ovl__scroll::-webkit-scrollbar-thumb { background: var(--series-2); }
+.ovl__lanes { position: relative; height: calc(var(--lanes, 1) * 1.2rem + 0.4rem); }
+.ovl__mark { position: absolute; top: calc(0.2rem + var(--lane, 0) * 1.2rem); height: 0.8rem; min-width: 0.9rem; padding: 0; overflow: hidden; border: 1.5px solid var(--series-2); background: var(--accent-soft); cursor: pointer; }
 .ovl__mark:hover, .ovl__mark:focus-visible { background: color-mix(in srgb, var(--series-2) 40%, var(--surface)); }
+.ovl__run { position: absolute; top: 0; bottom: 0; right: 0; pointer-events: none;
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--series-2) 38%, transparent) 0 4px, transparent 4px 8px); }
+.ovl__tick { position: absolute; top: 18%; bottom: 18%; width: 2px; margin-left: -1px; pointer-events: none;
+  background: color-mix(in srgb, var(--series-2) 60%, transparent); }
+.ovl__fade { position: absolute; left: 0; right: 8px; bottom: 0; height: 0.9rem; pointer-events: none; display: none;
+  background: linear-gradient(to bottom, transparent, var(--surface)); }
+.ovl__more { position: absolute; left: var(--sp-2); bottom: 0.1rem; z-index: 1; display: none; pointer-events: none;
+  font-size: var(--fs-xs); font-weight: 700; color: var(--text); background: var(--surface); padding: 0 var(--sp-1); border: 1px solid var(--series-2); }
+.ovl--scroll.has-below .ovl__fade, .ovl--scroll.has-below .ovl__more { display: block; }
+/* Hoverable per-shot tooltip (overlay bars only). The ::after bridge lets the pointer travel from the bar into the tip. */
+.tip--shot { max-width: 38rem; pointer-events: auto; }
+.tip--shot::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 16px; }
+.tip--shot span { display: block; }
+.tip__list { margin-top: var(--sp-1); }
+.tip__list.is-open { max-height: 11rem; overflow-y: auto; padding-right: var(--sp-2); }
+.tip__list:focus-visible, .tip__more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tip__more { all: unset; display: block; margin-top: var(--sp-1); cursor: pointer; text-decoration: underline; font-weight: 700; }
+.tip__more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tip__hint { margin-top: var(--sp-1); opacity: .65; font-weight: 500; }
 
 /* ---------- Semantic zoom (history) ---------- */
 .zoom__bar { position: relative; height: 3.25rem; background: var(--surface-2); border: 1.5px solid var(--border-strong); overflow: hidden; }
