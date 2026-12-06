@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monitor overlay grouped by shot - lanes variant - Fleet</title>
+  <link rel="stylesheet" href="../../../web/assets/css/fonts.css">
+  <link rel="stylesheet" href="../../../web/assets/css/tokens.css">
+  <link rel="stylesheet" href="../../../web/assets/css/base.css">
+  <link rel="stylesheet" href="../../../web/assets/css/components.css">
+  <link rel="stylesheet" href="../../../web/assets/css/live.css">
+  <style>
+    /* ===== PROPOSED, becomes components.css (T-0116 Phase 2). The ONLY new UI in this sample. =====
+       One .ovl__mark per SHOT. Children (all pointer-events:none, so hover/focus stays on the button):
+       .ovl__run  = "still running" portion, from the latest finished end to the bar's right edge;
+       .ovl__tick = faint end-tick at each finished machine's end (left% is relative to the bar). */
+    .ovl__mark { overflow: hidden; }
+    .ovl__run { position: absolute; top: 0; bottom: 0; right: 0; pointer-events: none;
+      background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--series-2) 38%, transparent) 0 4px, transparent 4px 8px); }
+    .ovl__tick { position: absolute; top: 18%; bottom: 18%; width: 2px; margin-left: -1px; pointer-events: none;
+      background: color-mix(in srgb, var(--series-2) 60%, transparent); }
+    .tip--shot { max-width: 38rem; pointer-events: auto; }          /* hoverable: the pointer may travel into it */
+    .tip--shot::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 16px; } /* hover bridge across the gap to the bar */
+    .tip--shot span { display: block; }
+    .tip__list { margin-top: var(--sp-1); }
+    .tip__list.is-open { max-height: 11rem; overflow-y: auto; padding-right: var(--sp-2); outline-offset: 2px; } /* ALL machines reachable by scroll */
+    .tip__list:focus-visible { outline: 2px solid var(--accent); }
+    .tip__more { all: unset; display: block; margin-top: var(--sp-1); cursor: pointer; text-decoration: underline; font-weight: 700; }
+    .tip__more:focus-visible { outline: 2px solid var(--accent); }
+    .tip__hint { display: block; opacity: .65; font-weight: 500; margin-top: var(--sp-1); }
+    /* Variant A: overlapping shots stack into lanes. --lanes = number of lanes; each bar gets inline top (lane) and keeps the same height. */
+    .ovl--lanes { height: calc(var(--lanes) * 1.6rem + 0.3rem); }
+    .ovl--lanes .ovl__mark { top: calc(0.25rem + var(--lane) * 1.6rem); bottom: auto; height: 1.2rem; }
+    /* ===== end proposed ===== */
+    /* sample-only (not proposed for the product): the real chart is a canvas; this svg stands in for it. */
+    .sample-plot { position: absolute; left: 0; width: 100%; top: var(--live-controls-h); height: calc(100% - var(--live-controls-h)); }
+    .mchart-live[hidden] { display: none; }
+    .sample-state { margin: var(--sp-5) 0 var(--sp-2); font-size: var(--fs-xs); color: var(--text-faint); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+    /* sample-only: static copies of the tooltip (the real one is position:fixed and follows the pointer) */
+    .tip-demo { display: flex; gap: var(--sp-5); flex-wrap: wrap; align-items: flex-start; }
+    .tip-demo .tip { position: static; }
+    .tip-demo figure { margin: 0; }
+    .tip-demo figcaption { font-size: var(--fs-xs); color: var(--text-faint); margin-bottom: var(--sp-2); }
+  </style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 6h10M17 6h4M3 12h4M11 12h10M3 18h12M19 18h2"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></symbol>
+</svg>
+<main style="max-width:90rem;margin:auto;padding:var(--sp-5)">
+  <!-- Supervisor sample only. Synthetic data; no backend/network requests. Markup mirrors web/src/pages/MonitorPage.jsx (live tab). -->
+  <div class="page-head">
+    <div class="page-head__text">
+      <h1>Monitor data</h1>
+      <p>Availability and response time of the targets, probed continuously by the monitor agents. This is <strong>monitor data</strong>: it is stored and shown separately from worker evidence logs.</p>
+    </div>
+    <div class="page-head__actions">
+      <span class="chip chip--ok"><svg class="icon icon--sm" aria-hidden="true"><use href="#i-check"/></svg>3 of 3 monitor agents online</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="tabs" role="tablist" aria-label="Monitor data views">
+      <button class="tab" role="tab" type="button" aria-selected="true"><svg class="icon icon--sm" aria-hidden="true"><use href="#i-activity"/></svg>Live</button>
+      <button class="tab" role="tab" type="button" aria-selected="false" tabindex="-1"><svg class="icon icon--sm" aria-hidden="true"><use href="#i-history"/></svg>History</button>
+      <button class="tab" role="tab" type="button" aria-selected="false" tabindex="-1"><svg class="icon icon--sm" aria-hidden="true"><use href="#i-sliders"/></svg>Probe config</button>
+    </div>
+    <div class="card__body tabpanel" role="tabpanel">
+      <div class="stack">
+        <div class="row row--between">
+          <div class="row"><span class="muted">Active job job-0042: Public web and DNS reachability</span></div>
+          <div class="row">
+            <select class="select" aria-label="Live window" style="width:auto"><option>Last 60 s (default)</option><option selected>Last 5 min</option><option>Last 10 min</option></select>
+            <button class="btn" type="button"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span>Pause</span></button>
+          </div>
+        </div>
+
+        <section class="grid" aria-label="Current values">
+          <div class="card stat col-3 col-3--md-6"><div class="stat__label">Availability</div><div class="stat__value">99.4%</div><div class="stat__note">3 of 3 agents reporting</div></div>
+          <div class="card stat col-3 col-3--md-6"><div class="stat__label">Response time, median</div><div class="stat__value">184 ms</div><div class="stat__note">p95 612 ms</div></div>
+          <div class="card stat col-3 col-3--md-6"><div class="stat__label">Last result</div><div class="stat__value">203 ms</div><div class="stat__note">Monitors flush every 1 s</div></div>
+          <div class="card stat col-3 col-3--md-6"><div class="stat__label">Probe types</div><div class="stat__value">4</div><div class="stat__note">HTTP(S), TCP, ICMP, DNS</div></div>
+        </section>
+
+        <div class="sample-state">Hover or focus a bar. Move the pointer INTO the tooltip (it stays open); "+N more" expands a scrollable list of all machines. Enter on a focused bar moves focus into the tooltip; Esc closes. Overlapping shots: stacked in lanes</div>
+        <figure class="chart-ph" aria-labelledby="cap">
+          <figcaption class="mchart-head">
+            <div class="mchart-head__cap">
+              <b id="cap">Response time per agent and probe type (max 1.9 s)</b>
+              <span class="muted" id="sub">Live window 5 min &middot; 12 lines</span>
+            </div>
+            <div class="mchart-legend" role="group" aria-label="Chart legend" data-tpl="legend"></div>
+          </figcaption>
+          <div class="mchart" id="mon-plot">
+            <div class="mchart-live-controls"><button class="btn mchart-live" type="button" hidden>Live</button></div>
+            <svg class="sample-plot" id="plot" role="img" aria-label="Response time chart: one line per monitor agent and probe type"></svg>
+          </div>
+          <div class="ovl ovl--lanes" id="ovl" style="margin-left:76px;margin-right:10px" role="group" aria-label="Command overlay: commands mapped onto this timeline">
+            <span class="ovl__label">Commands</span>
+          </div>
+        </figure>
+
+        <div class="sample-state">Tooltip variants (static copies of what the hover shows; capped at 5 machines + "+N more")</div>
+        <div class="tip-demo" id="tipdemo"></div>
+      </div>
+    </div>
+  </div>
+</main>
+<div class="tip tip--shot" id="tip" role="tooltip" tabindex="-1" hidden></div>
+<script>
+// Synthetic legend + lines only (stand-ins for the real legend component and the Chart.js canvas).
+const agents = ['mon-edge-1', 'mon-edge-2', 'mon-core-1'];
+const probes = [['HTTP(S)', ''], ['TCP', '8 4'], ['ICMP', '2 4'], ['DNS', '8 3 2 3']];
+const rt = ['≤ 1 s', '1–2 s', '2–3 s', '> 3 s'];
+const legend = '<span class="mchart-legend__group"><span class="mchart-legend__title">Agents</span>' +
+  agents.map((a, i) => `<button type="button" class="mchart-key" aria-pressed="true"><span class="mchart-swatch" style="background:var(--agent-${i + 1})" aria-hidden="true"></span>${a}</button>`).join('') + '</span>' +
+  '<span class="mchart-legend__group"><span class="mchart-legend__title">Probes</span>' +
+  probes.map(p => `<button type="button" class="mchart-key" aria-pressed="true"><svg class="mchart-line" width="30" height="8" viewBox="0 0 30 8" aria-hidden="true"><line x1="1" x2="29" y1="4" y2="4" stroke="currentColor" stroke-width="2"${p[1] ? ` stroke-dasharray="${p[1]}"` : ''}/></svg>${p[0]}</button>`).join('') + '</span>' +
+  '<span class="mchart-legend__group" role="group" aria-label="Response time thresholds"><span class="mchart-legend__title">Response time</span>' +
+  rt.map((l, i) => `<span class="mchart-rt"><span class="mchart-rt__dot" style="background:var(--rt-${i + 1})" aria-hidden="true"></span>${l}</span>`).join('') + '</span>' +
+  '<span class="mchart-legend__group"><span class="mchart-mark mchart-mark--fail"><b aria-hidden="true">✕</b> failed</span><span class="mchart-mark mchart-mark--warn"><b aria-hidden="true">◆</b> non-2xx</span></span>';
+document.querySelectorAll('[data-tpl="legend"]').forEach(el => el.innerHTML = legend);
+
+const W = 1200, H = 360, L = 76, R = 10, T = 6, B = 26, NS = 'http://www.w3.org/2000/svg';
+const RETAIN = 600, WIN = 300, STEP = 5;           // seconds: retained extent, visible window, sample step
+const t00 = Math.floor(Date.now() / 1000) - RETAIN; // synthetic series starts 10 min ago
+const now = t00 + RETAIN; // frozen so the sample stays stable (live mode: window = [now - WIN, now])
+const svg = document.getElementById('plot'), plot = document.getElementById('mon-plot');
+const val = (ai, pi, t) => Math.min(2000, 120 + ai * 60 + pi * 90 + Math.sin(t / 25 + ai + pi) * 40 + ((Math.sin(t * 12.9898 + ai * 7 + pi * 3) * 43758.5453) % 1 + 1) % 1 * 70 + (Math.floor(t / STEP) % 23 === 0 ? 260 : 0));
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const x in a) e.setAttribute(x, a[x]); svg.appendChild(e); return e; };
+const clock = t => { const d = new Date(t * 1000); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(v => String(v).padStart(2, '0')).join(':'); };
+function draw() {
+  const xMax = now, xMin = xMax - WIN;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('preserveAspectRatio', 'none'); svg.innerHTML = '';
+  const css = getComputedStyle(document.documentElement);
+  const grid = css.getPropertyValue('--border').trim() || '#333', txt = css.getPropertyValue('--text-muted').trim() || '#999';
+  for (let i = 0; i <= 4; i++) {
+    const y = T + (H - T - B) * i / 4;
+    mk('line', { x1: L, x2: W - R, y1: y, y2: y, stroke: grid, 'stroke-width': 1 });
+    mk('text', { x: L - 8, y: y + 4, 'text-anchor': 'end', fill: txt, 'font-size': 11 }).textContent = ((4 - i) * 500) + ' ms';
+  }
+  for (let i = 0; i <= 5; i++) mk('text', { x: L + (W - L - R) * i / 5, y: H - 8, 'text-anchor': 'middle', fill: txt, 'font-size': 11 }).textContent = clock(xMin + WIN * i / 5);
+  agents.forEach((a, ai) => probes.forEach((p, pi) => {
+    let pts = '';
+    for (let t = Math.max(xMin, t00); t <= Math.min(xMax, now); t += STEP) pts += `${(L + (W - L - R) * (t - xMin) / WIN).toFixed(1)},${(H - B - (H - T - B) * val(ai, pi, t) / 2000).toFixed(1)} `;
+    mk('polyline', { points: pts, fill: 'none', stroke: `var(--agent-${ai + 1})`, 'stroke-width': 1.6, 'stroke-dasharray': p[1], 'vector-effect': 'non-scaling-stroke' });
+  }));
+  document.getElementById('sub').textContent = `Live window 5 min \u00b7 12 lines`;
+}
+draw();
+
+/* ---- Grouped overlay (what MonitorPage.jsx will build in Phase 2). Synthetic commands[]; times = seconds before now. ---- */
+const VARIANT = 'lanes';
+const M = (machine, command, s, e, packets) => ({ machine, command, startMs: (now - s) * 1000, endMs: e == null ? 0 : (now - e) * 1000, packets });
+const LS = 'ls -la /var/log';
+const cmds = [
+  { shot: 's-7f3c', ...M('wrk-01', 'curl -sS https://status.example.test/health', 268, 259, 86) },
+  { shot: '', session: 'sess-legacy-1', ...M('wrk-03', 'sh -c "tcpdump -c 50"', 238, 224, 50) },
+  { shot: 's-7f3d', ...M('wrk-04', 'iperf3 -c 10.0.4.9 -t 30', 210, 178, 7420) },
+  { shot: 's-7f3d', ...M('wrk-05', 'iperf3 -c 10.0.4.9 -t 60 -P 4', 209, 147, 9815) },
+  { shot: 's-7f3d', ...M('wrk-06', 'iperf3 -c 10.0.4.9 -t 45 -R', 209, 164, 6102) },
+  // shot s-7f3a: ls on 9 machines, mixed end times, wrk-06 still running, wrk-05 packets unknown (T-0106). STILL RUNNING until now.
+  ...[[1,108,1204],[2,97,1187],[3,82,2210],[4,66,1963],[5,51,null],[6,null,3340],[7,74,1530],[8,112,980],[9,59,2044]]
+    .map(([n,e,p]) => ({ shot: 's-7f3a', ...M('wrk-0' + n, LS, 128 - (n % 3), e, p) })),
+  // shot s-7f3b: launched while s-7f3a is still running -> OVERLAPS it in time (starts 90 s ago, ends 40 s ago)
+  { shot: 's-7f3b', ...M('wrk-02', 'ping -c 20 10.0.4.1', 90, 66, 412) },
+  { shot: 's-7f3b', ...M('wrk-03', 'ping -c 20 10.0.4.1', 89, 52, 398) },
+  { shot: 's-7f3b', ...M('wrk-07', 'ping -c 20 10.0.4.1', 89, 40, 405) },
+  // shot s-7f3e: starts after s-7f3b ended, but still overlaps s-7f3a (35 s ago to 12 s ago)
+  { shot: 's-7f3e', ...M('wrk-01', 'df -h', 35, 12, 18) },
+];
+const fmtClock = ms => clock(Math.round(ms / 1000));
+const durS = c => Math.max(0, Math.round(((c.endMs || now * 1000) - c.startMs) / 1000));
+const pk = c => c.packets == null ? 'packets n/a' : `${c.packets.toLocaleString()} packets`;
+const clip = (t, n) => t.length > n ? t.slice(0, n) + '...' : t;
+const esc = t => String(t).replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]));
+const CAP = 5;
+
+// 1. group by shot; an empty shot is its own group (never merged); order = first appearance
+const groups = [], byShot = new Map();
+cmds.forEach((c, i) => {
+  if (!c.shot) { groups.push({ key: 'solo-' + i, members: [c] }); return; }
+  if (!byShot.has(c.shot)) { const g = { key: c.shot, members: [] }; byShot.set(c.shot, g); groups.push(g); }
+  byShot.get(c.shot).members.push(c);
+});
+
+// 2. one marker per group
+const from = (now - WIN) * 1000, to = now * 1000, winMs = to - from;
+function build(g) {
+  const ms = g.members, running = ms.filter(c => !c.endMs), done = ms.filter(c => c.endMs);
+  const start = Math.min(...ms.map(c => c.startMs)), end = running.length ? to : Math.max(...ms.map(c => c.endMs));
+  const a = Math.max(start, from), b = Math.min(end, to);
+  const left = (a - from) / winMs * 100, width = Math.min(Math.max(0.8, (b - a) / winMs * 100), 100 - left);
+  const pos = t => Math.min(100, Math.max(0, (t - a) / Math.max(1, b - a) * 100));
+  const ticks = done.length > 1 || running.length ? done.map(c => pos(c.endMs)) : [];
+  const lastDone = done.length ? Math.max(...done.map(c => c.endMs)) : null;
+  const runFrom = running.length ? (lastDone == null ? 0 : pos(lastDone)) : null;
+  const same = ms.every(c => c.command === ms[0].command);
+  const order = [...ms].sort((x, y) => (!y.endMs - !x.endMs) || ((y.endMs || 0) - (x.endMs || 0))); // running first, then latest end first
+  const head = [], rows = [];
+  if (ms.length === 1) {
+    const c = ms[0];
+    head.push(clip(c.command, 60), `${c.machine} · ${durS(c)} s${c.endMs ? '' : ' (running)'}`, pk(c));
+  } else {
+    head.push(same ? clip(ms[0].command, 60) : `${ms.length} machines, ${new Set(ms.map(c => c.command)).size} commands`);
+    head.push(`${ms.length} machines · ${fmtClock(start)} to ${running.length ? 'now' : fmtClock(end)} · ${running.length ? running.length + ' running' : 'all finished'}`);
+    order.forEach(c => rows.push(`${c.machine}${same ? '' : ' · ' + clip(c.command, 30)} · ${c.endMs ? 'ended ' + fmtClock(c.endMs) : 'running'} · ${durS(c)} s · ${c.endMs ? 'finished' : 'running'} · ${pk(c)}`));
+  }
+  return { key: g.key, a, b, left, width, ticks, runFrom, head, rows };
+}
+const markers = groups.map(build);
+
+// 3. lanes (variant A): greedy first-fit by start; a bar goes in the first lane whose last bar ended before it starts
+if (VARIANT === 'lanes') {
+  const laneEnd = [];
+  [...markers].sort((x, y) => x.a - y.a).forEach(m => {
+    let l = laneEnd.findIndex(e => e <= m.a);
+    if (l < 0) { l = laneEnd.length; laneEnd.push(0); }
+    laneEnd[l] = m.b; m.lane = l;
+  });
+  document.getElementById('ovl').style.setProperty('--lanes', laneEnd.length);
+} else {
+  // variant B: remember which bars start inside an earlier bar (for the thin separator)
+  markers.forEach((m, i) => { m.late = markers.slice(0, i).some(p => p.a <= m.a && p.b > m.a); });
+}
+
+// 4. tooltip DOM: head lines, then (grouped only) the machine list + "+N more"
+const tipEl = document.getElementById('tip');
+function tipHtml(m, open) {
+  let h = `<b>${esc(m.head[0])}</b>` + m.head.slice(1).map(l => `<span>${esc(l)}</span>`).join('');
+  if (m.rows.length) {
+    const many = m.rows.length > CAP, isOpen = open && many;
+    h += `<div class="tip__list${isOpen ? ' is-open' : ''}" role="list" tabindex="${isOpen ? 0 : -1}" aria-label="Machines in this shot">` +
+      m.rows.map((r, i) => `<span role="listitem"${i >= CAP && !isOpen ? ' hidden' : ''}>${esc(r)}</span>`).join('') + '</div>';
+    if (many && !isOpen) h += `<button type="button" class="tip__more">+${m.rows.length - CAP} more</button>`;
+    if (isOpen) h += '<span class="tip__hint">Scroll for all machines. Esc closes.</span>';
+  }
+  return h;
+}
+let cur = null, hideT = 0, pinnedBtn = null;
+const cancelHide = () => clearTimeout(hideT);
+const scheduleHide = () => { cancelHide(); hideT = setTimeout(closeTip, 220); };
+function closeTip() { tipEl.hidden = true; cur = null; }
+function place(btn) {
+  const r = btn.getBoundingClientRect();
+  tipEl.style.left = Math.max(8, Math.min(r.left + r.width / 2 - tipEl.offsetWidth / 2, innerWidth - tipEl.offsetWidth - 8)) + 'px';
+  tipEl.style.top = Math.max(8, r.top - tipEl.offsetHeight - 10) + 'px';
+}
+function openTip(m, btn, open) {
+  cancelHide(); cur = { m, btn };
+  tipEl.innerHTML = tipHtml(m, open); tipEl.hidden = false; place(btn);
+  const more = tipEl.querySelector('.tip__more');
+  if (more) { const ex = () => { openTip(m, btn, true); const l = tipEl.querySelector('.tip__list'); if (l) l.focus({ preventScroll: true }); }; more.addEventListener('mouseenter', ex); more.addEventListener('click', ex); }
+}
+tipEl.addEventListener('mouseenter', cancelHide);
+tipEl.addEventListener('mouseleave', scheduleHide);
+tipEl.addEventListener('focusin', cancelHide);
+tipEl.addEventListener('focusout', e => { if (!tipEl.contains(e.relatedTarget) && e.relatedTarget !== (cur && cur.btn)) scheduleHide(); });
+tipEl.addEventListener('keydown', e => { if (e.key === 'Escape') { const b = cur && cur.btn; closeTip(); if (b) b.focus(); } });
+
+// 5. render bars (same .ovl__mark button as the product; ticks + run tail are new children)
+const ovl = document.getElementById('ovl');
+markers.forEach(m => {
+  const btn = document.createElement('button');
+  btn.type = 'button'; btn.className = 'ovl__mark' + (m.late ? ' is-late' : '');
+  btn.style.left = m.left.toFixed(2) + '%'; btn.style.width = m.width.toFixed(2) + '%';
+  if (m.lane != null) btn.style.setProperty('--lane', m.lane);
+  btn.setAttribute('aria-label', m.head.join(', ') + (m.rows.length ? ', ' + m.rows.length + ' machines' : ''));
+  if (m.rows.length) btn.setAttribute('aria-describedby', 'tip');
+  if (m.runFrom != null) btn.insertAdjacentHTML('beforeend', `<span class="ovl__run" style="left:${m.runFrom.toFixed(2)}%"></span>`);
+  m.ticks.forEach(t => btn.insertAdjacentHTML('beforeend', `<span class="ovl__tick" style="left:${t.toFixed(2)}%"></span>`));
+  const show = () => { if (!cur || cur.m !== m) openTip(m, btn, false); else cancelHide(); };
+  btn.addEventListener('mouseenter', show); btn.addEventListener('focus', show);
+  btn.addEventListener('mouseleave', scheduleHide);
+  btn.addEventListener('blur', e => { if (!tipEl.contains(e.relatedTarget)) scheduleHide(); });
+  btn.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeTip();
+    if ((e.key === 'Enter' || e.key === 'ArrowDown') && m.rows.length) {   // move focus into the tooltip
+      e.preventDefault(); openTip(m, btn, true); const l = tipEl.querySelector('.tip__list'); (l && l.tabIndex === 0 ? l : tipEl).focus();
+    }
+  });
+  ovl.appendChild(btn);
+});
+
+// static tooltip variants (not interactive)
+const demo = document.getElementById('tipdemo');
+[['Collapsed: first 5 machines + "+4 more" (shot s-7f3a, 9 machines, 1 running)', 's-7f3a', false],
+ ['Expanded: scrollable list of all machines (same shot)', 's-7f3a', true],
+ ['Different command per machine, all finished (shot s-7f3d)', 's-7f3d', false],
+ ['Single machine: unchanged from today', 's-7f3c', false]].forEach(([cap, key, open]) => {
+  const m = markers.find(x => x.key === key);
+  demo.insertAdjacentHTML('beforeend', `<figure><figcaption>${cap}</figcaption><div class="tip tip--shot">${tipHtml(m, open)}</div></figure>`);
+});
+</script>
+</body>
+</html>

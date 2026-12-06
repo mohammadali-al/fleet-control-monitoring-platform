@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Monitor overlay grouped by shot sample - Fleet</title>
+  <title>Monitor overlay grouped by shot - on-top variant - Fleet</title>
   <link rel="stylesheet" href="../../../web/assets/css/fonts.css">
   <link rel="stylesheet" href="../../../web/assets/css/tokens.css">
   <link rel="stylesheet" href="../../../web/assets/css/base.css">
@@ -19,8 +19,19 @@
       background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--series-2) 38%, transparent) 0 4px, transparent 4px 8px); }
     .ovl__tick { position: absolute; top: 18%; bottom: 18%; width: 2px; margin-left: -1px; pointer-events: none;
       background: color-mix(in srgb, var(--series-2) 60%, transparent); }
-    .tip--shot { max-width: 36rem; }
-    .tip--shot i { display: block; font-style: normal; font-weight: 500; opacity: .75; }
+    .tip--shot { max-width: 38rem; pointer-events: auto; }          /* hoverable: the pointer may travel into it */
+    .tip--shot::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 16px; } /* hover bridge across the gap to the bar */
+    .tip--shot span { display: block; }
+    .tip__list { margin-top: var(--sp-1); }
+    .tip__list.is-open { max-height: 11rem; overflow-y: auto; padding-right: var(--sp-2); outline-offset: 2px; } /* ALL machines reachable by scroll */
+    .tip__list:focus-visible { outline: 2px solid var(--accent); }
+    .tip__more { all: unset; display: block; margin-top: var(--sp-1); cursor: pointer; text-decoration: underline; font-weight: 700; }
+    .tip__more:focus-visible { outline: 2px solid var(--accent); }
+    .tip__hint { display: block; opacity: .65; font-weight: 500; margin-top: var(--sp-1); }
+    /* Variant B: single row, later bar on top (today's DOM order). Translucent fill so the overlap stays visible; hovered/focused bar is raised. */
+    .ovl__mark { background: color-mix(in srgb, var(--series-2) 16%, transparent); }
+    .ovl__mark:hover, .ovl__mark:focus-visible { z-index: 2; }
+    .ovl__mark.is-late { box-shadow: -2px 0 0 0 var(--surface); }  /* thin gap where a later bar starts over an earlier one */
     /* ===== end proposed ===== */
     /* sample-only (not proposed for the product): the real chart is a canvas; this svg stands in for it. */
     .sample-plot { position: absolute; left: 0; width: 100%; top: var(--live-controls-h); height: calc(100% - var(--live-controls-h)); }
@@ -76,7 +87,7 @@
           <div class="card stat col-3 col-3--md-6"><div class="stat__label">Probe types</div><div class="stat__value">4</div><div class="stat__note">HTTP(S), TCP, ICMP, DNS</div></div>
         </section>
 
-        <div class="sample-state">Hover (or focus) a bar in the Commands row. One bar per shot; ticks = where each machine finished; hatched tail = still running</div>
+        <div class="sample-state">Hover or focus a bar. Move the pointer INTO the tooltip (it stays open); "+N more" expands a scrollable list of all machines. Enter on a focused bar moves focus into the tooltip; Esc closes. Overlapping shots: later bar on top, translucent</div>
         <figure class="chart-ph" aria-labelledby="cap">
           <figcaption class="mchart-head">
             <div class="mchart-head__cap">
@@ -100,7 +111,7 @@
     </div>
   </div>
 </main>
-<div class="tip tip--shot" id="tip" role="tooltip" hidden></div>
+<div class="tip tip--shot" id="tip" role="tooltip" tabindex="-1" hidden></div>
 <script>
 // Synthetic legend + lines only (stand-ins for the real legend component and the Chart.js canvas).
 const agents = ['mon-edge-1', 'mon-edge-2', 'mon-core-1'];
@@ -144,36 +155,34 @@ function draw() {
 draw();
 
 /* ---- Grouped overlay (what MonitorPage.jsx will build in Phase 2). Synthetic commands[]; times = seconds before now. ---- */
+const VARIANT = 'ontop';
 const M = (machine, command, s, e, packets) => ({ machine, command, startMs: (now - s) * 1000, endMs: e == null ? 0 : (now - e) * 1000, packets });
+const LS = 'ls -la /var/log';
 const cmds = [
-  // shot s-7f3c: single machine, looks as before (no ticks, no running tail)
   { shot: 's-7f3c', ...M('wrk-01', 'curl -sS https://status.example.test/health', 268, 259, 86) },
-  // shot s-7f3b: same command on 2 machines, both finished
-  { shot: 's-7f3b', ...M('wrk-02', 'ping -c 20 10.0.4.1', 262, 244, 412) },
-  { shot: 's-7f3b', ...M('wrk-03', 'ping -c 20 10.0.4.1', 261, 236, 398) },
-  // legacy / shell: empty shot -> its own bar per session, never merged
-  { shot: '', session: 'sess-legacy-1', ...M('wrk-03', 'sh -c "tcpdump -c 50"', 222, 208, 50) },
-  // shot s-7f3d: DIFFERENT command per machine, all finished
-  { shot: 's-7f3d', ...M('wrk-04', 'iperf3 -c 10.0.4.9 -t 30', 196, 164, 7420) },
-  { shot: 's-7f3d', ...M('wrk-05', 'iperf3 -c 10.0.4.9 -t 60 -P 4', 195, 133, 9815) },
-  { shot: 's-7f3d', ...M('wrk-06', 'iperf3 -c 10.0.4.9 -t 45 -R', 195, 150, 6102) },
-  // shot s-7f3a: ls across 6 machines, mixed end times, wrk-06 still running, wrk-05 packets unknown (T-0106)
-  { shot: 's-7f3a', ...M('wrk-01', 'ls -la /var/log', 120, 108, 1204) },
-  { shot: 's-7f3a', ...M('wrk-02', 'ls -la /var/log', 120, 97, 1187) },
-  { shot: 's-7f3a', ...M('wrk-03', 'ls -la /var/log', 119, 82, 2210) },
-  { shot: 's-7f3a', ...M('wrk-04', 'ls -la /var/log', 119, 66, 1963) },
-  { shot: 's-7f3a', ...M('wrk-05', 'ls -la /var/log', 118, 51, null) },
-  { shot: 's-7f3a', ...M('wrk-06', 'ls -la /var/log', 118, null, 3340) },
+  { shot: '', session: 'sess-legacy-1', ...M('wrk-03', 'sh -c "tcpdump -c 50"', 238, 224, 50) },
+  { shot: 's-7f3d', ...M('wrk-04', 'iperf3 -c 10.0.4.9 -t 30', 210, 178, 7420) },
+  { shot: 's-7f3d', ...M('wrk-05', 'iperf3 -c 10.0.4.9 -t 60 -P 4', 209, 147, 9815) },
+  { shot: 's-7f3d', ...M('wrk-06', 'iperf3 -c 10.0.4.9 -t 45 -R', 209, 164, 6102) },
+  // shot s-7f3a: ls on 9 machines, mixed end times, wrk-06 still running, wrk-05 packets unknown (T-0106). STILL RUNNING until now.
+  ...[[1,108,1204],[2,97,1187],[3,82,2210],[4,66,1963],[5,51,null],[6,null,3340],[7,74,1530],[8,112,980],[9,59,2044]]
+    .map(([n,e,p]) => ({ shot: 's-7f3a', ...M('wrk-0' + n, LS, 128 - (n % 3), e, p) })),
+  // shot s-7f3b: launched while s-7f3a is still running -> OVERLAPS it in time (starts 90 s ago, ends 40 s ago)
+  { shot: 's-7f3b', ...M('wrk-02', 'ping -c 20 10.0.4.1', 90, 66, 412) },
+  { shot: 's-7f3b', ...M('wrk-03', 'ping -c 20 10.0.4.1', 89, 52, 398) },
+  { shot: 's-7f3b', ...M('wrk-07', 'ping -c 20 10.0.4.1', 89, 40, 405) },
+  // shot s-7f3e: starts after s-7f3b ended, but still overlaps s-7f3a (35 s ago to 12 s ago)
+  { shot: 's-7f3e', ...M('wrk-01', 'df -h', 35, 12, 18) },
 ];
 const fmtClock = ms => clock(Math.round(ms / 1000));
-const durS = (c) => Math.max(0, Math.round(((c.endMs || now * 1000) - c.startMs) / 1000));
+const durS = c => Math.max(0, Math.round(((c.endMs || now * 1000) - c.startMs) / 1000));
 const pk = c => c.packets == null ? 'packets n/a' : `${c.packets.toLocaleString()} packets`;
 const clip = (t, n) => t.length > n ? t.slice(0, n) + '...' : t;
+const esc = t => String(t).replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]));
 const CAP = 5;
 
 // 1. group by shot; an empty shot is its own group (never merged); order = first appearance
-const groups = [];
-const byShot = new Map();
+const groups = [], byShot = new Map();
 cmds.forEach((c, i) => {
   if (!c.shot) { groups.push({ key: 'solo-' + i, members: [c] }); return; }
   if (!byShot.has(c.shot)) { const g = { key: c.shot, members: [] }; byShot.set(c.shot, g); groups.push(g); }
@@ -187,57 +196,105 @@ function build(g) {
   const start = Math.min(...ms.map(c => c.startMs)), end = running.length ? to : Math.max(...ms.map(c => c.endMs));
   const a = Math.max(start, from), b = Math.min(end, to);
   const left = (a - from) / winMs * 100, width = Math.min(Math.max(0.8, (b - a) / winMs * 100), 100 - left);
-  const pos = t => Math.min(100, Math.max(0, (t - a) / Math.max(1, b - a) * 100)); // % of the BAR
-  const ticks = done.length > 1 || running.length ? done.map(c => pos(c.endMs)) : []; // 1-machine shot: no ticks
+  const pos = t => Math.min(100, Math.max(0, (t - a) / Math.max(1, b - a) * 100));
+  const ticks = done.length > 1 || running.length ? done.map(c => pos(c.endMs)) : [];
   const lastDone = done.length ? Math.max(...done.map(c => c.endMs)) : null;
   const runFrom = running.length ? (lastDone == null ? 0 : pos(lastDone)) : null;
   const same = ms.every(c => c.command === ms[0].command);
   const order = [...ms].sort((x, y) => (!y.endMs - !x.endMs) || ((y.endMs || 0) - (x.endMs || 0))); // running first, then latest end first
-  const lines = [];
+  const head = [], rows = [];
   if (ms.length === 1) {
     const c = ms[0];
-    lines.push(clip(c.command, 60), `${c.machine} \u00b7 ${durS(c)} s${c.endMs ? '' : ' (running)'}`, pk(c));
+    head.push(clip(c.command, 60), `${c.machine} · ${durS(c)} s${c.endMs ? '' : ' (running)'}`, pk(c));
   } else {
-    lines.push(same ? clip(ms[0].command, 60) : `${ms.length} machines, ${new Set(ms.map(c => c.command)).size} commands`);
-    lines.push(`${ms.length} machines \u00b7 ${fmtClock(start)} to ${running.length ? 'now' : fmtClock(end)} \u00b7 ${running.length ? running.length + ' running' : 'all finished'}`);
-    order.slice(0, CAP).forEach(c => {
-      lines.push(`${c.machine}${same ? '' : ' \u00b7 ' + clip(c.command, 30)} \u00b7 ${c.endMs ? 'ended ' + fmtClock(c.endMs) : 'running'} \u00b7 ${durS(c)} s \u00b7 ${c.endMs ? 'finished' : 'running'} \u00b7 ${pk(c)}`);
-    });
-    if (ms.length > CAP) lines.push(`+${ms.length - CAP} more`);
+    head.push(same ? clip(ms[0].command, 60) : `${ms.length} machines, ${new Set(ms.map(c => c.command)).size} commands`);
+    head.push(`${ms.length} machines · ${fmtClock(start)} to ${running.length ? 'now' : fmtClock(end)} · ${running.length ? running.length + ' running' : 'all finished'}`);
+    order.forEach(c => rows.push(`${c.machine}${same ? '' : ' · ' + clip(c.command, 30)} · ${c.endMs ? 'ended ' + fmtClock(c.endMs) : 'running'} · ${durS(c)} s · ${c.endMs ? 'finished' : 'running'} · ${pk(c)}`));
   }
-  return { key: g.key, left, width, ticks, runFrom, lines };
+  return { key: g.key, a, b, left, width, ticks, runFrom, head, rows };
 }
 const markers = groups.map(build);
 
-// 3. render (same .ovl__mark button as the product; ticks + run tail are new children)
+// 3. lanes (variant A): greedy first-fit by start; a bar goes in the first lane whose last bar ended before it starts
+if (VARIANT === 'lanes') {
+  const laneEnd = [];
+  [...markers].sort((x, y) => x.a - y.a).forEach(m => {
+    let l = laneEnd.findIndex(e => e <= m.a);
+    if (l < 0) { l = laneEnd.length; laneEnd.push(0); }
+    laneEnd[l] = m.b; m.lane = l;
+  });
+  document.getElementById('ovl').style.setProperty('--lanes', laneEnd.length);
+} else {
+  // variant B: remember which bars start inside an earlier bar (for the thin separator)
+  markers.forEach((m, i) => { m.late = markers.slice(0, i).some(p => p.a <= m.a && p.b > m.a); });
+}
+
+// 4. tooltip DOM: head lines, then (grouped only) the machine list + "+N more"
 const tipEl = document.getElementById('tip');
-const tipHtml = lines => lines.map((l, i) => i === 0 ? `<b>${l}</b>` : `<span>${l}<br></span>`).join('');
+function tipHtml(m, open) {
+  let h = `<b>${esc(m.head[0])}</b>` + m.head.slice(1).map(l => `<span>${esc(l)}</span>`).join('');
+  if (m.rows.length) {
+    const many = m.rows.length > CAP, isOpen = open && many;
+    h += `<div class="tip__list${isOpen ? ' is-open' : ''}" role="list" tabindex="${isOpen ? 0 : -1}" aria-label="Machines in this shot">` +
+      m.rows.map((r, i) => `<span role="listitem"${i >= CAP && !isOpen ? ' hidden' : ''}>${esc(r)}</span>`).join('') + '</div>';
+    if (many && !isOpen) h += `<button type="button" class="tip__more">+${m.rows.length - CAP} more</button>`;
+    if (isOpen) h += '<span class="tip__hint">Scroll for all machines. Esc closes.</span>';
+  }
+  return h;
+}
+let cur = null, hideT = 0, pinnedBtn = null;
+const cancelHide = () => clearTimeout(hideT);
+const scheduleHide = () => { cancelHide(); hideT = setTimeout(closeTip, 220); };
+function closeTip() { tipEl.hidden = true; cur = null; }
+function place(btn) {
+  const r = btn.getBoundingClientRect();
+  tipEl.style.left = Math.max(8, Math.min(r.left + r.width / 2 - tipEl.offsetWidth / 2, innerWidth - tipEl.offsetWidth - 8)) + 'px';
+  tipEl.style.top = Math.max(8, r.top - tipEl.offsetHeight - 10) + 'px';
+}
+function openTip(m, btn, open) {
+  cancelHide(); cur = { m, btn };
+  tipEl.innerHTML = tipHtml(m, open); tipEl.hidden = false; place(btn);
+  const more = tipEl.querySelector('.tip__more');
+  if (more) { const ex = () => { openTip(m, btn, true); const l = tipEl.querySelector('.tip__list'); if (l) l.focus({ preventScroll: true }); }; more.addEventListener('mouseenter', ex); more.addEventListener('click', ex); }
+}
+tipEl.addEventListener('mouseenter', cancelHide);
+tipEl.addEventListener('mouseleave', scheduleHide);
+tipEl.addEventListener('focusin', cancelHide);
+tipEl.addEventListener('focusout', e => { if (!tipEl.contains(e.relatedTarget) && e.relatedTarget !== (cur && cur.btn)) scheduleHide(); });
+tipEl.addEventListener('keydown', e => { if (e.key === 'Escape') { const b = cur && cur.btn; closeTip(); if (b) b.focus(); } });
+
+// 5. render bars (same .ovl__mark button as the product; ticks + run tail are new children)
 const ovl = document.getElementById('ovl');
 markers.forEach(m => {
   const btn = document.createElement('button');
-  btn.type = 'button'; btn.className = 'ovl__mark';
+  btn.type = 'button'; btn.className = 'ovl__mark' + (m.late ? ' is-late' : '');
   btn.style.left = m.left.toFixed(2) + '%'; btn.style.width = m.width.toFixed(2) + '%';
-  btn.setAttribute('aria-label', m.lines.join(', '));
+  if (m.lane != null) btn.style.setProperty('--lane', m.lane);
+  btn.setAttribute('aria-label', m.head.join(', ') + (m.rows.length ? ', ' + m.rows.length + ' machines' : ''));
+  if (m.rows.length) btn.setAttribute('aria-describedby', 'tip');
   if (m.runFrom != null) btn.insertAdjacentHTML('beforeend', `<span class="ovl__run" style="left:${m.runFrom.toFixed(2)}%"></span>`);
   m.ticks.forEach(t => btn.insertAdjacentHTML('beforeend', `<span class="ovl__tick" style="left:${t.toFixed(2)}%"></span>`));
-  const show = e => {
-    const r = btn.getBoundingClientRect(), x = e.clientX > 0 ? e.clientX : r.left + r.width / 2;
-    tipEl.innerHTML = tipHtml(m.lines); tipEl.hidden = false;
-    tipEl.style.left = Math.max(8, Math.min(x - tipEl.offsetWidth / 2, innerWidth - tipEl.offsetWidth - 8)) + 'px';
-    tipEl.style.top = Math.max(8, r.top - tipEl.offsetHeight - 10) + 'px';
-  };
-  btn.addEventListener('mouseenter', show); btn.addEventListener('mousemove', show); btn.addEventListener('focus', show);
-  ['mouseleave', 'blur'].forEach(ev => btn.addEventListener(ev, () => tipEl.hidden = true));
+  const show = () => { if (!cur || cur.m !== m) openTip(m, btn, false); else cancelHide(); };
+  btn.addEventListener('mouseenter', show); btn.addEventListener('focus', show);
+  btn.addEventListener('mouseleave', scheduleHide);
+  btn.addEventListener('blur', e => { if (!tipEl.contains(e.relatedTarget)) scheduleHide(); });
+  btn.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeTip();
+    if ((e.key === 'Enter' || e.key === 'ArrowDown') && m.rows.length) {   // move focus into the tooltip
+      e.preventDefault(); openTip(m, btn, true); const l = tipEl.querySelector('.tip__list'); (l && l.tabIndex === 0 ? l : tipEl).focus();
+    }
+  });
   ovl.appendChild(btn);
 });
 
-// static tooltip variants
+// static tooltip variants (not interactive)
 const demo = document.getElementById('tipdemo');
-[['Same command on every machine, 6 machines, one running (shot s-7f3a)', 's-7f3a'],
- ['Different command per machine, all finished (shot s-7f3d)', 's-7f3d'],
- ['Single machine: unchanged from today', 's-7f3c']].forEach(([cap, key]) => {
+[['Collapsed: first 5 machines + "+4 more" (shot s-7f3a, 9 machines, 1 running)', 's-7f3a', false],
+ ['Expanded: scrollable list of all machines (same shot)', 's-7f3a', true],
+ ['Different command per machine, all finished (shot s-7f3d)', 's-7f3d', false],
+ ['Single machine: unchanged from today', 's-7f3c', false]].forEach(([cap, key, open]) => {
   const m = markers.find(x => x.key === key);
-  demo.insertAdjacentHTML('beforeend', `<figure><figcaption>${cap}</figcaption><div class="tip tip--shot">${tipHtml(m.lines)}</div></figure>`);
+  demo.insertAdjacentHTML('beforeend', `<figure><figcaption>${cap}</figcaption><div class="tip tip--shot">${tipHtml(m, open)}</div></figure>`);
 });
 </script>
 </body>

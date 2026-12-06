@@ -10,3 +10,14 @@ against `MonitorPage.jsx:596-650` and `.ovl__mark` CSS; they match. Phase 2 not 
 STOP for sample approval.
 
 <!-- wf: commits=1accb6a left=- tests=none blocked=no -->
+
+## Phase 1, revision 2 (claude)
+Coordinator revisions. Replaced the single sample with two: `workflow/design/samples/T-0116-overlap-lanes.html` and
+`workflow/design/samples/T-0116-overlap-ontop.html` (old `T-0116-overlay-group-by-shot.html` removed; it was my own file from
+this task). Both now have an overlap scenario (shot s-7f3b starts and ends inside still-running s-7f3a) and a reachable
+tooltip: hoverable with hide delay and hover bridge, `+N more` expands a scrollable list of all machines, Enter/ArrowDown moves
+focus in, Esc closes. Rendered both in headless Chrome and checked the screenshots; the hover interaction itself was not
+driven by a browser harness (none available), only syntax-checked. `review-1.md` updated with both variants, the tooltip
+behaviour and a recommendation (lanes). Still Phase 1: no `web/src`, CSS or bundle edits. STOP for approval.
+
+<!-- wf: commits=REV2 left=- tests=none blocked=no -->
