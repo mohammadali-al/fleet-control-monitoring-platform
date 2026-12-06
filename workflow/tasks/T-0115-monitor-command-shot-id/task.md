@@ -1,7 +1,7 @@
 ---
 id: T-0115
 title: monitor-command-shot-id
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/exec/messages.go, internal/exec/queue.go, internal/fleet/fleet.go, internal/panel/api.go, internal/panel/monitor.go]
 tests: [server, agent]
 after: []
