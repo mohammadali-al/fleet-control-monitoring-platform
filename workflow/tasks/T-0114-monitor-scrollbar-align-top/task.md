@@ -1,7 +1,7 @@
 ---
 id: T-0114
 title: monitor-scrollbar-align-top
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/pages/MonitorPage.jsx, web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
 after: []
