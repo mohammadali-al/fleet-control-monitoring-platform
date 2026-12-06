@@ -555,6 +555,7 @@ func (s *Syncer) syncFrom(ctx context.Context, remote []capture.SegmentEntry, se
 			s.log.Warn("evidence: session metadata rejected", "machine", s.cfg.Machine, "session", m.SessionID, "err", err)
 			return res, err
 		}
+		s.cfg.Archive.changed(s.cfg.Machine, m.SessionID)
 	}
 	// Run even after interrupted segment transfer: metadata is durable, but a
 	// partial archive must never be reported as a verified session.
@@ -567,6 +568,7 @@ func (s *Syncer) syncFrom(ctx context.Context, remote []capture.SegmentEntry, se
 				}
 				s.log.Warn("evidence: session reconciliation", "machine", s.cfg.Machine, "session", m.SessionID, "status", status, "err", err)
 			}
+			s.cfg.Archive.changed(s.cfg.Machine, m.SessionID)
 		}
 	}()
 	need, err := s.cfg.Archive.Need(s.cfg.Machine, remote)

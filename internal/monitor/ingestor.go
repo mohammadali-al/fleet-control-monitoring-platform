@@ -3,9 +3,13 @@ package monitor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"strconv"
 	"sync"
 	"time"
 
@@ -34,8 +38,9 @@ type Ingestor struct {
 	sink    Sink
 	resolve HistoryResolver
 
-	mu   sync.Mutex
-	seen map[string]seqState // agent id -> last persisted batch
+	mu     sync.Mutex
+	seen   map[string]seqState // agent id -> last persisted batch
+	writes [64]sync.Mutex
 }
 
 // NewIngestor returns an Ingestor. resolve may be nil.
@@ -103,6 +108,11 @@ func (i *Ingestor) Process(ctx context.Context, agentID string, env channel.Enve
 		return nak(fmt.Errorf("monitor: bad mon-data results: %w", err))
 	}
 
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(agentID))
+	write := &i.writes[h.Sum32()%uint32(len(i.writes))]
+	write.Lock()
+	defer write.Unlock()
 	if wb.Seq != 0 && i.alreadyPersisted(agentID, wb.Session, wb.Seq) {
 		ack.OK, ack.Duplicate = true, true
 		return ack, nil
@@ -119,6 +129,7 @@ func (i *Ingestor) Process(ctx context.Context, agentID string, env channel.Enve
 		samples = append(samples, s)
 	}
 	if len(samples) > 0 {
+		ctx = context.WithValue(ctx, batchIdentityKey{}, batchIdentity{wb.Session, wb.Seq})
 		if err := i.sink.Write(ctx, samples); err != nil {
 			return nak(fmt.Errorf("monitor: write samples: %w", err))
 		}
@@ -169,10 +180,19 @@ const (
 )
 
 type sampleKey struct {
-	agent  string
-	target string
-	typ    probe.Type
-	ts     int64
+	agent    string
+	target   string
+	typ      probe.Type
+	ts       int64
+	delivery batchIdentity
+	index    int
+}
+
+type batchIdentityKey struct{}
+
+type batchIdentity struct {
+	session string
+	seq     uint64
 }
 
 type idemEntry struct {
@@ -182,9 +202,9 @@ type idemEntry struct {
 
 // idemSink makes a Sink idempotent on (agent, target, type, capture timestamp):
 // a sample already written is skipped, so re-sent batches add no duplicate
-// points even when only part of a multi-sink write succeeded earlier. Samples
-// without a capture timestamp are never skipped. Keys are recorded only after
-// the underlying write succeeded.
+// points even when only part of a multi-sink write succeeded earlier. A
+// sequenced batch also identifies points lacking a capture timestamp. Keys
+// are recorded only after the underlying write succeeded.
 type idemSink struct {
 	inner Sink
 	now   func() time.Time
@@ -218,41 +238,43 @@ func idempotent(s Sink) Sink {
 	}
 }
 
-func keyOf(s Sample) (sampleKey, bool) {
+func keyOf(s Sample, delivery batchIdentity, index int) (sampleKey, bool) {
 	if s.Result.Time.IsZero() {
-		return sampleKey{}, false
+		return sampleKey{agent: s.Agent, delivery: delivery, index: index}, delivery.seq != 0
 	}
 	return sampleKey{agent: s.Agent, target: s.Result.TargetID, typ: s.Result.Type, ts: s.Result.Time.UnixNano()}, true
 }
 
+// PointIdentity uses the same capture identity as ingest deduplication.
+// With no capture timestamp the accepting owner assigns a unique identity.
+func PointIdentity(s Sample, at time.Time, epoch string, cursor uint64) string {
+	k, ok := keyOf(s, batchIdentity{}, 0)
+	if !ok {
+		return epoch + "-" + strconv.FormatUint(cursor, 10)
+	}
+	b, _ := json.Marshal([]any{k.agent, k.target, k.typ, at.UnixNano()})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
 // Write implements Sink.
 func (d *idemSink) Write(ctx context.Context, samples []Sample) error {
-	fresh := samples
+	delivery, _ := ctx.Value(batchIdentityKey{}).(batchIdentity)
+	keys := make(map[sampleKey]struct{}, len(samples))
+	fresh := make([]Sample, 0, len(samples))
 	d.mu.Lock()
-	var skip bool
-	for _, s := range samples {
-		if k, ok := keyOf(s); ok {
+	d.evictLocked(d.now())
+	for index, s := range samples {
+		if k, ok := keyOf(s, delivery, index); ok {
 			if _, dup := d.seen[k]; dup {
-				skip = true
-				break
+				continue
 			}
-		}
-	}
-	if skip {
-		fresh = make([]Sample, 0, len(samples))
-		batch := map[sampleKey]struct{}{}
-		for _, s := range samples {
-			if k, ok := keyOf(s); ok {
-				if _, dup := d.seen[k]; dup {
-					continue
-				}
-				if _, dup := batch[k]; dup {
-					continue
-				}
-				batch[k] = struct{}{}
+			if _, dup := keys[k]; dup {
+				continue
 			}
-			fresh = append(fresh, s)
+			keys[k] = struct{}{}
 		}
+		fresh = append(fresh, s)
 	}
 	d.mu.Unlock()
 	if len(fresh) == 0 {
@@ -263,13 +285,9 @@ func (d *idemSink) Write(ctx context.Context, samples []Sample) error {
 	}
 	now := d.now()
 	d.mu.Lock()
-	for _, s := range fresh {
-		if k, ok := keyOf(s); ok {
-			if _, dup := d.seen[k]; !dup {
-				d.seen[k] = struct{}{}
-				d.q = append(d.q, idemEntry{k: k, at: now})
-			}
-		}
+	for k := range keys {
+		d.seen[k] = struct{}{}
+		d.q = append(d.q, idemEntry{k: k, at: now})
 	}
 	d.evictLocked(now)
 	d.mu.Unlock()

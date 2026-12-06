@@ -571,6 +571,7 @@ export function MonitorPage() {
   const livePlotRef = useRef(null);
   const histChartRef = useRef(null);
   const { summary: machinesSummary, machines } = useMachines();
+  const [activeTab, setActiveTab] = useState('live'); // 'live' | 'history' | 'grafana' | 'cfg'
   const {
     paused,
     togglePause,
@@ -583,20 +584,15 @@ export function MonitorPage() {
     config,
     configLoaded,
     configError,
-    loadConfig,
     saveSettings,
     createJob,
     updateJob,
     deleteJob,
-  } = useMonitor();
+  } = useMonitor({ live: activeTab === 'live' });
 
   const [win, setWin] = useState(60);
   const [viewport, setViewport] = useState({ following: true, viewMax: null });
   const [frozen, setFrozen] = useState(null);
-  // useMonitor owns loading: visible 60 s first, one background 10-minute
-  // backfill, then recent-tail resyncs. The live clock is server-anchored.
-
-  const [activeTab, setActiveTab] = useState('live'); // 'live' | 'history' | 'grafana' | 'cfg'
   const tabRefs = useRef({});
   const [status, setStatus] = useState(null);
   const [grafanaDashUid, setGrafanaDashUid] = useState(GRAFANA_DASHBOARDS[0].uid);
@@ -986,7 +982,6 @@ export function MonitorPage() {
       e.preventDefault();
       setActiveTab(next);
       if (next === 'grafana') setGrafanaMounted(true);
-      if (next === 'cfg') loadConfig();
       tabRefs.current[next]?.focus();
     }
   };
@@ -1005,7 +1000,7 @@ export function MonitorPage() {
       timeout_ms: to,
     });
     setSavingDefs(false);
-    // saveSettings reloads config before returning; leaving edit mode seeds the saved values.
+    // Leaving edit mode lets the shared config projection seed the defaults.
     if (r.ok) setEditingDefaults(false);
     setStatus(
       r.ok
@@ -1629,10 +1624,7 @@ export function MonitorPage() {
             aria-selected={String(activeTab === 'cfg')}
             tabIndex={activeTab === 'cfg' ? 0 : -1}
             type="button"
-            onClick={() => {
-              setActiveTab('cfg');
-              loadConfig();
-            }}
+            onClick={() => setActiveTab('cfg')}
             onKeyDown={handleTabKeyDown}
           >
             <svg className="icon icon--sm" aria-hidden="true">

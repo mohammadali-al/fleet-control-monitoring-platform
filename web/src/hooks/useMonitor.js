@@ -1,387 +1,334 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import { useEvents } from '../lib/events';
-import { mergeLiveSeries, mergePoints, mergeTailSnapshot, serverNowFrom } from '../lib/monitorChart';
+import { useLiveState } from '../lib/liveState';
+import { liveAdapters, readLiveSnapshot, requestLive } from '../lib/liveWire';
+import { mergeMonitorArrivals, mergeTailSnapshot, serverNowFrom } from '../lib/monitorChart';
 
-const MAX_RETAIN_MS = 600000; // 10 minutes, matching legacy live.js
-const VISIBLE_WINDOW_SEC = 60; // first paint: the visible window only
-const BACKFILL_WINDOW_SEC = 600; // one-shot background fill of the retention buffer
-const RESYNC_WINDOW_SEC = 70; // steady-state resync: recent tail only (> 30 s fallback gap + margin)
+const RETENTION_MS = 600_000;
+const LEGACY_TAIL_SEC = 70;
+const emptyOverlay = { commands: [], intervals: [] };
 
-function keyOf(p) {
-  return `${p.agent}\u0000${p.target}`;
+Object.assign(liveAdapters, {
+  'monitor.samples': {
+    present(rows) {
+      return Array.from(rows);
+    },
+  },
+  'monitor.config': {
+    present(rows, meta) {
+      return rows.get('config') ?? meta;
+    },
+    legacy: {
+      url: () => '/api/monitor/config',
+      snapshot(data) {
+        return data?.settings && { rows: new Map(), meta: { ...data, legacy: true } };
+      },
+      event: () => null,
+    },
+  },
+  'monitor.overlays': {
+    present(rows) {
+      const commands = [];
+      const bins = [];
+      for (const [key, value] of rows) {
+        if (key.startsWith('cmd:')) commands.push(value);
+        else if (key.startsWith('bin:')) bins.push(value);
+      }
+      bins.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+      return {
+        commands: commands.map((cmd) => ({
+          ...commandView(cmd),
+          interval_packets: bins.map((bin) => bin.sessions?.[cmd.session] ?? null),
+        })).sort((a, b) => a.startMs - b.startMs),
+        intervals: bins.map(intervalView),
+      };
+    },
+  },
+  // One legacy composite fetch serves whichever topics the server omitted.
+  'monitor.legacy': {
+    present: (_, meta) => meta,
+    legacy: {
+      url: () => `/api/monitor/live?window=${LEGACY_TAIL_SEC}`,
+      snapshot(data) {
+        return data?.now && { rows: new Map(), meta: data };
+      },
+      event: () => null,
+    },
+  },
+});
+
+function commandView(c) {
+  return {
+    ...c, shot: c.shot || '', startMs: Date.parse(c.start), endMs: c.end ? Date.parse(c.end) : null,
+    interval_packets: c.interval_packets ?? null,
+  };
 }
 
-/**
- * Live-data and configuration hook for the Monitor page.
- * Feeds live probe series from GET /api/monitor/live + /ws/monitor,
- * and manages global probe settings and monitor jobs via /api/monitor/config.
- */
-export function useMonitor() {
-  const [win, setWin] = useState(60);
-  const [paused, setPaused] = useState(false);
-  const [noBackend, setNoBackend] = useState(false);
+function intervalView(bin) {
+  return {
+    startMs: Date.parse(bin.start), endMs: Date.parse(bin.end),
+    packets: bin.packets ?? 0, packetsKnown: bin.packets_known !== false,
+  };
+}
 
-  const seriesMapRef = useRef({});
-  const [liveSnapshot, setLiveSnapshot] = useState({
-    snapNowMs: 0,
-    windowSec: 60,
-    agents: [],
-    job: null,
-    jobs: [],
-    targets: {},
-    commands: [],
-    intervals: [],
+function legacyOverlay(data) {
+  return {
+    snapNowMs: Date.parse(data.now), windowSec: data.window_sec,
+    commands: (data.commands || []).map(commandView), intervals: (data.intervals || []).map(intervalView),
+  };
+}
+
+function legacyPoints(data) {
+  return (data.series || []).flatMap(({ points, ...series }) => points.map((point) => ({ ...series, ...point })));
+}
+
+function configSummary(config) {
+  const targets = {};
+  const jobs = (config?.jobs || []).map((j) => {
+    const types = new Set();
+    for (const { target } of j.targets || []) {
+      types.add(target.type);
+      targets[target.id] = `${target.type} ${target.address}`;
+    }
+    const label = j.origin || (j.dns_name && `dns://${j.dns_name}`) || j.ip;
+    return {
+      id: j.id, key: j.history_key, label: `${label} · ${j.ip}`, ip: j.ip,
+      origin: j.origin, agents: j.agents || [], probe_types: Array.from(types),
+    };
   });
-  const [liveLoaded, setLiveLoaded] = useState(false);
-  const [liveError, setLiveError] = useState('');
-  const [renderTick, setRenderTick] = useState(0);
+  return { jobs, job: jobs.find((j) => j.id === config?.active_job_id) ?? jobs[0] ?? null, targets,
+    agents: config?.agents || [] };
+}
 
-  const [config, setConfig] = useState(null);
-  const [configLoaded, setConfigLoaded] = useState(false);
-  const [configError, setConfigError] = useState('');
-
-  const mountedRef = useRef(true);
-  const pausedRef = useRef(paused);
-  const winRef = useRef(win);
-  const debounceRef = useRef(0);
-  const dirtyRef = useRef(false);
-  // Server-time reference: the snapshot's own clock plus the client instant it
-  // arrived, so live windows/retention follow server time, not the viewer clock.
-  const serverClockRef = useRef({ serverNowMs: 0, recvClientMs: 0 });
-  // True while the buffer holds no trustworthy history (before the first full
-  // load and after a 503 reset); the next resync then takes the full path.
-  const needFullRef = useRef(true);
-  const serverNow = useCallback(() => serverNowFrom(serverClockRef.current, Date.now()), []);
-
-  pausedRef.current = paused;
-  winRef.current = win;
-
+function useLegacyMonitorSocket(enabled, addPoints) {
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (debounceRef.current) window.clearTimeout(debounceRef.current);
-    };
-  }, []);
-
-  // opts.tail: a recent-tail resync. Series merge by timestamp; the window-
-  // dependent overlay metadata (commands/intervals) is merged, not replaced, so
-  // a 70 s response never shrinks the 10-minute overlay context.
-  const loadLive = useCallback(async (overrideWin, opts) => {
-    const tail = !!(opts && opts.tail);
-    const w = overrideWin ?? winRef.current;
-    const r = await api('GET', `/api/monitor/live?window=${w}`);
-    if (!mountedRef.current) return;
-    setLiveLoaded(true);
-    if (r.status === 503) {
-      setNoBackend(true);
-      setLiveError('');
-      seriesMapRef.current = {};
-      serverClockRef.current = { serverNowMs: 0, recvClientMs: 0 };
-      needFullRef.current = true;
-      setLiveSnapshot({
-        snapNowMs: Date.now(),
-        windowSec: w,
-        agents: [],
-        job: null,
-        jobs: [],
-        targets: {},
-        commands: [],
-        intervals: [],
-      });
-      return;
-    }
-    if (!r.ok) {
-      setLiveError(r.data.error || 'The monitor data is unavailable.');
-      return;
-    }
-    setNoBackend(false);
-    setLiveError('');
-    const d = r.data || {};
-    const nextSeries = {};
-    (d.series || []).forEach((sd) => {
-      nextSeries[keyOf(sd)] = {
-        agent: sd.agent,
-        target: sd.target,
-        history_key: sd.history_key,
-        type: sd.type,
-        points: (sd.points || []).map((p) => ({
-          t: new Date(p.t).getTime(),
-          ms: p.ms,
-          ok: p.ok,
-          status: p.status || 0,
-          error: p.error || '',
-        })),
-      };
-    });
-    const serverNowMs = d.now ? new Date(d.now).getTime() : 0;
-    if (serverNowMs) serverClockRef.current = { serverNowMs, recvClientMs: Date.now() };
-    const snapNowMs = serverNowMs || Date.now();
-    seriesMapRef.current = mergeLiveSeries(seriesMapRef.current, nextSeries, snapNowMs - MAX_RETAIN_MS);
-    const snap = {
-      snapNowMs,
-      windowSec: d.window_sec || w,
-      agents: Array.isArray(d.agents) ? d.agents : [],
-      job: d.job || null,
-      jobs: Array.isArray(d.jobs) ? d.jobs : [],
-      targets: d.targets || {},
-      commands: (Array.isArray(d.commands) ? d.commands : []).map((c) => ({
-        session: c.session,
-        // shot groups sessions launched together (T-0115); '' = legacy/shell, never grouped.
-        shot: c.shot || '',
-        machine: c.machine,
-        command: c.command,
-        user: c.user,
-        mode: c.mode,
-        startMs: new Date(c.start).getTime(),
-        endMs: c.end ? new Date(c.end).getTime() : null,
-        // packets is null when the exact total is unavailable (legacy evidence);
-        // interval_packets elements are null for intervals the whole-second
-        // metadata index cannot answer. Both are carried through unchanged -
-        // never coerced to zero (T-0106).
-        packets: c.packets,
-        interval_packets: Array.isArray(c.interval_packets) ? c.interval_packets : null,
-      })),
-      intervals: (Array.isArray(d.intervals) ? d.intervals : []).map((iv) => ({
-        startMs: new Date(iv.start).getTime(),
-        endMs: new Date(iv.end).getTime(),
-        // packets is the sum over the sessions whose bin is known; packetsKnown
-        // is false when a contributing bin was unknown, so the total is not
-        // presented as exact.
-        packets: iv.packets ?? 0,
-        packetsKnown: iv.packets_known !== false,
-      })),
-    };
-    if (tail) setLiveSnapshot((prev) => mergeTailSnapshot(prev, snap, MAX_RETAIN_MS));
-    else {
-      needFullRef.current = false;
-      setLiveSnapshot(snap);
-    }
-    dirtyRef.current = true;
-  }, []);
-
-  // Full path (open, job change, 503 recovery): paint the visible 60 s first,
-  // then backfill the rest of the retention once, in the background.
-  const loadFull = useCallback(async () => {
-    await loadLive(VISIBLE_WINDOW_SEC);
-    if (!mountedRef.current || needFullRef.current) return; // 503 / error: nothing to backfill yet
-    await loadLive(BACKFILL_WINDOW_SEC);
-  }, [loadLive]);
-
-  // Steady-state resync: a small recent tail that merges (dedup by t). History
-  // already held is never re-fetched; an emptied buffer takes the full path.
-  const loadTail = useCallback(() => {
-    if (needFullRef.current) return loadFull();
-    return loadLive(RESYNC_WINDOW_SEC, { tail: true });
-  }, [loadLive, loadFull]);
-
-  const loadConfig = useCallback(async () => {
-    const r = await api('GET', '/api/monitor/config');
-    if (!mountedRef.current) return;
-    setConfigLoaded(true);
-    if (r.status === 503) {
-      setNoBackend(true);
-      setConfigError('');
-      setConfig(null);
-      return;
-    }
-    if (!r.ok) {
-      setConfigError(r.data.error || 'Unavailable.');
-      return;
-    }
-    setNoBackend(false);
-    setConfigError('');
-    setConfig(r.data);
-  }, []);
-
-  const refreshSoon = useCallback(() => {
-    if (debounceRef.current) window.clearTimeout(debounceRef.current);
-    debounceRef.current = window.setTimeout(() => {
-      debounceRef.current = 0;
-      if (!pausedRef.current) loadTail();
-      loadConfig();
-    }, 300);
-  }, [loadTail, loadConfig]);
-
-  // Initial load, then the websocket is the primary live source. A single
-  // throttled (1 s) render driver; resyncs below are safety nets that MERGE.
-  useEffect(() => {
-    loadFull();
-  }, [loadFull]);
-
-  useEffect(() => {
-    loadConfig();
-    // Render driver: keeps the time axis advancing while following live and
-    // picks up buffer changes (dirty). Never fires while paused/hidden.
-    const tickIv = window.setInterval(() => {
-      if (!pausedRef.current && !document.hidden) {
-        dirtyRef.current = false;
-        setRenderTick((t) => t + 1);
-      }
-    }, 1000);
-    // Slow fallback resync in case the socket silently stalls (merge only).
-    const slowIv = window.setInterval(() => {
-      if (!pausedRef.current && !document.hidden) loadTail();
-    }, 30000);
-    // One merge + exactly one render when the tab becomes visible again.
-    const onVis = () => {
-      if (!document.hidden && !pausedRef.current) {
-        loadTail();
-        dirtyRef.current = false;
-        setRenderTick((t) => t + 1);
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => {
-      window.clearInterval(tickIv);
-      window.clearInterval(slowIv);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, [loadTail, loadConfig]);
-
-  // Subscribe to shell /ws/events for monitor agent online/offline updates.
-  useEvents(
-    (msg) => {
-      if (msg && msg.type === 'machine') {
-        refreshSoon();
-      }
-    },
-    () => {
-      if (!pausedRef.current) loadTail();
-      loadConfig();
-    }
-  );
-
-  // Subscribe to /ws/monitor for live probe samples.
-  useEffect(() => {
-    if (noBackend) return undefined;
-    let closed = false;
+    if (!enabled) return;
+    let active = true;
     let attempt = 0;
-    let timer = 0;
-    let ws = null;
-
+    let timer;
+    let socket;
     function connect() {
-      if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-      ws = new WebSocket(`${proto}${window.location.host}/ws/monitor`);
-      ws.onopen = () => {
-        const again = attempt > 0;
-        attempt = 0;
-        if (again && !pausedRef.current) {
-          loadTail();
-        }
-      };
-      ws.onmessage = (ev) => {
-        let m;
+      const url = new URL('/ws/monitor', window.location.href);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      socket = new WebSocket(url);
+      socket.onopen = () => { attempt = 0; };
+      socket.onmessage = ({ data }) => {
+        if (!active) return;
         try {
-          m = JSON.parse(ev.data);
+          const message = JSON.parse(data);
+          if (message.type === 'samples' && Array.isArray(message.points)) addPoints(message.points);
         } catch {
-          return;
+          // A malformed legacy frame is repaired by the shared safety read.
         }
-        if (!m || m.type !== 'samples') return;
-        const cutoff = serverNow() - MAX_RETAIN_MS;
-        const map = seriesMapRef.current;
-        (m.points || []).forEach((p) => {
-          const k = keyOf(p);
-          let s = map[k];
-          if (!s) {
-            s = map[k] = {
-              agent: p.agent,
-              target: p.target,
-              history_key: p.history_key,
-              type: p.type,
-              points: [],
-            };
-          }
-          if (p.history_key) s.history_key = p.history_key;
-          s.points = mergePoints(s.points, [{ t: new Date(p.t).getTime(), ms: p.ms, ok: p.ok, status: p.status || 0, error: p.error || '' }], cutoff);
-        });
-        dirtyRef.current = true;
       };
-      ws.onclose = () => {
-        if (closed) return;
-        attempt += 1;
-        timer = window.setTimeout(connect, Math.min(10000, 500 * attempt));
+      socket.onclose = () => {
+        if (active) timer = window.setTimeout(connect, Math.min(10_000, 500 * ++attempt));
       };
     }
-
     connect();
     return () => {
-      closed = true;
-      if (timer) window.clearTimeout(timer);
-      if (ws) ws.close();
+      active = false;
+      window.clearTimeout(timer);
+      socket?.close();
     };
-  }, [noBackend, loadTail, serverNow]);
+  }, [enabled, addPoints]);
+}
 
-  const togglePause = useCallback(() => {
-    setPaused((was) => {
-      const next = !was;
-      if (!next) {
-        loadTail();
-      }
-      return next;
-    });
-  }, [loadTail]);
+export function useMonitor({ live = true } = {}) {
+  const [paused, setPaused] = useState(false);
+  const [renderTick, setRenderTick] = useState(0);
+  const [historyGap, setHistoryGap] = useState(false);
+  const [oldOverlay, setOldOverlay] = useState(emptyOverlay);
+  const seriesMapRef = useRef({});
+  const clock = useRef(null);
+  const pieces = useRef(new Set());
+  const backfill = useRef(null);
+  const filled = useRef(false);
+  const gapChecked = useRef(false);
+  const legacyView = useRef(null);
 
-  const saveSettings = useCallback(async (payload) => {
-    const r = await api('POST', '/api/monitor/settings', payload);
-    if (r.ok) await loadConfig();
-    return r;
-  }, [loadConfig]);
+  const samples = useLiveState('monitor.samples', undefined, { enabled: live });
+  const overlays = useLiveState('monitor.overlays', undefined, { enabled: live });
+  const configView = useLiveState('monitor.config');
+  const legacySamples = live && samples.error === 'unsupported_stream';
+  const legacyOverlays = live && overlays.error === 'unsupported_stream';
+  const legacy = useLiveState('monitor.legacy', undefined, { enabled: legacySamples || legacyOverlays });
+  const sampleState = legacySamples ? legacy : samples;
+  const overlayState = legacyOverlays ? legacy : overlays;
+  const config = configView.data ?? null;
 
-  const createJob = useCallback(async (payload) => {
-    const r = await api('POST', '/api/monitor/jobs', payload);
-    if (r.ok) {
-      await Promise.all([loadConfig(), loadFull()]);
-    }
-    return r;
-  }, [loadConfig, loadFull]);
-
-  const updateJob = useCallback(async (id, payload) => {
-    const r = await api('POST', `/api/monitor/jobs/${encodeURIComponent(id)}`, payload);
-    if (r.ok) {
-      await Promise.all([loadConfig(), loadFull()]);
-    }
-    return r;
-  }, [loadConfig, loadFull]);
-
-  const deleteJob = useCallback(async (id) => {
-    const r = await api('POST', `/api/monitor/jobs/${encodeURIComponent(id)}/delete`, {});
-    if (r.ok) {
-      await Promise.all([loadConfig(), loadFull()]);
-    }
-    return r;
-  }, [loadConfig, loadFull]);
-
-  const setTargetInterval = useCallback(async (jobId, targetId, intervalMs) => {
-    return api('POST', `/api/monitor/jobs/${encodeURIComponent(jobId)}/interval`, {
-      target: targetId,
-      interval_ms: intervalMs,
-    });
+  const serverNow = useCallback(() => (
+    clock.current ? serverNowFrom(clock.current, performance.now()) : Date.now()
+  ), []);
+  const anchorClock = useCallback((stamp) => {
+    const t = Date.parse(stamp);
+    if (!Number.isFinite(t) || (clock.current && t <= clock.current.lastStamp)) return;
+    const received = performance.now();
+    const current = clock.current ? serverNowFrom(clock.current, received) : t;
+    clock.current = { lastStamp: t, serverNowMs: Math.max(t, current), recvClientMs: received };
   }, []);
+  const addPoints = useCallback((points, backfilling = false) => {
+    const cutoff = clock.current ? serverNow() - RETENTION_MS : -Infinity;
+    seriesMapRef.current = mergeMonitorArrivals(seriesMapRef.current, points, cutoff, backfilling);
+  }, [serverNow]);
+
+  useEffect(() => {
+    if (!live || !samples.data) return;
+    const next = new Set();
+    const arrivals = [];
+    let incomplete = false;
+    for (const [key, piece] of samples.data) {
+      next.add(key);
+      if (pieces.current.has(key)) continue;
+      anchorClock(piece.now);
+      arrivals.push(...(piece.points || []));
+      incomplete ||= !!piece.incomplete;
+    }
+    const first = pieces.current.size === 0;
+    pieces.current = next;
+    addPoints(arrivals);
+    if (incomplete) setHistoryGap(true);
+    if (first) setRenderTick((t) => t + 1);
+  }, [live, samples.data, anchorClock, addPoints]);
+
+  useEffect(() => {
+    if (!legacy.data) return;
+    legacyView.current = legacy.data;
+    const hadClock = !!clock.current;
+    if (legacySamples) {
+      anchorClock(legacy.data.now);
+      addPoints(legacyPoints(legacy.data));
+    }
+    if (legacyOverlays) {
+      const tail = legacyOverlay(legacy.data);
+      setOldOverlay((previous) => mergeTailSnapshot(previous, tail, RETENTION_MS));
+    }
+    if (!hadClock) setRenderTick((t) => t + 1);
+  }, [legacy.data, legacySamples, legacyOverlays, anchorClock, addPoints]);
+
+  useLegacyMonitorSocket(legacySamples && legacy.data !== undefined, addPoints);
+
+  useEffect(() => {
+    if (!live) return;
+    return () => {
+      backfill.current?.abort();
+      backfill.current = null;
+    };
+  }, [live]);
+
+  // The range's cursor is fixed at the first paint. Pushes may continue while
+  // its pages arrive. Shared live state owns reconnect and tail recovery.
+  useEffect(() => {
+    if (!live || backfill.current) return;
+    const last = samples.data?.[samples.data.length - 1];
+    const recovering = samples.error === 'history_expired' && last && !gapChecked.current &&
+      filled.current && last[0] !== filled.current;
+    if (filled.current && !recovering) return;
+    if (!last && !legacy.data) return;
+    if (last && samples.status !== 'ready' && !recovering) return;
+
+    const controller = new AbortController();
+    backfill.current = controller;
+    const startLegacy = legacy.data;
+    const useLegacy = !last || legacyOverlays && legacy.data;
+    const timeout = window.setTimeout(() => controller.abort('timeout'), 20_000);
+    async function readBand() {
+      if (last) {
+        const [cursor] = last;
+        const reply = await readLiveSnapshot(requestLive, {
+          stream: 'monitor.samples', kind: 'append', scope: `older:${cursor}`,
+        }, { after: '', controller });
+        if (controller.signal.aborted) return;
+        if (!reply?.items || reply.cursor !== cursor) {
+          setHistoryGap(true);
+        } else {
+          const older = [];
+          for (const piece of reply.items.values()) {
+            older.push(...(piece.points || []));
+            if (piece.incomplete) setHistoryGap(true);
+          }
+          addPoints(older, true);
+        }
+      }
+      if (useLegacy) {
+        const reply = await api('GET', '/api/monitor/live?window=600', undefined, {
+          signal: controller.signal, maxBytes: 16 * 1024 * 1024,
+        });
+        if (controller.signal.aborted) return;
+        if (reply.ok) {
+          const full = reply.data;
+          if (legacySamples) {
+            const boundary = Date.parse(startLegacy.now) - LEGACY_TAIL_SEC * 1000;
+            addPoints(legacyPoints(full).filter((p) => Date.parse(p.t) < boundary), true);
+          }
+          if (legacyOverlays) {
+            const tail = legacyView.current;
+            const fullOverlay = legacyOverlay(full);
+            setOldOverlay(tail && Date.parse(tail.now) > Date.parse(full.now)
+              ? mergeTailSnapshot(fullOverlay, legacyOverlay(tail), RETENTION_MS)
+              : fullOverlay);
+          }
+        } else if (legacySamples) {
+          setHistoryGap(true);
+        }
+      }
+    }
+    readBand().catch(() => {
+      if (!controller.signal.aborted) setHistoryGap(true);
+    }).finally(() => {
+      window.clearTimeout(timeout);
+      if (backfill.current !== controller) return;
+      backfill.current = null;
+      if (controller.signal.aborted && controller.signal.reason !== 'timeout') return;
+      if (controller.signal.aborted) setHistoryGap(true);
+      filled.current = last?.[0] ?? 'legacy';
+      if (recovering) gapChecked.current = true;
+    });
+  }, [live, samples.data, samples.status, samples.error, legacy.data, legacySamples, legacyOverlays, addPoints]);
+
+  useEffect(() => {
+    if (!live) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        addPoints([]);
+        if (!paused) setRenderTick((t) => t + 1);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [live, paused, addPoints]);
+
+  const togglePause = useCallback(() => setPaused((was) => !was), []);
+  const writeConfig = useCallback(async (url, payload) => {
+    const reply = await api('POST', url, payload);
+    if (reply.ok && config?.legacy) await configView.refresh();
+    return reply;
+  }, [config?.legacy, configView.refresh]);
+  const saveSettings = useCallback((payload) => writeConfig('/api/monitor/settings', payload), [writeConfig]);
+  const createJob = useCallback((payload) => writeConfig('/api/monitor/jobs', payload), [writeConfig]);
+  const updateJob = useCallback((id, payload) => writeConfig(`/api/monitor/jobs/${encodeURIComponent(id)}`, payload), [writeConfig]);
+  const deleteJob = useCallback((id) => writeConfig(`/api/monitor/jobs/${encodeURIComponent(id)}/delete`, {}), [writeConfig]);
+  const setTargetInterval = useCallback((id, target, interval_ms) => (
+    writeConfig(`/api/monitor/jobs/${encodeURIComponent(id)}/interval`, { target, interval_ms })
+  ), [writeConfig]);
+
+  const summary = useMemo(() => configSummary(config), [config]);
+  const overlay = legacyOverlays ? oldOverlay : overlays.data ?? emptyOverlay;
+  const liveSnapshot = useMemo(() => ({ ...summary, ...overlay }), [summary, overlay]);
+  const noBackendError = (error) => error?.includes('not configured');
+  const noBackend = noBackendError(configView.error) || noBackendError(sampleState.error) ||
+    !config && !sampleState.data && configView.error === 'source_unavailable' && sampleState.error === 'source_unavailable';
+  const liveError = historyGap || sampleState.error === 'history_expired'
+    ? 'Some older readings are unavailable. The chart retains the readings it recovered.'
+    : sampleState.status === 'stale' || overlayState.status === 'stale'
+      ? 'Live data is reconnecting. Showing the last received data.'
+      : sampleState.status === 'unavailable' || overlayState.status === 'unavailable'
+        ? 'Monitor live data is unavailable.'
+        : '';
 
   return {
-    win,
-    setWin,
-    paused,
-    togglePause,
-    noBackend,
-    seriesMapRef,
-    liveSnapshot,
-    liveLoaded,
-    liveError,
-    renderTick,
-    loadLive,
-    serverNow,
-    config,
-    configLoaded,
-    configError,
-    loadConfig,
-    saveSettings,
-    createJob,
-    updateJob,
-    deleteJob,
-    setTargetInterval,
+    paused, togglePause, noBackend, seriesMapRef, liveSnapshot, liveError, renderTick, serverNow,
+    config, configLoaded: configView.status !== 'loading',
+    configError: noBackend ? '' : configView.error || '',
+    saveSettings, createJob, updateJob, deleteJob, setTargetInterval,
   };
 }

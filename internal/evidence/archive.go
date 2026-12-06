@@ -72,6 +72,33 @@ type Archive struct {
 	manifests map[string]*ArchiveManifest
 	state     DiskState
 	sessionMu sync.Mutex // serializes immutable metadata check-and-store
+	change    func(machine, session string)
+}
+
+// OnChange installs an archive invalidation callback. An empty session means
+// the whole machine's metadata may have changed.
+func (a *Archive) OnChange(notify func(machine, session string)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.change = notify
+}
+
+func (a *Archive) changed(machine, session string) {
+	a.mu.Lock()
+	notify := a.change
+	a.mu.Unlock()
+	if notify != nil {
+		notify(machine, session)
+	}
+}
+
+// Restored invalidates the cached legacy manifest after backup applies files,
+// including when it stops after writing only part of the backup.
+func (a *Archive) Restored(machine string) {
+	a.mu.Lock()
+	delete(a.manifests, machine)
+	a.mu.Unlock()
+	a.changed(machine, "")
 }
 
 // OpenArchive creates (if needed) DataDir/archive and returns the archive.
@@ -274,6 +301,8 @@ func (a *Archive) Commit(machine string, e capture.SegmentEntry, partial string)
 	if err := m.put(seg); err != nil {
 		return ArchivedSegment{}, err
 	}
+	// A replacement can change which session owns a segment.
+	a.changed(machine, "")
 	return seg, nil
 }
 

@@ -32,6 +32,7 @@ import (
 //	POST /api/monitor/jobs/{id}/delete      delete a job (its history is kept)
 //	POST /api/monitor/jobs/{id}/interval    per-target frequency override {target, interval_ms}
 func (s *server) routesMonitor(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/live/monitor.samples", s.live(s.monitorSampleSnapshot))
 	mux.HandleFunc("GET /api/monitor/live", s.observed(s.monLive))
 	mux.HandleFunc("GET /api/monitor/history", s.observed(s.monHistory))
 	mux.HandleFunc("GET /api/monitor/config", s.observed(s.monConfig))
@@ -573,11 +574,34 @@ func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o
 		notConfigured(w, "the monitor jobs store")
 		return
 	}
-	jobs := o.Jobs.List()
+	writeJSON(w, http.StatusOK, s.monitorConfig(o.Jobs))
+}
+
+type monConfigAgent struct {
+	ID      string `json:"id"`
+	State   string `json:"state"`
+	Targets int    `json:"targets"`
+	JobID   string `json:"job_id,omitempty"`
+	Busy    bool   `json:"busy"`
+	// Stalled: the agent stopped probing (data not confirmed for > 10 min).
+	Stalled       bool   `json:"stalled,omitempty"`
+	StalledReason string `json:"stalled_reason,omitempty"`
+}
+
+type monConfigProjection struct {
+	Jobs        []monitor.Job    `json:"jobs"`
+	ActiveJobID string           `json:"active_job_id"`
+	Settings    monitor.Settings `json:"settings"`
+	Agents      []monConfigAgent `json:"agents"`
+	Bounds      map[string]int   `json:"bounds"`
+}
+
+func (s *server) monitorConfig(jobsOwner *monitor.Jobs) monConfigProjection {
+	jobs, settings := jobsOwner.ConfigSnapshot()
 	if jobs == nil {
 		jobs = []monitor.Job{}
 	}
-	load := o.Jobs.AgentLoad()
+	load := map[string]int{}
 	jobByAgent := map[string]string{}
 	activeID := ""
 	for _, jb := range jobs {
@@ -585,6 +609,7 @@ func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o
 			activeID = jb.ID
 		}
 		for _, at := range jb.Targets {
+			load[at.Agent]++
 			if _, exists := jobByAgent[at.Agent]; !exists {
 				jobByAgent[at.Agent] = jb.ID
 			}
@@ -592,21 +617,11 @@ func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o
 	}
 	// busy / job_id mean "assigned to the active job"; they no longer make an
 	// agent unavailable (several agents share the one job).
-	type agent struct {
-		ID      string `json:"id"`
-		State   string `json:"state"`
-		Targets int    `json:"targets"`
-		JobID   string `json:"job_id,omitempty"`
-		Busy    bool   `json:"busy"`
-		// Stalled: the agent stopped probing (data not confirmed for > 10 min).
-		Stalled       bool   `json:"stalled,omitempty"`
-		StalledReason string `json:"stalled_reason,omitempty"`
-	}
-	agents := []agent{}
+	agents := []monConfigAgent{}
 	for _, m := range s.be.Machines() {
 		if m.Role == registry.RoleMonitor && !m.Removed {
 			jobID := jobByAgent[m.ID]
-			agents = append(agents, agent{
+			agents = append(agents, monConfigAgent{
 				ID:            m.ID,
 				State:         m.State,
 				Targets:       load[m.ID],
@@ -617,10 +632,11 @@ func (s *server) monConfig(w http.ResponseWriter, _ *http.Request, _ observer, o
 			})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"jobs": jobs, "active_job_id": activeID, "settings": o.Jobs.Settings(), "agents": agents,
-		"bounds": map[string]int{"min_interval_ms": int(probe.MinInterval / time.Millisecond), "max_interval_ms": int(probe.MaxInterval / time.Millisecond)},
-	})
+
+	return monConfigProjection{
+		Jobs: jobs, ActiveJobID: activeID, Settings: settings, Agents: agents,
+		Bounds: map[string]int{"min_interval_ms": int(probe.MinInterval / time.Millisecond), "max_interval_ms": int(probe.MaxInterval / time.Millisecond)},
+	}
 }
 
 type settingsBody struct {

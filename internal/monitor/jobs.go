@@ -242,6 +242,15 @@ type Jobs struct {
 	settings  Settings
 	byID      map[string]*Job
 	histories map[string][]Event
+	onCommit  func()
+}
+
+// OnCommit installs a notification for successfully persisted Jobs changes.
+// The callback runs under the Jobs lock and must not read Jobs.
+func (j *Jobs) OnCommit(notify func()) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.onCommit = notify
 }
 
 // OpenJobs loads the jobs under dataDir, or starts empty if there is no file.
@@ -730,6 +739,17 @@ func (j *Jobs) Find(ip, origin string) (Job, bool) {
 func (j *Jobs) List() []Job {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.listLocked()
+}
+
+// ConfigSnapshot returns jobs and defaults from the same commit.
+func (j *Jobs) ConfigSnapshot() ([]Job, Settings) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.listLocked(), cloneSettings(j.settings)
+}
+
+func (j *Jobs) listLocked() []Job {
 	out := make([]Job, 0, len(j.byID))
 	for _, job := range j.byID {
 		out = append(out, *cloneJob(job))
@@ -1010,6 +1030,9 @@ func (j *Jobs) commitLocked(mutate func()) error {
 	if err := j.saveLocked(); err != nil {
 		j.restoreLocked(before)
 		return err
+	}
+	if j.onCommit != nil {
+		j.onCommit()
 	}
 	return nil
 }

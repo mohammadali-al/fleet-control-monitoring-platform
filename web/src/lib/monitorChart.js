@@ -499,6 +499,50 @@ export function mergeLiveSeries(existingMap, incomingSeries, cutoffMs) {
   return next;
 }
 
+// Push and backfill may describe the same point. Preserve distinct captures
+// that happen to land in the same display millisecond.
+export function mergeMonitorArrivals(existing, arrivals, cutoff, backfill = false) {
+  const incoming = {};
+  for (const point of arrivals) {
+    const t = Date.parse(point.t);
+    if (!Number.isFinite(t) || t < cutoff) continue;
+    const key = `${point.agent}\u0000${point.target}`;
+    const series = incoming[key] ??= { agent: point.agent, target: point.target, points: [] };
+    if (point.history_key) series.history_key = point.history_key;
+    series.type = point.type;
+    series.points.push({ ...point, t, id: point.id ?? point.t });
+  }
+  const result = {};
+  for (const key of new Set([...Object.keys(existing), ...Object.keys(incoming)])) {
+    const old = existing[key];
+    const added = incoming[key];
+    const recent = old?.points.filter((p) => p.t >= cutoff) ?? [];
+    if (!added) {
+      if (recent.length) result[key] = recent.length === old.points.length ? old : { ...old, points: recent };
+      continue;
+    }
+    const points = new Map(recent.map((p) => [p.id, p]));
+    for (const p of added.points) {
+      if (!points.has(p.id)) points.set(p.id, p);
+    }
+    const ordered = Array.from(points.values()).sort((a, b) => a.t - b.t);
+    const historyKey = backfill ? old?.history_key ?? added.history_key : added.history_key ?? old?.history_key;
+    result[key] = { ...(backfill && old ? old : added), history_key: historyKey, points: ordered };
+  }
+  // Keep the client bounded even when range repairs overlap many series.
+  const size = Object.values(result).reduce((n, s) => n + s.points.length, 0);
+  if (size > 64_000) {
+    const ordered = Object.values(result).flatMap((s) => s.points).sort((a, b) => b.t - a.t);
+    const keep = new Set(ordered.slice(0, 64_000));
+    for (const [key, s] of Object.entries(result)) {
+      const points = s.points.filter((p) => keep.has(p));
+      if (points.length) result[key] = { ...s, points };
+      else delete result[key];
+    }
+  }
+  return result;
+}
+
 /**
  * Server-anchored "now": the snapshot's server clock advanced by the real
  * elapsed client time since it was received. ref = { serverNowMs, recvClientMs }.

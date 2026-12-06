@@ -440,6 +440,7 @@ func (s *Syncer) syncBinary(ctx context.Context, env channel.Envelope) (Result, 
 			s.ackObject(ctx, o, env.Transport, false, e.Error())
 			return res, e
 		}
+		s.cfg.Archive.changed(s.cfg.Machine, o.Session)
 		_ = os.Remove(p)
 		res.Fetched = append(res.Fetched, o.File)
 		s.ackObject(ctx, o, env.Transport, true, "")
@@ -448,6 +449,7 @@ func (s *Syncer) syncBinary(ctx context.Context, env channel.Envelope) (Result, 
 		if e = store.ImportManifest(ctx, *manifest, manifestPart); e != nil {
 			return res, e
 		}
+		s.cfg.Archive.changed(s.cfg.Machine, "")
 		s.ackObject(ctx, *manifest, env.Transport, true, "")
 	}
 	return res, nil

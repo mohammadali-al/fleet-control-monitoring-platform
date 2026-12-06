@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,6 +52,12 @@ type ObserveOptions struct {
 	Logger       *slog.Logger
 	MonitorStore config.MonitorStoreConfig
 }
+
+const (
+	EventMonitorSamples  = "monitor_samples"
+	EventMonitorJobs     = "monitor_jobs"
+	EventArchiveChanged  = "archive_changed"
+)
 
 // OpenObserve opens every backend under dataDir (D-0006): the archive
 // (archive/), the backup state (config/), the monitor jobs (monitor/) and the
@@ -116,7 +123,16 @@ func (m *Manager) SetObserve(o *Observe) {
 	m.resourceSink = resources
 	m.resMu.Unlock()
 
+	if o.Series != nil {
+		o.Series.OnWrite(func() { m.bus.MarkDirty(EventMonitorSamples, "") })
+	}
+	if o.Archive != nil {
+		o.Archive.OnChange(func(machine, session string) {
+			m.bus.MarkDirty(EventArchiveChanged, machine+"\x00"+session)
+		})
+	}
 	if o.Jobs != nil {
+		o.Jobs.OnCommit(func() { m.bus.MarkDirty(EventMonitorJobs, "") })
 		src := MonitorSource{ConfigFor: o.Jobs.ConfigFor}
 		var sinks []monitor.Sink
 		if o.Series != nil {
@@ -370,6 +386,19 @@ func (m *Manager) StartImport(overwrite bool) error {
 		j := BackupJob{}
 		if res != nil {
 			j.Uploaded, j.Same, j.Failed, j.Bytes, j.Conflicts = len(res.Restored), res.Unchanged, len(res.Errors), res.Bytes, res.Conflicts
+			if o := m.Observe(); o != nil && o.Archive != nil {
+				machines := make(map[string]struct{})
+				for _, file := range res.Restored {
+					rel, ok := strings.CutPrefix(file.Path, evidence.ArchiveDir+"/")
+					machine, _, nested := strings.Cut(rel, "/")
+					if ok && nested {
+						machines[machine] = struct{}{}
+					}
+				}
+				for machine := range machines {
+					o.Archive.Restored(machine)
+				}
+			}
 		}
 		if err != nil {
 			j.Error = err.Error()
