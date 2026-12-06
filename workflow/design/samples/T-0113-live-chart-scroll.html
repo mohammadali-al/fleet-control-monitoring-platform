@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monitor live chart scroll sample - Fleet</title>
+  <link rel="stylesheet" href="../../../web/assets/css/fonts.css">
+  <link rel="stylesheet" href="../../../web/assets/css/tokens.css">
+  <link rel="stylesheet" href="../../../web/assets/css/base.css">
+  <link rel="stylesheet" href="../../../web/assets/css/components.css">
+  <link rel="stylesheet" href="../../../web/assets/css/live.css">
+  <style>
+    /* ===== PROPOSED, becomes components.css (T-0113 Phase 2). The ONLY new UI in this sample. =====
+       Child of #mon-plot, rendered only when !viewport.following. Left/right inset equal the
+       chart's plot inset (PLOT_INSET_L / PLOT_INSET_R); bottom comes from liveChartRef.area().bottom
+       (inline style in the real implementation; the 26px here stands in for it). */
+    .mchart-scroll { position: absolute; left: 76px; right: 10px; bottom: 26px; height: 6px; z-index: 2;
+      background: color-mix(in srgb, var(--text) 6%, transparent); border-radius: 3px; pointer-events: none; }
+    .mchart-scroll__thumb { position: absolute; top: 0; bottom: 0; border-radius: 3px;
+      background: color-mix(in srgb, var(--text) 32%, transparent); }
+    /* ===== end proposed ===== */
+    /* sample-only (not proposed for the product): the real chart is a canvas; this svg stands in for it. */
+    .sample-plot { position: absolute; left: 0; width: 100%; top: var(--live-controls-h); height: calc(100% - var(--live-controls-h)); }
+    .sample-state { margin: var(--sp-5) 0 var(--sp-2); font-size: var(--fs-xs); color: var(--text-faint); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+  </style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12l3 3 5-6"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M3 6h10M17 6h4M3 12h4M11 12h10M3 18h12M19 18h2"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></symbol>
+</svg>
+<main style="max-width:90rem;margin:auto;padding:var(--sp-5)">
+  <!-- Supervisor sample only. Synthetic data; no backend/network requests. Markup mirrors web/src/pages/MonitorPage.jsx (live tab). -->
+  <div class="page-head">
+    <div class="page-head__text">
+      <h1>Monitor data</h1>
+      <p>Availability and response time of the targets, probed continuously by the monitor agents. This is <strong>monitor data</strong>: it is stored and shown separately from worker evidence logs.</p>
+    </div>
+    <div class="page-head__actions">
+      <span class="chip chip--ok"><svg class="icon icon--sm" aria-hidden="true"><use href="#i-check"/></svg>3 of 3 monitor agents online</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="tabs" role="tablist" aria-label="Monitor data views">
+      <button class="tab" role="tab" type="button" aria-selected="true"><svg class="icon icon--sm" aria-hidden="true"><use href="#i-activity"/></svg>Live</button>
+      <button class="tab" role="tab" type="button" aria-selected="false" tabindex="-1"><svg class="icon icon--sm" aria-hidden="true"><use href="#i-history"/></svg>History</button>
+      <button class="tab" role="tab" type="button" aria-selected="false" tabindex="-1"><svg class="icon icon--sm" aria-hidden="true"><use href="#i-sliders"/></svg>Probe config</button>
+    </div>
+    <div class="card__body tabpanel" role="tabpanel">
+      <div class="stack">
+        <div class="row row--between">
+          <div class="row"><span class="muted">Active job job-0042: Public web and DNS reachability</span></div>
+          <div class="row">
+            <select class="select" aria-label="Live window" style="width:auto"><option>Last 60 s (default)</option><option>Last 5 min</option><option selected>Last 10 min</option></select>
+            <button class="btn" type="button"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span>Pause</span></button>
+          </div>
+        </div>
+
+        <section class="grid" aria-label="Current values">
+          <div class="card stat col-3 col-3--md-6"><div class="stat__label">Availability</div><div class="stat__value">99.4%</div><div class="stat__note">3 of 3 agents reporting</div></div>
+          <div class="card stat col-3 col-3--md-6"><div class="stat__label">Response time, median</div><div class="stat__value">184 ms</div><div class="stat__note">p95 612 ms</div></div>
+          <div class="card stat col-3 col-3--md-6"><div class="stat__label">Last result</div><div class="stat__value">203 ms</div><div class="stat__note">Monitors flush every 1 s</div></div>
+          <div class="card stat col-3 col-3--md-6"><div class="stat__label">Probe types</div><div class="stat__value">4</div><div class="stat__note">HTTP(S), TCP, ICMP, DNS</div></div>
+        </section>
+
+        <!-- ============ State (a): following live. No scrollbar. ============ -->
+        <div class="sample-state">State (a): following live, window keeps moving, no scrollbar</div>
+        <figure class="chart-ph" aria-labelledby="cap-a">
+          <figcaption class="mchart-head">
+            <div class="mchart-head__cap">
+              <b id="cap-a">Response time per agent and probe type (max 1.9 s)</b>
+              <span class="muted">Live window 10 min &middot; 12 lines</span>
+            </div>
+            <!-- ChartLegend legend markup (data-tpl) is filled in by the script at the bottom -->
+            <div class="mchart-legend" role="group" aria-label="Chart legend" data-tpl="legend"></div>
+          </figcaption>
+          <div class="mchart" id="mon-plot">
+            <div class="mchart-live-controls"></div>
+            <svg class="sample-plot" data-follow="1" role="img" aria-label="Response time chart: one line per monitor agent and probe type"></svg>
+            <!-- no .mchart-scroll rendered while following -->
+          </div>
+          <p class="mchart-note">Drag horizontally, scroll horizontally or Shift+scroll to pan. Focus the chart and use Left/Right. Live retains up to 10 min; choose History for earlier data.</p>
+          <div class="ovl" style="margin-left:76px;margin-right:10px" role="group" aria-label="Command overlay: commands mapped onto this timeline">
+            <span class="ovl__label">Commands</span>
+            <button type="button" class="ovl__mark" style="left:52%;width:9%" aria-label="curl health check"></button>
+            <button type="button" class="ovl__mark" style="left:81%;width:5%" aria-label="dig status"></button>
+          </div>
+        </figure>
+
+        <!-- ============ State (b): detached. Thin faint scrollbar + Return to live. ============ -->
+        <div class="sample-state">State (b): detached (scrolled back in time), thin faint scrollbar shown, "Live" return control present</div>
+        <figure class="chart-ph" aria-labelledby="cap-b">
+          <figcaption class="mchart-head">
+            <div class="mchart-head__cap">
+              <b id="cap-b">Response time per agent and probe type (max 1.9 s)</b>
+              <span class="muted">Detached window 10 min &middot; 12 lines</span>
+            </div>
+            <div class="mchart-legend" role="group" aria-label="Chart legend" data-tpl="legend"></div>
+          </figcaption>
+          <div class="mchart">
+            <div class="mchart-live-controls">
+              <button class="btn mchart-live" type="button" aria-label="Return to live">Live</button>
+            </div>
+            <svg class="sample-plot" data-follow="0" role="img" aria-label="Response time chart: one line per monitor agent and probe type"></svg>
+            <!-- PROPOSED: track = retained 10 min extent; thumb = visible window. Here: visible slice ~ 30% of extent, scrolled ~ 40% back from now. -->
+            <div class="mchart-scroll" aria-hidden="true"><div class="mchart-scroll__thumb" style="left:35%;width:30%"></div></div>
+          </div>
+          <p class="mchart-note">Drag horizontally, scroll horizontally or Shift+scroll to pan. Focus the chart and use Left/Right. Live retains up to 10 min; choose History for earlier data.</p>
+          <div class="ovl" style="margin-left:76px;margin-right:10px" role="group" aria-label="Command overlay: commands mapped onto this timeline">
+            <span class="ovl__label">Commands</span>
+            <button type="button" class="ovl__mark" style="left:20%;width:9%" aria-label="curl health check"></button>
+          </div>
+        </figure>
+      </div>
+    </div>
+  </div>
+</main>
+<script>
+// Synthetic legend + lines only (stand-ins for the real legend component and the Chart.js canvas).
+const agents = ['mon-edge-1', 'mon-edge-2', 'mon-core-1'];
+const probes = [['HTTP(S)', ''], ['TCP', '8 4'], ['ICMP', '2 4'], ['DNS', '8 3 2 3']];
+const rt = ['≤ 1 s', '1–2 s', '2–3 s', '> 3 s'];
+const legend = '<span class="mchart-legend__group"><span class="mchart-legend__title">Agents</span>' +
+  agents.map((a, i) => `<button type="button" class="mchart-key" aria-pressed="true"><span class="mchart-swatch" style="background:var(--agent-${i + 1})" aria-hidden="true"></span>${a}</button>`).join('') + '</span>' +
+  '<span class="mchart-legend__group"><span class="mchart-legend__title">Probes</span>' +
+  probes.map(p => `<button type="button" class="mchart-key" aria-pressed="true"><svg class="mchart-line" width="30" height="8" viewBox="0 0 30 8" aria-hidden="true"><line x1="1" x2="29" y1="4" y2="4" stroke="currentColor" stroke-width="2"${p[1] ? ` stroke-dasharray="${p[1]}"` : ''}/></svg>${p[0]}</button>`).join('') + '</span>' +
+  '<span class="mchart-legend__group" role="group" aria-label="Response time thresholds"><span class="mchart-legend__title">Response time</span>' +
+  rt.map((l, i) => `<span class="mchart-rt"><span class="mchart-rt__dot" style="background:var(--rt-${i + 1})" aria-hidden="true"></span>${l}</span>`).join('') + '</span>' +
+  '<span class="mchart-legend__group"><span class="mchart-mark mchart-mark--fail"><b aria-hidden="true">✕</b> failed</span><span class="mchart-mark mchart-mark--warn"><b aria-hidden="true">◆</b> non-2xx</span></span>';
+document.querySelectorAll('[data-tpl="legend"]').forEach(el => el.innerHTML = legend);
+
+const W = 1200, H = 360, L = 76, R = 10, T = 6, B = 26, NS = 'http://www.w3.org/2000/svg';
+function rand(seed) { let s = seed; return () => (s = (s * 1664525 + 1013904223) % 4294967296) / 4294967296; }
+document.querySelectorAll('.sample-plot').forEach((svg, k) => {
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('preserveAspectRatio', 'none');
+  const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const x in a) e.setAttribute(x, a[x]); svg.appendChild(e); return e; };
+  const css = getComputedStyle(document.documentElement);
+  const grid = css.getPropertyValue('--border').trim() || '#333', txt = css.getPropertyValue('--text-muted').trim() || '#999';
+  for (let i = 0; i <= 4; i++) {
+    const y = T + (H - T - B) * i / 4;
+    mk('line', { x1: L, x2: W - R, y1: y, y2: y, stroke: grid, 'stroke-width': 1 });
+    const t = mk('text', { x: L - 8, y: y + 4, 'text-anchor': 'end', fill: txt, 'font-size': 11 }); t.textContent = ((4 - i) * 500) + ' ms';
+  }
+  const t0 = k ? [-8, -7, -6, -5, -4] : [-10, -8, -6, -4, -2, 0];
+  t0.forEach((m, i) => { const x = L + (W - L - R) * i / (t0.length - 1); const t = mk('text', { x, y: H - 8, 'text-anchor': 'middle', fill: txt, 'font-size': 11 });
+    const hh = 14, mm = 52 + m + 10; t.textContent = `${hh}:${String(mm % 60).padStart(2, '0')}:00`; });
+  agents.forEach((a, ai) => probes.forEach((p, pi) => {
+    const r = rand(ai * 31 + pi * 7 + k * 101 + 3), base = 120 + ai * 60 + pi * 90; let pts = '';
+    for (let i = 0; i <= 60; i++) {
+      const x = L + (W - L - R) * i / 60, v = base + Math.sin(i / 5 + ai + pi) * 40 + r() * 70 + (i % 23 === 0 ? 260 : 0);
+      pts += `${x.toFixed(1)},${(H - B - (H - T - B) * Math.min(v, 2000) / 2000).toFixed(1)} `;
+    }
+    mk('polyline', { points: pts, fill: 'none', stroke: `var(--agent-${ai + 1})`, 'stroke-width': 1.6, 'stroke-dasharray': p[1], 'vector-effect': 'non-scaling-stroke' });
+  }));
+});
+</script>
+</body>
+</html>
