@@ -1,7 +1,7 @@
 ---
 id: T-0117
 title: monitor-live-server-time-and-progressive-load
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/hooks/useMonitor.js, web/src/pages/MonitorPage.jsx, web/src/lib/monitorChart.js, web/assets/dist/app.js]
 tests: [server]
 after: [T-0116]
