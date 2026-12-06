@@ -59,6 +59,7 @@ const (
 
 func (s *server) routesAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/machines", s.live(s.listMachines))
+	mux.HandleFunc("GET /api/live/{stream}", s.live(s.liveSnapshot))
 	mux.HandleFunc("POST /api/machines", s.live(s.onboardMachine))
 	mux.HandleFunc("GET /api/machines/{id}", s.live(s.getMachine))
 	mux.HandleFunc("POST /api/machines/{id}/groups", s.live(s.setMachineGroups))
@@ -182,9 +183,13 @@ func writeErr(w http.ResponseWriter, err error) {
 // ---- machines ----
 
 type machinesResponse struct {
-	Machines      []fleet.MachineInfo `json:"machines"`
-	Summary       fleet.Summary       `json:"summary"`
-	ServerVersion string              `json:"server_version"`
+	Machines []fleet.MachineInfo `json:"machines"`
+	machinesMeta
+}
+
+type machinesMeta struct {
+	Summary       fleet.Summary `json:"summary"`
+	ServerVersion string        `json:"server_version"`
 }
 
 func (s *server) listMachines(w http.ResponseWriter, _ *http.Request) {
@@ -193,9 +198,8 @@ func (s *server) listMachines(w http.ResponseWriter, _ *http.Request) {
 		ms = []fleet.MachineInfo{}
 	}
 	writeJSON(w, http.StatusOK, machinesResponse{
-		Machines:      ms,
-		Summary:       fleet.Summarize(ms),
-		ServerVersion: s.serverVersion(),
+		Machines:     ms,
+		machinesMeta: machinesMeta{Summary: fleet.Summarize(ms), ServerVersion: s.serverVersion()},
 	})
 }
 

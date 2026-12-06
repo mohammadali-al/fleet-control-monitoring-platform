@@ -63,6 +63,13 @@ func New(o Options) (http.Handler, error) {
 	}
 	s := &server{assets: o.Assets, spaHTML: spaHTML, tpl: tpl, be: o.Backend, log: o.Logger}
 
+	if s.be != nil {
+		s.streams = newLiveRegistry(s.be.Bus)
+		for _, build := range liveStreamFactories {
+			s.streams.register(build(s))
+		}
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.spa)
 	mux.HandleFunc("GET /index.html", s.spa)
@@ -132,6 +139,7 @@ type server struct {
 	tpl     *templates
 	be      Backend
 	log     *slog.Logger
+	streams *liveRegistry
 }
 
 func (s *server) spa(w http.ResponseWriter, _ *http.Request) {

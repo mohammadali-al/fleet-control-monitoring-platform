@@ -1,4 +1,6 @@
 import { createContext, useContext, useEffect, useRef } from 'react';
+import { createLiveStore } from './liveStore.js';
+import { LiveStateContext } from './liveState.jsx';
 
 const EventsContext = createContext(null);
 
@@ -10,39 +12,62 @@ const EventsContext = createContext(null);
 export function EventsProvider({ children }) {
   const eventListeners = useRef(new Set());
   const reconnectListeners = useRef(new Set());
+  const liveStore = useRef(null);
+  if (!liveStore.current) {
+    liveStore.current = createLiveStore({ isVisible: () => document.visibilityState !== 'hidden' });
+  }
 
   useEffect(() => {
     let closed = false;
     let attempt = 0;
     let timer = 0;
     let ws = null;
+    const store = liveStore.current;
+    const encoder = new TextEncoder();
+    store.start();
+    document.addEventListener('visibilitychange', store.visibilityChanged);
 
     function connect() {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-      ws = new WebSocket(`${proto}${window.location.host}/ws/events`);
+      const connection = new WebSocket(`${proto}${window.location.host}/ws/events?live=1`);
+      ws = connection;
       let resynced = false;
+      store.connect(connection, (message) => {
+        if (connection.readyState !== WebSocket.OPEN || connection.bufferedAmount > 256 * 1024) {
+          connection.close();
+          return false;
+        }
+        connection.send(JSON.stringify(message));
+        return true;
+      }, () => connection.close());
 
-      ws.onopen = () => {
+      connection.onopen = () => {
         attempt = 0;
       };
 
-      ws.onmessage = (ev) => {
+      connection.onmessage = (ev) => {
+        if (closed || ws !== connection) return;
         let msg;
         try {
           msg = JSON.parse(ev.data);
         } catch {
           return;
         }
+        const isLive = typeof msg?.type === 'string' && msg.type.startsWith('live_');
+        store.onMessage(connection, msg, isLive ? encoder.encode(ev.data).byteLength : 0);
+        if (isLive) return;
         if (msg && msg.type === 'hello' && !resynced) {
           resynced = true;
           reconnectListeners.current.forEach((fn) => fn());
         }
-        eventListeners.current.forEach((fn) => fn(msg));
+        const legacy = msg?.type === 'hello' && msg.live ? { type: 'hello' } : msg;
+        eventListeners.current.forEach((fn) => fn(legacy));
       };
 
-      ws.onclose = () => {
-        if (closed) return;
+      connection.onclose = (event) => {
+        if (closed || ws !== connection) return;
+        store.disconnect(connection, event.code === 1013);
         attempt += 1;
         timer = window.setTimeout(connect, Math.min(10000, 500 * attempt));
       };
@@ -52,6 +77,8 @@ export function EventsProvider({ children }) {
 
     return () => {
       closed = true;
+      document.removeEventListener('visibilitychange', store.visibilityChanged);
+      store.stop();
       if (timer) window.clearTimeout(timer);
       if (ws) ws.close();
     };
@@ -71,7 +98,9 @@ export function EventsProvider({ children }) {
 
   return (
     <EventsContext.Provider value={registry.current}>
-      {children}
+      <LiveStateContext.Provider value={liveStore.current}>
+        {children}
+      </LiveStateContext.Provider>
     </EventsContext.Provider>
   );
 }

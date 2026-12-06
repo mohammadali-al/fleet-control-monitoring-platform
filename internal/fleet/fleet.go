@@ -868,18 +868,38 @@ func (m *Manager) poll() {
 		online bool
 		q      *exec.Queue
 	}
+	type sample struct {
+		node *node
+		up   bool
+	}
+	m.mu.Lock()
+	samples := make([]sample, 0, len(m.nodes))
+	for _, n := range m.nodes {
+		samples = append(samples, sample{node: n})
+	}
+	m.mu.Unlock()
+
+	// A link may deliver an event while holding its own lock. The event
+	// callback reads authoritative machine state under m.mu.
+	now := time.Now()
+	for i := range samples {
+		samples[i].up = samples[i].node.link.Online()
+	}
+
 	var changes []change
 	m.mu.Lock()
-	now := time.Now()
-	for id, n := range m.nodes {
-		up := n.link.Online()
+	for _, sample := range samples {
+		n, up := sample.node, sample.up
+		if m.nodes[n.id] != n {
+			continue // reconcile replaced the link while it was sampled
+		}
 		if up {
 			n.lastSeen = now
 			n.everUp = true
 		}
 		if up != n.online {
 			n.online = up
-			changes = append(changes, change{id, up, n.q})
+			changes = append(changes, change{n.id, up, n.q})
 		}
 	}
 	m.mu.Unlock()

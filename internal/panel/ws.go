@@ -117,6 +117,10 @@ func (s *server) wsEvents(w http.ResponseWriter, r *http.Request) {
 		return // Accept has already written the reply
 	}
 	defer c.CloseNow()
+	if r.URL.Query().Get("live") == "1" {
+		s.wsLiveEvents(c, r)
+		return
+	}
 	c.SetReadLimit(wsReadLimit)
 	ctx := c.CloseRead(r.Context())
 

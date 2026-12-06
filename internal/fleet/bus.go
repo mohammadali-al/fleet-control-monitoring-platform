@@ -35,8 +35,9 @@ const subBuffer = 4096
 // Bus fans events out to subscribers without ever blocking the publisher
 // (publishers run on the channel read loop).
 type Bus struct {
-	mu   sync.Mutex
-	subs map[*Subscription]struct{}
+	mu    sync.Mutex
+	subs  map[*Subscription]struct{}
+	dirty map[*DirtySubscription]struct{}
 }
 
 // Subscription is one subscriber. Read events from C; C is closed when the
@@ -49,11 +50,18 @@ type Subscription struct {
 	dropped bool
 }
 
-func newBus() *Bus { return &Bus{subs: map[*Subscription]struct{}{}} }
+func newBus() *Bus {
+	return &Bus{subs: map[*Subscription]struct{}{}, dirty: map[*DirtySubscription]struct{}{}}
+}
 
 // Subscribe registers a subscriber. filter may be nil (everything).
 func (b *Bus) Subscribe(filter func(Event) bool) *Subscription {
-	s := &Subscription{C: make(chan Event, subBuffer), bus: b, filter: filter}
+	return b.SubscribeBounded(filter, subBuffer)
+}
+
+// SubscribeBounded allows consumers that can reset to use a smaller event queue.
+func (b *Bus) SubscribeBounded(filter func(Event) bool, limit int) *Subscription {
+	s := &Subscription{C: make(chan Event, limit), bus: b, filter: filter}
 	b.mu.Lock()
 	b.subs[s] = struct{}{}
 	b.mu.Unlock()
@@ -81,6 +89,7 @@ func (s *Subscription) Dropped() bool {
 func (b *Bus) publish(ev Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.markDirty(ev.Kind, ev.Machine)
 	for s := range b.subs {
 		if s.filter != nil && !s.filter(ev) {
 			continue
@@ -92,5 +101,102 @@ func (b *Bus) publish(ev Event) {
 			delete(b.subs, s)
 			close(s.C)
 		}
+	}
+}
+
+// DirtySubscription coalesces keys without retaining event payloads. An
+// overflow discards the batch and requires a full authoritative read.
+type DirtySubscription struct {
+	Wake <-chan struct{}
+
+	bus      *Bus
+	wake     chan struct{}
+	match    func(kind, key string) (string, bool)
+	keys     map[string]struct{}
+	overflow bool
+}
+
+const dirtyKeyLimit = 1024
+
+// SubscribeDirty registers before the caller's initial source read. match
+// runs under the Bus lock and must only match or transform the supplied key.
+func (b *Bus) SubscribeDirty(match func(kind, key string) (string, bool)) *DirtySubscription {
+	wake := make(chan struct{}, 1)
+	s := &DirtySubscription{Wake: wake, wake: wake, bus: b, match: match}
+	b.mu.Lock()
+	b.dirty[s] = struct{}{}
+	b.mu.Unlock()
+	return s
+}
+
+func (s *DirtySubscription) Close() {
+	s.bus.mu.Lock()
+	delete(s.bus.dirty, s)
+	s.bus.mu.Unlock()
+}
+
+func (s *DirtySubscription) Take() (keys []string, rebuild bool) {
+	s.bus.mu.Lock()
+	defer s.bus.mu.Unlock()
+	select {
+	case <-s.wake:
+	default:
+	}
+	for key := range s.keys {
+		keys = append(keys, key)
+	}
+	rebuild = s.overflow
+	s.keys, s.overflow = nil, false
+	return keys, rebuild
+}
+
+// WakePending preserves a pending batch when a worker stops after receiving
+// its wake signal but before taking the keys.
+func (s *DirtySubscription) WakePending() {
+	s.bus.mu.Lock()
+	defer s.bus.mu.Unlock()
+	if len(s.keys) != 0 || s.overflow {
+		s.signal()
+	}
+}
+
+func (s *DirtySubscription) signal() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *DirtySubscription) Overflowed() bool {
+	s.bus.mu.Lock()
+	defer s.bus.mu.Unlock()
+	return s.overflow
+}
+
+// MarkDirty signals projections without publishing a legacy broadcast. State
+// owners call it after committing the change, including for private scopes.
+func (b *Bus) MarkDirty(kind, key string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.markDirty(kind, key)
+}
+
+func (b *Bus) markDirty(kind, key string) {
+	for s := range b.dirty {
+		if s.overflow {
+			continue
+		}
+		key, relevant := s.match(kind, key)
+		if !relevant {
+			continue
+		}
+		if s.keys == nil {
+			s.keys = make(map[string]struct{})
+		}
+		s.keys[key] = struct{}{}
+		if len(s.keys) > dirtyKeyLimit {
+			s.keys, s.overflow = nil, true
+		}
+		s.signal()
 	}
 }
