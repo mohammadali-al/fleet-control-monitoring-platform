@@ -1,7 +1,7 @@
 ---
 id: T-0116
 title: monitor-overlay-group-by-shot
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/hooks/useMonitor.js, web/src/pages/MonitorPage.jsx, web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
 after: [T-0115]
