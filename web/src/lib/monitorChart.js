@@ -452,7 +452,8 @@ export function panLiveViewport(options, deltaMs, width) {
 }
 
 export function wheelPanPixels(event, pageWidth) {
-  const delta = event.shiftKey && !event.deltaX ? event.deltaY : event.deltaX;
+  // deltaX (trackpad horizontal) wins; otherwise a plain or Shift vertical wheel pans too.
+  const delta = event.deltaX || event.deltaY;
   const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? pageWidth : 1;
   return delta * unit;
 }

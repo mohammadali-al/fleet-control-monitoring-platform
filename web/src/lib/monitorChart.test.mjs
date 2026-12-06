@@ -76,7 +76,11 @@ test('Pause freezes bounded sample arrays, commands and intervals while browsing
 
 test('wheel units and vertical page scrolling', () => {
   const event = { deltaMode: 0, deltaX: 0, deltaY: 10, shiftKey: false };
-  assert.equal(wheelPanPixels(event, 600), 0);
+  assert.equal(wheelPanPixels(event, 600), 10);
+  assert.equal(wheelPanPixels({ ...event, deltaY: -10 }, 600), -10);
+  assert.equal(wheelPanPixels({ ...event, deltaX: 3, deltaY: 99 }, 600), 3);
+  assert.equal(wheelPanPixels({ ...event, deltaY: 2, deltaMode: 1 }, 600), 32);
+  assert.equal(wheelPanPixels({ ...event, deltaY: 1, deltaMode: 2 }, 600), 600);
   assert.equal(wheelPanPixels({ ...event, shiftKey: true }, 600), 10);
   assert.equal(wheelPanPixels({ ...event, deltaX: -2, deltaMode: 1 }, 600), -32);
   assert.equal(wheelPanPixels({ ...event, deltaX: 1, deltaMode: 2 }, 600), 600);

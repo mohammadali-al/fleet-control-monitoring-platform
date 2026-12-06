@@ -14,3 +14,15 @@ Live button appear only when detached). Removed the `.mchart-note` nav hint from
 updated: Phase 2 must remove that paragraph entirely. Still Phase 1 only; no web/src, CSS or bundle edits.
 
 <!-- wf: commits=see-git-log left=- tests=none:n/a blocked=no -->
+
+## Doer entry (Phase 2)
+Implemented to match the approved sample. `wheelPanPixels`: `deltaX || deltaY` (deltaMode scaling kept; up = back in
+time, via existing `queue` sign). MonitorPage: indicator-only `.mchart-scroll` + thumb inside `#mon-plot`, rendered
+only when `!viewport.following`; track = `extent.earliest`..`renderNow`, thumb = `[liveBounds.xMin, xMax]` as
+left/width %; positioned from `liveChartRef.area()` (CSS fallback 76/10/26px), `pointer-events:none`. Nav-hint
+`.mchart-note` paragraph removed entirely and the `navigationDescription="mon-navigation"` prop dropped (no dangling
+aria-describedby; MonitorChart.jsx untouched). CSS added to `components.css`; both bundles rebuilt
+(`cd web && node build.mjs`). Unit test extended (9 pass). `scripts/build.sh` and `scripts/test.sh server` pass.
+No headless/check-app harness exists, so no visual check. useMonitor.js and T-0112 helpers untouched.
+
+<!-- wf: commits=see-git-log left=web/node_modules tests=server:pass blocked=no -->

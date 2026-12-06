@@ -262,6 +262,7 @@ export function MonitorPage() {
   const { theme } = useTheme();
   const palette = useChartPalette();
   const liveChartRef = useRef(null);
+  const livePlotRef = useRef(null);
   const histChartRef = useRef(null);
   const { summary: machinesSummary, machines } = useMachines();
   const {
@@ -1512,7 +1513,7 @@ export function MonitorPage() {
                   onToggleProbe={toggleProbe}
                 />
               </figcaption>
-              <div className="mchart" id="mon-plot">
+              <div className="mchart" id="mon-plot" ref={livePlotRef}>
                 <div className="mchart-live-controls">
                   {(!viewport.following || paused) && (
                     <button className="btn mchart-live" type="button" id="m-live" onClick={returnLive}
@@ -1522,7 +1523,6 @@ export function MonitorPage() {
                 <MonitorChart
                   ref={liveChartRef}
                   onPan={extent.earliest == null ? undefined : panLive}
-                  navigationDescription="mon-navigation"
                   datasets={liveView.datasets}
                   palette={palette}
                   xMin={liveView.xMin}
@@ -1537,6 +1537,23 @@ export function MonitorPage() {
                   onTip={onChartTip}
                   label="Response time chart: one line per monitor agent and probe type"
                 />
+                {!viewport.following && extent.earliest != null && (() => {
+                  const total = renderNow - extent.earliest;
+                  if (total <= 0) return null;
+                  const clamp = (v) => Math.max(0, Math.min(100, v));
+                  const left = clamp(((liveBounds.xMin - extent.earliest) / total) * 100);
+                  const width = Math.min(100 - left, clamp(((liveBounds.xMax - liveBounds.xMin) / total) * 100));
+                  const area = liveChartRef.current?.area();
+                  const host = livePlotRef.current;
+                  const style = area && host
+                    ? { left: `${area.left}px`, right: `${Math.max(0, host.clientWidth - area.right)}px`, bottom: `${Math.max(0, host.clientHeight - area.bottom)}px` }
+                    : undefined;
+                  return (
+                    <div className="mchart-scroll" id="mon-scroll" aria-hidden="true" style={style}>
+                      <div className="mchart-scroll__thumb" style={{ left: `${left}%`, width: `${width}%` }} />
+                    </div>
+                  );
+                })()}
                 <div className="chart-ph__label" id="mon-empty" hidden={!liveError && liveView.allLen > 0}>
                   <span>
                     {liveError ||
@@ -1546,10 +1563,6 @@ export function MonitorPage() {
                   </span>
                 </div>
               </div>
-              <p className="mchart-note" id="mon-navigation">
-                Drag horizontally, scroll horizontally or Shift+scroll to pan. Focus the chart and use Left/Right.
-                {' '}Live retains up to 10 min; choose History for earlier data.
-              </p>
               <div
                 className="ovl"
                 style={{ marginLeft: `${PLOT_INSET_L}px`, marginRight: `${PLOT_INSET_R}px` }}

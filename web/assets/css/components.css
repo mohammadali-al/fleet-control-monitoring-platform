@@ -604,4 +604,6 @@ details[open] > summary > .icon { transform: rotate(180deg); }
 .mchart-mark--warn b { color: var(--warn); }
 .mchart-rt { display: inline-flex; align-items: center; gap: 0.3rem; }
 .mchart-rt__dot { width: 0.7rem; height: 0.7rem; flex: none; border-radius: 50%; }
+.mchart-scroll { position: absolute; left: 76px; right: 10px; bottom: 26px; height: 6px; z-index: 2; border-radius: 3px; pointer-events: none; background: color-mix(in srgb, var(--text) 6%, transparent); }
+.mchart-scroll__thumb { position: absolute; top: 0; bottom: 0; border-radius: 3px; background: color-mix(in srgb, var(--text) 32%, transparent); }
 .mchart-note { margin: var(--sp-1) 0 0; font-size: var(--fs-xs); color: var(--text-muted); }
