@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   retainedExtent, liveViewport, panLiveViewport, freezeLiveView, wheelPanPixels,
-  buildDatasets, liveYSuggestedMax, rtBand, createMonitorChart, PLOT_INSET_L, PLOT_INSET_R,
+  buildDatasets, serverNowFrom, mergeTailSnapshot, liveYSuggestedMax, rtBand, createMonitorChart, PLOT_INSET_L, PLOT_INSET_R,
 } from './monitorChart.js';
 
 const now = 1_000_000;
@@ -148,4 +148,39 @@ test('mergeLiveSeries dedups by t, keeps ws tail, sorts, trims, preserves nulls'
   assert.equal(existing.a.points.length, 3);
   const n = mergePoints([{ t: 2000, ms: null, ok: false }], [], 0);
   assert.equal(n[0].ms, null);
+});
+
+test('serverNowFrom anchors to the server clock and falls back before a snapshot', () => {
+  assert.equal(serverNowFrom({ serverNowMs: 0, recvClientMs: 0 }, 5000), 5000);
+  assert.equal(serverNowFrom(null, 5000), 5000);
+  // viewer clock 10 minutes fast: only elapsed time matters, not the absolute value
+  const ref = { serverNowMs: 1_000_000, recvClientMs: 1_600_000 };
+  assert.equal(serverNowFrom(ref, 1_600_000), 1_000_000);
+  assert.equal(serverNowFrom(ref, 1_607_500), 1_007_500);
+});
+
+test('mergeTailSnapshot keeps overlay context and refreshes command status', () => {
+  const prev = {
+    windowSec: 600, snapNowMs: 1000000, intervals: [{ startMs: 1, endMs: 2 }],
+    commands: [
+      { session: 'a', startMs: 100, endMs: null, packets: 1, interval_packets: [1, null] },
+      { session: 'old', startMs: 1, endMs: 2, packets: 0, interval_packets: [0, 0] },
+    ],
+  };
+  const tail = {
+    windowSec: 70, snapNowMs: 1000000 + 700000, agents: ['x'], intervals: [{ startMs: 9, endMs: 10 }],
+    commands: [
+      { session: 'a', startMs: 100, endMs: 1500000, packets: 5, interval_packets: [9] },
+      { session: 'b', startMs: 1600000, endMs: null, packets: null, interval_packets: [null] },
+    ],
+  };
+  const out = mergeTailSnapshot(prev, tail, 600000);
+  assert.equal(out.windowSec, 600);
+  assert.deepEqual(out.intervals, prev.intervals);
+  assert.deepEqual(out.agents, ['x']);
+  assert.deepEqual(out.commands.map((c) => c.session), ['a', 'b']); // 'old' expired
+  assert.equal(out.commands[0].endMs, 1500000);
+  assert.deepEqual(out.commands[0].interval_packets, [1, null]);
+  assert.equal(out.commands[1].interval_packets, null);
+  assert.equal(out.commands[1].packets, null);
 });

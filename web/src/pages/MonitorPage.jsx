@@ -572,8 +572,6 @@ export function MonitorPage() {
   const histChartRef = useRef(null);
   const { summary: machinesSummary, machines } = useMachines();
   const {
-    win: fetchWin,
-    setWin: setFetchWin,
     paused,
     togglePause,
     noBackend,
@@ -581,7 +579,7 @@ export function MonitorPage() {
     liveSnapshot,
     liveError,
     renderTick,
-    loadLive,
+    serverNow,
     config,
     configLoaded,
     configError,
@@ -595,12 +593,8 @@ export function MonitorPage() {
   const [win, setWin] = useState(60);
   const [viewport, setViewport] = useState({ following: true, viewMax: null });
   const [frozen, setFrozen] = useState(null);
-  // useMonitor owns polling; its window always retains ten minutes. Repair the
-  // initial 60s response if it races and arrives after the first 600s response.
-  useEffect(() => { setFetchWin(600); }, [setFetchWin]);
-  useEffect(() => {
-    if (fetchWin === 600 && liveSnapshot.snapNowMs && liveSnapshot.windowSec < 600) loadLive(600);
-  }, [fetchWin, liveSnapshot, loadLive]);
+  // useMonitor owns loading: visible 60 s first, one background 10-minute
+  // backfill, then recent-tail resyncs. The live clock is server-anchored.
 
   const [activeTab, setActiveTab] = useState('live'); // 'live' | 'history' | 'grafana' | 'cfg'
   const tabRefs = useRef({});
@@ -706,10 +700,10 @@ export function MonitorPage() {
   }, [tip]);
 
   // Advance only on display ticks or explicit navigation, keeping tooltips stable.
-  const nowRef = useRef({ key: '', now: Date.now() });
+  const nowRef = useRef({ key: '', now: serverNow() });
   const nowKey = `${renderTick}|${paused}|${win}`;
   if (!paused && nowRef.current.key !== nowKey) {
-    nowRef.current = { key: nowKey, now: Date.now() };
+    nowRef.current = { key: nowKey, now: serverNow() };
   }
   const renderNow = frozen ? frozen.now : nowRef.current.now;
   const displaySnapshot = frozen ? frozen.snapshot : liveSnapshot;
@@ -736,14 +730,14 @@ export function MonitorPage() {
     if (!paused) setFrozen(freezeLiveView(seriesMapRef.current, liveSnapshot, renderNow));
     else {
       setFrozen(null);
-      nowRef.current = { key: '', now: Date.now() };
+      nowRef.current = { key: '', now: serverNow() };
     }
     setTip(null);
     togglePause();
   };
   const returnLive = () => {
     setFrozen(null);
-    nowRef.current = { key: '', now: Date.now() };
+    nowRef.current = { key: '', now: serverNow() };
     setViewport({ following: true, viewMax: null });
     setTip(null);
     if (paused) togglePause();

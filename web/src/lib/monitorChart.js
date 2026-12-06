@@ -498,3 +498,47 @@ export function mergeLiveSeries(existingMap, incomingSeries, cutoffMs) {
   });
   return next;
 }
+
+/**
+ * Server-anchored "now": the snapshot's server clock advanced by the real
+ * elapsed client time since it was received. ref = { serverNowMs, recvClientMs }.
+ * Falls back to clientNowMs before any snapshot (empty ref). The viewer's
+ * absolute clock therefore never decides what is in-window.
+ */
+export function serverNowFrom(ref, clientNowMs) {
+  if (!ref || !ref.serverNowMs) return clientNowMs;
+  return ref.serverNowMs + (clientNowMs - ref.recvClientMs);
+}
+
+/**
+ * Fold a recent-tail (small window) snapshot into the previous snapshot.
+ * Server metadata (agents/job/jobs/targets/now) is taken from the tail;
+ * the window-dependent overlay metadata is merged so a short response never
+ * shrinks the retained overlay context: intervals stay from the last full
+ * snapshot, commands merge by session (tail wins on status fields, the
+ * prior per-interval packets are kept; new sessions carry null per-interval
+ * packets since the tail's interval indices do not match). Expired finished
+ * commands are dropped. Nulls pass through unchanged (T-0106).
+ */
+export function mergeTailSnapshot(prev, tail, retainMs) {
+  const base = prev || {};
+  const keepIntervals = Array.isArray(base.intervals) && base.intervals.length > 0;
+  const prior = new Map((base.commands || []).map((c) => [c.session, c]));
+  const cutoff = tail.snapNowMs - retainMs;
+  const merged = new Map();
+  prior.forEach((c, k) => {
+    if (c.endMs == null || c.endMs >= cutoff) merged.set(k, c);
+  });
+  (tail.commands || []).forEach((c) => {
+    const old = prior.get(c.session);
+    let ip = c.interval_packets;
+    if (keepIntervals) ip = old ? old.interval_packets : null;
+    merged.set(c.session, { ...c, interval_packets: ip });
+  });
+  return {
+    ...tail,
+    windowSec: base.windowSec || tail.windowSec,
+    intervals: keepIntervals ? base.intervals : tail.intervals,
+    commands: Array.from(merged.values()).sort((a, b) => a.startMs - b.startMs),
+  };
+}

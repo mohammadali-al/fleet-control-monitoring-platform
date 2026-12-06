@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { useEvents } from '../lib/events';
-import { mergeLiveSeries, mergePoints } from '../lib/monitorChart';
+import { mergeLiveSeries, mergePoints, mergeTailSnapshot, serverNowFrom } from '../lib/monitorChart';
 
 const MAX_RETAIN_MS = 600000; // 10 minutes, matching legacy live.js
+const VISIBLE_WINDOW_SEC = 60; // first paint: the visible window only
+const BACKFILL_WINDOW_SEC = 600; // one-shot background fill of the retention buffer
+const RESYNC_WINDOW_SEC = 70; // steady-state resync: recent tail only (> 30 s fallback gap + margin)
 
 function keyOf(p) {
   return `${p.agent}\u0000${p.target}`;
@@ -43,6 +46,13 @@ export function useMonitor() {
   const winRef = useRef(win);
   const debounceRef = useRef(0);
   const dirtyRef = useRef(false);
+  // Server-time reference: the snapshot's own clock plus the client instant it
+  // arrived, so live windows/retention follow server time, not the viewer clock.
+  const serverClockRef = useRef({ serverNowMs: 0, recvClientMs: 0 });
+  // True while the buffer holds no trustworthy history (before the first full
+  // load and after a 503 reset); the next resync then takes the full path.
+  const needFullRef = useRef(true);
+  const serverNow = useCallback(() => serverNowFrom(serverClockRef.current, Date.now()), []);
 
   pausedRef.current = paused;
   winRef.current = win;
@@ -55,7 +65,11 @@ export function useMonitor() {
     };
   }, []);
 
-  const loadLive = useCallback(async (overrideWin) => {
+  // opts.tail: a recent-tail resync. Series merge by timestamp; the window-
+  // dependent overlay metadata (commands/intervals) is merged, not replaced, so
+  // a 70 s response never shrinks the 10-minute overlay context.
+  const loadLive = useCallback(async (overrideWin, opts) => {
+    const tail = !!(opts && opts.tail);
     const w = overrideWin ?? winRef.current;
     const r = await api('GET', `/api/monitor/live?window=${w}`);
     if (!mountedRef.current) return;
@@ -64,6 +78,8 @@ export function useMonitor() {
       setNoBackend(true);
       setLiveError('');
       seriesMapRef.current = {};
+      serverClockRef.current = { serverNowMs: 0, recvClientMs: 0 };
+      needFullRef.current = true;
       setLiveSnapshot({
         snapNowMs: Date.now(),
         windowSec: w,
@@ -99,9 +115,12 @@ export function useMonitor() {
         })),
       };
     });
-    seriesMapRef.current = mergeLiveSeries(seriesMapRef.current, nextSeries, Date.now() - MAX_RETAIN_MS);
-    setLiveSnapshot({
-      snapNowMs: d.now ? new Date(d.now).getTime() : Date.now(),
+    const serverNowMs = d.now ? new Date(d.now).getTime() : 0;
+    if (serverNowMs) serverClockRef.current = { serverNowMs, recvClientMs: Date.now() };
+    const snapNowMs = serverNowMs || Date.now();
+    seriesMapRef.current = mergeLiveSeries(seriesMapRef.current, nextSeries, snapNowMs - MAX_RETAIN_MS);
+    const snap = {
+      snapNowMs,
       windowSec: d.window_sec || w,
       agents: Array.isArray(d.agents) ? d.agents : [],
       job: d.job || null,
@@ -133,9 +152,29 @@ export function useMonitor() {
         packets: iv.packets ?? 0,
         packetsKnown: iv.packets_known !== false,
       })),
-    });
+    };
+    if (tail) setLiveSnapshot((prev) => mergeTailSnapshot(prev, snap, MAX_RETAIN_MS));
+    else {
+      needFullRef.current = false;
+      setLiveSnapshot(snap);
+    }
     dirtyRef.current = true;
   }, []);
+
+  // Full path (open, job change, 503 recovery): paint the visible 60 s first,
+  // then backfill the rest of the retention once, in the background.
+  const loadFull = useCallback(async () => {
+    await loadLive(VISIBLE_WINDOW_SEC);
+    if (!mountedRef.current || needFullRef.current) return; // 503 / error: nothing to backfill yet
+    await loadLive(BACKFILL_WINDOW_SEC);
+  }, [loadLive]);
+
+  // Steady-state resync: a small recent tail that merges (dedup by t). History
+  // already held is never re-fetched; an emptied buffer takes the full path.
+  const loadTail = useCallback(() => {
+    if (needFullRef.current) return loadFull();
+    return loadLive(RESYNC_WINDOW_SEC, { tail: true });
+  }, [loadLive, loadFull]);
 
   const loadConfig = useCallback(async () => {
     const r = await api('GET', '/api/monitor/config');
@@ -160,16 +199,16 @@ export function useMonitor() {
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
     debounceRef.current = window.setTimeout(() => {
       debounceRef.current = 0;
-      if (!pausedRef.current) loadLive();
+      if (!pausedRef.current) loadTail();
       loadConfig();
     }, 300);
-  }, [loadLive, loadConfig]);
+  }, [loadTail, loadConfig]);
 
   // Initial load, then the websocket is the primary live source. A single
   // throttled (1 s) render driver; resyncs below are safety nets that MERGE.
   useEffect(() => {
-    loadLive(win);
-  }, [win, loadLive]);
+    loadFull();
+  }, [loadFull]);
 
   useEffect(() => {
     loadConfig();
@@ -183,12 +222,12 @@ export function useMonitor() {
     }, 1000);
     // Slow fallback resync in case the socket silently stalls (merge only).
     const slowIv = window.setInterval(() => {
-      if (!pausedRef.current && !document.hidden) loadLive();
+      if (!pausedRef.current && !document.hidden) loadTail();
     }, 30000);
     // One merge + exactly one render when the tab becomes visible again.
     const onVis = () => {
       if (!document.hidden && !pausedRef.current) {
-        loadLive();
+        loadTail();
         dirtyRef.current = false;
         setRenderTick((t) => t + 1);
       }
@@ -199,7 +238,7 @@ export function useMonitor() {
       window.clearInterval(slowIv);
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [loadLive, loadConfig]);
+  }, [loadTail, loadConfig]);
 
   // Subscribe to shell /ws/events for monitor agent online/offline updates.
   useEvents(
@@ -209,7 +248,7 @@ export function useMonitor() {
       }
     },
     () => {
-      if (!pausedRef.current) loadLive();
+      if (!pausedRef.current) loadTail();
       loadConfig();
     }
   );
@@ -230,7 +269,7 @@ export function useMonitor() {
         const again = attempt > 0;
         attempt = 0;
         if (again && !pausedRef.current) {
-          loadLive();
+          loadTail();
         }
       };
       ws.onmessage = (ev) => {
@@ -241,8 +280,7 @@ export function useMonitor() {
           return;
         }
         if (!m || m.type !== 'samples') return;
-        const now = Date.now();
-        const cutoff = now - MAX_RETAIN_MS;
+        const cutoff = serverNow() - MAX_RETAIN_MS;
         const map = seriesMapRef.current;
         (m.points || []).forEach((p) => {
           const k = keyOf(p);
@@ -274,17 +312,17 @@ export function useMonitor() {
       if (timer) window.clearTimeout(timer);
       if (ws) ws.close();
     };
-  }, [noBackend, loadLive]);
+  }, [noBackend, loadTail, serverNow]);
 
   const togglePause = useCallback(() => {
     setPaused((was) => {
       const next = !was;
       if (!next) {
-        loadLive();
+        loadTail();
       }
       return next;
     });
-  }, [loadLive]);
+  }, [loadTail]);
 
   const saveSettings = useCallback(async (payload) => {
     const r = await api('POST', '/api/monitor/settings', payload);
@@ -295,26 +333,26 @@ export function useMonitor() {
   const createJob = useCallback(async (payload) => {
     const r = await api('POST', '/api/monitor/jobs', payload);
     if (r.ok) {
-      await Promise.all([loadConfig(), loadLive()]);
+      await Promise.all([loadConfig(), loadFull()]);
     }
     return r;
-  }, [loadConfig, loadLive]);
+  }, [loadConfig, loadFull]);
 
   const updateJob = useCallback(async (id, payload) => {
     const r = await api('POST', `/api/monitor/jobs/${encodeURIComponent(id)}`, payload);
     if (r.ok) {
-      await Promise.all([loadConfig(), loadLive()]);
+      await Promise.all([loadConfig(), loadFull()]);
     }
     return r;
-  }, [loadConfig, loadLive]);
+  }, [loadConfig, loadFull]);
 
   const deleteJob = useCallback(async (id) => {
     const r = await api('POST', `/api/monitor/jobs/${encodeURIComponent(id)}/delete`, {});
     if (r.ok) {
-      await Promise.all([loadConfig(), loadLive()]);
+      await Promise.all([loadConfig(), loadFull()]);
     }
     return r;
-  }, [loadConfig, loadLive]);
+  }, [loadConfig, loadFull]);
 
   const setTargetInterval = useCallback(async (jobId, targetId, intervalMs) => {
     return api('POST', `/api/monitor/jobs/${encodeURIComponent(jobId)}/interval`, {
@@ -335,6 +373,7 @@ export function useMonitor() {
     liveError,
     renderTick,
     loadLive,
+    serverNow,
     config,
     configLoaded,
     configError,
