@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { useEvents } from '../lib/events';
+import { mergeLiveSeries, mergePoints } from '../lib/monitorChart';
 
 const MAX_RETAIN_MS = 600000; // 10 minutes, matching legacy live.js
 
@@ -41,7 +42,7 @@ export function useMonitor() {
   const pausedRef = useRef(paused);
   const winRef = useRef(win);
   const debounceRef = useRef(0);
-  const wsDebounceRef = useRef(0);
+  const dirtyRef = useRef(false);
 
   pausedRef.current = paused;
   winRef.current = win;
@@ -51,7 +52,6 @@ export function useMonitor() {
     return () => {
       mountedRef.current = false;
       if (debounceRef.current) window.clearTimeout(debounceRef.current);
-      if (wsDebounceRef.current) window.clearTimeout(wsDebounceRef.current);
     };
   }, []);
 
@@ -99,7 +99,7 @@ export function useMonitor() {
         })),
       };
     });
-    seriesMapRef.current = nextSeries;
+    seriesMapRef.current = mergeLiveSeries(seriesMapRef.current, nextSeries, Date.now() - MAX_RETAIN_MS);
     setLiveSnapshot({
       snapNowMs: d.now ? new Date(d.now).getTime() : Date.now(),
       windowSec: d.window_sec || w,
@@ -132,7 +132,7 @@ export function useMonitor() {
         packetsKnown: iv.packets_known !== false,
       })),
     });
-    setRenderTick((t) => t + 1);
+    dirtyRef.current = true;
   }, []);
 
   const loadConfig = useCallback(async () => {
@@ -163,26 +163,39 @@ export function useMonitor() {
     }, 300);
   }, [loadLive, loadConfig]);
 
-  // Initial load + 5s snapshot poll + 1s render tick (when not paused).
+  // Initial load, then the websocket is the primary live source. A single
+  // throttled (1 s) render driver; resyncs below are safety nets that MERGE.
   useEffect(() => {
     loadLive(win);
   }, [win, loadLive]);
 
   useEffect(() => {
     loadConfig();
-    const pollIv = window.setInterval(() => {
-      if (!pausedRef.current && !document.hidden) {
-        loadLive();
-      }
-    }, 5000);
+    // Render driver: keeps the time axis advancing while following live and
+    // picks up buffer changes (dirty). Never fires while paused/hidden.
     const tickIv = window.setInterval(() => {
       if (!pausedRef.current && !document.hidden) {
+        dirtyRef.current = false;
         setRenderTick((t) => t + 1);
       }
     }, 1000);
+    // Slow fallback resync in case the socket silently stalls (merge only).
+    const slowIv = window.setInterval(() => {
+      if (!pausedRef.current && !document.hidden) loadLive();
+    }, 30000);
+    // One merge + exactly one render when the tab becomes visible again.
+    const onVis = () => {
+      if (!document.hidden && !pausedRef.current) {
+        loadLive();
+        dirtyRef.current = false;
+        setRenderTick((t) => t + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
     return () => {
-      window.clearInterval(pollIv);
       window.clearInterval(tickIv);
+      window.clearInterval(slowIv);
+      document.removeEventListener('visibilitychange', onVis);
     };
   }, [loadLive, loadConfig]);
 
@@ -206,15 +219,6 @@ export function useMonitor() {
     let attempt = 0;
     let timer = 0;
     let ws = null;
-
-    function scheduleRender() {
-      if (wsDebounceRef.current) return;
-      wsDebounceRef.current = window.setTimeout(() => {
-        wsDebounceRef.current = 0;
-        if (!mountedRef.current || pausedRef.current) return;
-        setRenderTick((t) => t + 1);
-      }, 250);
-    }
 
     function connect() {
       if (closed) return;
@@ -251,12 +255,9 @@ export function useMonitor() {
             };
           }
           if (p.history_key) s.history_key = p.history_key;
-          s.points.push({ t: new Date(p.t).getTime(), ms: p.ms, ok: p.ok, status: p.status || 0, error: p.error || '' });
-          if (s.points.length > 500) {
-            s.points = s.points.filter((pt) => pt.t >= cutoff);
-          }
+          s.points = mergePoints(s.points, [{ t: new Date(p.t).getTime(), ms: p.ms, ok: p.ok, status: p.status || 0, error: p.error || '' }], cutoff);
         });
-        scheduleRender();
+        dirtyRef.current = true;
       };
       ws.onclose = () => {
         if (closed) return;

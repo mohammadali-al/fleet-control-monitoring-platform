@@ -129,3 +129,19 @@ test('Chart uses visible bounds, plot insets and four threshold zones at each dr
   assert.ok(fills.every((f) => f.rect[0] === PLOT_INSET_L && f.rect[2] === 600));
   control.destroy(); assert.equal(chart.destroyed, true);
 });
+
+import { mergeLiveSeries, mergePoints } from './monitorChart.js';
+
+const mk = (t, ms = 1) => ({ t, ms, ok: true, status: 0, error: '' });
+
+test('mergeLiveSeries dedups by t, keeps ws tail, sorts, trims, preserves nulls', () => {
+  const existing = { a: { agent: 'x', target: 'y', points: [mk(5000), mk(9000), mk(100)] } };
+  const incoming = { a: { agent: 'x', target: 'y', points: [mk(7000), mk(5000, 42), mk(6000)] }, b: { points: [mk(8000)] } };
+  const out = mergeLiveSeries(existing, incoming, 1000);
+  assert.deepEqual(out.a.points.map((p) => p.t), [5000, 6000, 7000, 9000]);
+  assert.equal(out.a.points[0].ms, 42);
+  assert.equal(out.b.points.length, 1);
+  assert.equal(existing.a.points.length, 3);
+  const n = mergePoints([{ t: 2000, ms: null, ok: false }], [], 0);
+  assert.equal(n[0].ms, null);
+});

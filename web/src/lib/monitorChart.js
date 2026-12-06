@@ -465,3 +465,35 @@ export function freezeLiveView(map, snapshot, now) {
   });
   return { now, series, snapshot: structuredClone(snapshot) };
 }
+
+/**
+ * Union two point arrays, dedup by timestamp t (incoming wins), sort ascending
+ * by t, and drop points older than cutoffMs. Points are passed through
+ * unchanged (T-0106: nothing is coerced).
+ */
+export function mergePoints(existing, incoming, cutoffMs) {
+  const byT = new Map();
+  (existing || []).forEach((p) => { if (p.t >= cutoffMs) byT.set(p.t, p); });
+  (incoming || []).forEach((p) => { if (p.t >= cutoffMs) byT.set(p.t, p); });
+  return Array.from(byT.values()).sort((a, b) => a.t - b.t);
+}
+
+/**
+ * Merge a server snapshot (incomingSeries: { key: series }) into the existing
+ * buffer map without replacing it. Existing points newer than the snapshot
+ * (websocket-appended) survive. Returns a new map; inputs are not mutated.
+ */
+export function mergeLiveSeries(existingMap, incomingSeries, cutoffMs) {
+  const next = {};
+  const keys = new Set([...Object.keys(existingMap || {}), ...Object.keys(incomingSeries || {})]);
+  keys.forEach((k) => {
+    const old = (existingMap || {})[k];
+    const inc = (incomingSeries || {})[k];
+    const base = inc || old;
+    const points = mergePoints(old && old.points, inc && inc.points, cutoffMs);
+    if (!inc && points.length === 0) return;
+    next[k] = { ...base, points };
+    if (old && inc) next[k].history_key = inc.history_key || old.history_key;
+  });
+  return next;
+}
