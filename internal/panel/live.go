@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,7 +106,7 @@ func registerLiveStream(build func(*server) liveStream) {
 }
 
 func (h *liveRegistry) register(source liveStream) {
-	if !liveToken(source.name, 48) || (source.load == nil) == (source.appendRead == nil) ||
+	if !liveStreamName(source.name) || (source.load == nil) == (source.appendRead == nil) ||
 		(source.normalize != nil && source.authorize == nil) || h.streams[source.name].name != "" {
 		panic("invalid live stream registration")
 	}
@@ -499,6 +500,19 @@ func liveID() string {
 func liveSession(r *http.Request) string {
 	sum := sha256.Sum256([]byte("fleet-panel-live:" + operatorFrom(r)))
 	return hex.EncodeToString(sum[:])
+}
+
+// liveStreamName accepts token segments separated by single dots, up to 48 bytes total.
+func liveStreamName(s string) bool {
+	if len(s) == 0 || len(s) > 48 {
+		return false
+	}
+	for _, segment := range strings.Split(s, ".") {
+		if !liveToken(segment, 48) {
+			return false
+		}
+	}
+	return true
 }
 
 func liveToken(s string, max int) bool {

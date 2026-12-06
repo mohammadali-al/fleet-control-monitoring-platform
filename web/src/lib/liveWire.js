@@ -48,7 +48,8 @@ export const liveAdapters = {
 };
 
 export function describeLiveKey(stream, params, adapters = liveAdapters) {
-  if (typeof stream !== 'string' || !/^[\w-]{1,48}$/.test(stream)) return null;
+  // Require the actual end of input; JS's $ also matches before a final newline.
+  if (typeof stream !== 'string' || stream.length > 48 || !/^[\w-]+(?:\.[\w-]+)*(?![\s\S])/.test(stream)) return null;
   const adapter = Object.prototype.hasOwnProperty.call(adapters, stream) ? adapters[stream] : null;
   const scope = adapter?.normalize
     ? adapter.normalize(params)

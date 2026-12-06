@@ -117,6 +117,111 @@ func fetchLive(t *testing.T, ts *httptest.Server, path, user, etag string, statu
 	return resp.Header
 }
 
+func TestLiveStreamNames(t *testing.T) {
+	cases := []struct {
+		name  string
+		valid bool
+	}{
+		{"machines", true}, {"a.b", true}, {"a.b.c", true},
+		{"monitor.samples", true}, {"monitor.config", true}, {"monitor.overlays", true},
+		{"commands.list", true}, {"commands.output", true}, {"A_1.b-2", true},
+		{strings.Repeat("a", 48), true}, {"a." + strings.Repeat("b", 46), true},
+		{"", false}, {".", false}, {".a", false}, {"a.", false},
+		{"a..b", false}, {"a...b", false},
+		{strings.Repeat("a", 49), false}, {"a." + strings.Repeat("b", 47), false},
+		{"a/b", false}, {"a b", false}, {"a:b", false}, {"a?b", false},
+		{"a\\b", false}, {"a\u00e9.b", false}, {"a.b\n", false},
+		{"a.b\r", false}, {"a.b\u2028", false}, {"a.b\u2029", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := newLiveRegistry(nil)
+			panicked := false
+			func() {
+				defer func() { panicked = recover() != nil }()
+				reg.register(liveStream{name: tc.name, load: func(string, []string) (map[string]any, error) {
+					return nil, nil
+				}})
+			}()
+			if panicked == tc.valid {
+				t.Fatalf("registration panicked = %t, want %t", panicked, !tc.valid)
+			}
+			control := liveControl{Type: "live_subscribe", ID: "request", Stream: tc.name}
+			if got := control.valid(); got != tc.valid {
+				t.Fatalf("subscribe valid = %t, want %t", got, tc.valid)
+			}
+			var revision uint64 = 1
+			control.Epoch, control.Revision = "epoch", &revision
+			if got := control.valid(); got != tc.valid {
+				t.Fatalf("resume valid = %t, want %t", got, tc.valid)
+			}
+			if tc.valid {
+				source, key, status := reg.resolve(httptest.NewRequest(http.MethodGet, "/", nil), tc.name, "")
+				if status != http.StatusOK || source.name != tc.name || key.stream != tc.name {
+					t.Fatalf("resolve = %q, %+v, %d", source.name, key, status)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveNamespacedStreamSnapshotAndSubscribe(t *testing.T) {
+	e := newEnv(t)
+	_, ts := liveFixture(t, e, liveStream{
+		name: "monitor.samples",
+		load: func(string, []string) (map[string]any, error) {
+			return map[string]any{"sample": 1}, nil
+		},
+	})
+	c, ctx := liveDial(t, ts, "?live=1", "alice")
+	var hello struct {
+		Live struct{ Streams map[string]string }
+	}
+	liveRead(t, ctx, c, &hello)
+	if hello.Live.Streams["monitor.samples"] != "latest" {
+		t.Fatalf("advertised streams = %v", hello.Live.Streams)
+	}
+	liveSend(t, ctx, c, liveControl{Type: "live_subscribe", ID: "request", Stream: "monitor.samples"})
+	var ready liveReady
+	liveReadType(t, ctx, c, "live_ready", &ready)
+	var snap liveSnapshot
+	fetchLive(t, ts, "/api/live/monitor.samples", "alice", "", 200, &snap)
+	if ready.ID != "request" || snap.Epoch != ready.Epoch || snap.Revision != ready.Revision ||
+		len(snap.Items) != 1 || snap.Items[0].Key != "sample" {
+		t.Fatalf("ready = %+v, snapshot = %+v", ready, snap)
+	}
+	// Dots belong to stream names only; unscoped streams and page tokens stay strict.
+	fetchLive(t, ts, "/api/live/monitor.samples?scope=a.b", "alice", "", 400, nil)
+	fetchLive(t, ts, "/api/live/monitor.samples?page=a.b&offset=1", "alice", "", 400, nil)
+}
+
+func TestLiveNamespacedStreamsKeepOpaqueTokensStrict(t *testing.T) {
+	var revision uint64 = 1
+	for _, typ := range []string{"live_subscribe", "live_ack", "live_unsubscribe"} {
+		control := liveControl{Type: typ, ID: "request"}
+		if typ == "live_subscribe" {
+			control.Stream = "monitor.samples"
+		}
+		if typ != "live_unsubscribe" {
+			control.Epoch, control.Revision = "epoch", &revision
+		}
+		if !control.valid() {
+			t.Fatalf("baseline %s rejected", typ)
+		}
+		control.ID = "request.id"
+		if control.valid() {
+			t.Fatalf("%s accepted dotted ID", typ)
+		}
+		control.ID, control.Epoch = "request", "epoch.id"
+		if control.valid() {
+			t.Fatalf("%s accepted dotted epoch", typ)
+		}
+	}
+	if liveToken("a.b", 48) || liveToken("a.b", 32) {
+		t.Fatal("opaque token validation accepted a dot")
+	}
+}
+
 func TestLiveSocketMachinesAndExactLegacyFrames(t *testing.T) {
 	e := newEnv(t)
 	_, ts := liveFixture(t, e)

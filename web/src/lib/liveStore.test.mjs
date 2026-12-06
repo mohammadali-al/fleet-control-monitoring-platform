@@ -88,6 +88,65 @@ function legacy(request, items, version = 'old') {
 const ids = (store, desc = machines) => store.getSnapshot(desc).data?.machines?.map((row) => row.id);
 const types = (fixture, type) => fixture.sent.filter((message) => message.type === type);
 
+test('stream names accept token segments separated by single dots within 48 characters', () => {
+  const accepted = [
+    'machines', 'a.b', 'a.b.c', 'monitor.samples', 'monitor.config', 'monitor.overlays',
+    'commands.list', 'commands.output', 'A_1.b-2', 'a'.repeat(48), `a.${'b'.repeat(46)}`,
+  ];
+  for (const stream of accepted) {
+    const desc = describeLiveKey(stream);
+    assert.equal(desc?.stream, stream);
+    assert.equal(desc.scope, '');
+    assert.equal(desc.key, JSON.stringify([stream, '']));
+  }
+  const rejected = [
+    '', '.', '.a', 'a.', 'a..b', 'a...b', 'a'.repeat(49), `a.${'b'.repeat(47)}`,
+    'a/b', 'a b', 'a:b', 'a?b', 'a\\b', 'a\u00e9.b', 'a.b\n', 'a.b\r', 'a.b\u2028', 'a.b\u2029',
+    null, undefined, 42,
+  ];
+  for (const stream of rejected) assert.equal(describeLiveKey(stream), null, JSON.stringify(stream));
+});
+
+test('namespaced descriptors retain adapter and scope validation', () => {
+  const adapter = { normalize: (params) => params?.scope === 'private' ? 'private' : null };
+  const adapters = { 'monitor.samples': adapter };
+  const desc = describeLiveKey('monitor.samples', { scope: 'private' }, adapters);
+  assert.equal(desc.adapter, adapter);
+  assert.equal(desc.scope, 'private');
+  assert.equal(desc.key, JSON.stringify(['monitor.samples', 'private']));
+  assert.equal(describeLiveKey('monitor.samples', { scope: 'a.b' }, adapters), null);
+  assert.equal(describeLiveKey('monitor.samples', { unexpected: true }), null);
+  assert.equal(describeLiveKey('monitor.samples', { scope: 'a'.repeat(161) }), null);
+});
+
+test('namespaced streams subscribe and bootstrap without relaxing epoch or page tokens', async () => {
+  for (const invalid of [null, 'epoch', 'page']) {
+    const f = fixture();
+    const desc = describeLiveKey('monitor.samples');
+    const socket = f.link({ 'monitor.samples': 'latest' });
+    const release = f.store.subscribe(desc, () => {});
+    assert.equal(types(f, 'live_subscribe').at(-1).stream, 'monitor.samples');
+    socket.ready(1);
+    await flush();
+    assert.equal(f.requests[0].url.pathname, '/api/live/monitor.samples');
+    const fields = invalid === 'epoch' ? { epoch: 'a.b' }
+      : invalid === 'page' ? { page: 'a.b', next: 1 } : {};
+    snapshot(f.requests[0], 1, [machine('sample')], fields);
+    await flush();
+    const state = f.store.getSnapshot(desc);
+    if (invalid) {
+      assert.notEqual(state.status, 'ready');
+      assert.equal(state.data, initialLiveState.data);
+      assert.equal(f.requests.length, 1);
+    } else {
+      assert.equal(state.status, 'ready');
+      assert.equal(types(f, 'live_ack').at(-1).revision, 1);
+    }
+    release();
+    f.store.stop();
+  }
+});
+
 test('late consumers share one subscription, bootstrap, cache and safety timer', async () => {
   const f = fixture();
   const socket = f.link({ machines: 'latest' });

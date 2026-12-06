@@ -40,7 +40,7 @@ func (m liveControl) valid() bool {
 	}
 	switch m.Type {
 	case "live_subscribe":
-		return liveToken(m.Stream, 48) && (m.Epoch == "" && m.Revision == nil ||
+		return liveStreamName(m.Stream) && (m.Epoch == "" && m.Revision == nil ||
 			liveToken(m.Epoch, 32) && m.Revision != nil)
 	case "live_unsubscribe":
 		return m.Stream == "" && m.Scope == "" && m.Epoch == "" && m.Revision == nil
