@@ -1,7 +1,7 @@
 ---
 id: T-0141
 title: allow-namespaced-live-stream-names
-state: draft
+state: merged
 touches: [internal/panel/live.go, internal/panel/live_ws.go, internal/panel/live_test.go, web/src/lib/liveWire.js, web/src/lib/liveStore.test.mjs, web/assets/dist/app.js]
 tests: [server]
 after: [T-0133]
