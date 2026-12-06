@@ -1310,7 +1310,7 @@ export function MachinesPage() {
     setRefreshPaused(Boolean(openMenu));
   }, [openMenu, setRefreshPaused]);
 
-  // Enrolled machines polling + live updates.
+  // Enrolled machines: polling + removal invalidation; token consumption is checked separately.
   const refreshEnrolled = useCallback(async () => {
     if (enrollBusyRef.current) return;
     const r = await api('GET', '/api/enroll/machines');
@@ -1366,9 +1366,13 @@ export function MachinesPage() {
 
   useEvents(
     (msg) => {
-      if (msg && msg.type === 'machine') {
+      if (
+        msg?.type === 'machine_removed' ||
+        (msg?.type === 'machine' &&
+          msg.machine?.enrolled_via === 'token' &&
+          msg.machine.removed)
+      ) {
         refreshEnrolledSoon();
-        checkEnrollToken();
       }
     },
     refreshEnrolled
