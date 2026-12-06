@@ -24,6 +24,7 @@ import (
 type Backend interface {
 	Machines() []fleet.MachineInfo
 	Machine(id string) (fleet.MachineInfo, bool)
+	PublishMachine(id string)
 	Onboard(ctx context.Context, req fleet.OnboardRequest) (fleet.MachineInfo, *onboard.Result, error)
 	Reprovision(ctx context.Context, id string, creds fleet.Credentials) (fleet.MachineInfo, *onboard.Result, error)
 	Remove(ctx context.Context, id string, creds fleet.Credentials, skipRemote bool) error
@@ -426,6 +427,7 @@ func (s *server) setMachineGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("machine watchdog groups updated", "component", "panel", "operator", operatorFrom(r), "machine", id, "groups", groups)
 	info, _ := s.be.Machine(id)
+	s.be.PublishMachine(id)
 	writeJSON(w, http.StatusOK, map[string]any{"machine": info})
 }
 

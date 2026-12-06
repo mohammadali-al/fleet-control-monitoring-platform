@@ -23,6 +23,7 @@ type fakeHost struct {
 	reg       *registry.Registry
 	ca        *pki.CA
 	reconcile int
+	published []string
 	submitted []fleet.SubmitRequest
 	submitErr error
 }
@@ -30,6 +31,7 @@ type fakeHost struct {
 func (f *fakeHost) Registry() *registry.Registry { return f.reg }
 func (f *fakeHost) CA() *pki.CA                  { return f.ca }
 func (f *fakeHost) Reconcile()                   { f.reconcile++ }
+func (f *fakeHost) PublishMachine(id string)     { f.published = append(f.published, id) }
 func (f *fakeHost) Submit(r fleet.SubmitRequest) (string, error) {
 	f.submitted = append(f.submitted, r)
 	return "s1", f.submitErr

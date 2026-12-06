@@ -28,6 +28,7 @@ type enrollHost interface {
 	Registry() *registry.Registry
 	CA() *pki.CA
 	Reconcile()
+	PublishMachine(id string)
 	Submit(req fleet.SubmitRequest) (string, error)
 }
 
@@ -91,6 +92,7 @@ func newEnroll(s config.ServerConfig, dataDir string, h enrollHost, log *slog.Lo
 		CA: ca, Registry: reg,
 		Persist:        func() error { return store.Save(reg) },
 		Reconcile:      h.Reconcile,
+		Publish:        h.PublishMachine,
 		Runner:         fleetRunner{h},
 		ServiceControl: sc,
 		Binary:         enroll.BinaryDir(s.AgentBinaryDir, s.AgentBinaryPath, runtime.GOOS, runtime.GOARCH),

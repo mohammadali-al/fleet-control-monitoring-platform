@@ -72,6 +72,8 @@ type Config struct {
 	// Reconcile tells the fleet manager the registry changed so it starts or
 	// stops the machine's link (fleet.Manager.Reconcile); nil does nothing.
 	Reconcile func()
+	// Publish broadcasts a changed machine's current state; nil does nothing.
+	Publish func(id string)
 	// Runner executes Stop on the machine; nil makes Stop report that remote
 	// stop is unavailable (unless ServiceControl is set).
 	Runner Runner
@@ -296,6 +298,9 @@ func (s *Service) Enroll(req Request) (Result, error) {
 		return Result{}, err
 	}
 	s.reconcile()
+	if s.cfg.Publish != nil {
+		s.cfg.Publish(res.MachineID)
+	}
 	s.log.Info("machine enrolled", "component", "enroll", "machine", res.MachineID, "role", res.Role)
 	return res, nil
 }
@@ -417,12 +422,17 @@ func (s *Service) Stop(ctx context.Context, id string) error {
 		}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.cfg.Registry.Update(id, func(m *registry.Machine) { m.Stopped = true }); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.log.Info("agent stopped", "component", "enroll", "machine", id)
-	return s.persist()
+	err = s.persist()
+	s.mu.Unlock()
+	if s.cfg.Publish != nil {
+		s.cfg.Publish(id)
+	}
+	return err
 }
 
 // Start re-enables and starts the machine's service over the control channel.
@@ -437,12 +447,17 @@ func (s *Service) Start(ctx context.Context, id string) error {
 		return err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.cfg.Registry.Update(id, func(m *registry.Machine) { m.Stopped = false }); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	s.log.Info("agent started", "component", "enroll", "machine", id)
-	return s.persist()
+	err := s.persist()
+	s.mu.Unlock()
+	if s.cfg.Publish != nil {
+		s.cfg.Publish(id)
+	}
+	return err
 }
 
 // Detach revokes the machine's client certificate and forgets the machine: the
@@ -461,11 +476,15 @@ func (s *Service) Detach(_ context.Context, id string) error {
 		m.Provisioned, m.Online, m.Stopped = false, false, false
 		m.RevokedFingerprint = m.CertFingerprint
 	})
-	if err == nil {
+	changed := err == nil
+	if changed {
 		err = s.persist()
 	}
 	s.mu.Unlock()
 	s.reconcile() // even on a persist error: the in-memory revocation must take effect
+	if changed && s.cfg.Publish != nil {
+		s.cfg.Publish(id)
+	}
 	if err != nil {
 		return err
 	}

@@ -42,6 +42,7 @@ const (
 // eventMsg is one frame on /ws/events.
 //
 //	{"type":"machine","machine":{...}}
+//	{"type":"machine_removed","on":"<id>"}
 //	{"type":"command","event":"queued|running|refused|exited", ...}
 //	{"type":"chunk","session":..,"machine":..,"stream":"stdout|stderr","data":<base64>}
 type eventMsg struct {
@@ -50,7 +51,7 @@ type eventMsg struct {
 
 	Event   string            `json:"event,omitempty"`
 	Session string            `json:"session,omitempty"`
-	On      string            `json:"on,omitempty"` // machine id of a command
+	On      string            `json:"on,omitempty"` // machine id of a command or removal
 	Command string            `json:"command,omitempty"`
 	Mode    string            `json:"mode,omitempty"`
 	User    string            `json:"user,omitempty"`
@@ -70,6 +71,8 @@ func toEventMsg(ev fleet.Event) (eventMsg, bool) {
 	switch ev.Kind {
 	case fleet.EventMachine:
 		return eventMsg{Type: "machine", Machine: ev.Info}, ev.Info != nil
+	case fleet.EventMachineRemoved:
+		return eventMsg{Type: "machine_removed", On: ev.Machine}, true
 	case fleet.EventManeuver:
 		return eventMsg{Type: "maneuver", Maneuver: ev.Maneuver}, ev.Maneuver != nil
 	case fleet.EventExec:

@@ -894,6 +894,11 @@ func (m *Manager) poll() {
 	}
 }
 
+// PublishMachine broadcasts the current machine snapshot, if the machine exists.
+func (m *Manager) PublishMachine(id string) {
+	m.publishMachine(id)
+}
+
 func (m *Manager) publishMachine(id string) {
 	if info, ok := m.Machine(id); ok {
 		m.bus.publish(Event{Kind: EventMachine, Machine: id, Info: &info})
@@ -1120,6 +1125,7 @@ func (m *Manager) Delete(_ context.Context, id string) error {
 	}
 	m.reconcile() // drops any in-memory node/link for the id (none is expected)
 	m.persistRegistry()
+	m.bus.publish(Event{Kind: EventMachineRemoved, Machine: id})
 	return nil
 }
 
@@ -1671,6 +1677,10 @@ func (m *Manager) onExec(machine string, ev exec.Event) {
 		}
 	}
 	m.bus.publish(Event{Kind: EventExec, Machine: machine, Exec: &ev})
+	switch ev.Kind {
+	case exec.EventQueued, exec.EventRunning, exec.EventExited:
+		m.publishMachine(machine)
+	}
 }
 
 func (m *Manager) handleShellExec(ev exec.Event) {
@@ -2273,6 +2283,7 @@ func (m *Manager) handleWatchdogEvent(n *node, env channel.Envelope) {
 		autoReset = m.watchdogAutoReset(mc.ID, mc.Role)
 	}
 	now := time.Now()
+	changed := false
 	if err := m.cfg.Registry.Update(n.id, func(mc *registry.Machine) {
 		if mc.WatchdogState == nil {
 			mc.WatchdogState = &registry.WatchdogState{}
@@ -2281,11 +2292,15 @@ func (m *Manager) handleWatchdogEvent(n *node, env channel.Envelope) {
 			return
 		}
 		ApplyWatchdogEvent(mc.WatchdogState, ev, autoReset, now)
+		changed = true
 	}); err != nil {
 		m.log.Warn("update watchdog state", "component", "fleet", "machine", n.id, "err", err)
 		return
 	}
 	m.persistRegistry()
+	if changed {
+		m.publishMachine(n.id)
+	}
 }
 
 func (m *Manager) persistRegistry() {

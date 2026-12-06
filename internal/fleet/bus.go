@@ -8,9 +8,10 @@ import (
 
 // Event kinds published on the bus.
 const (
-	EventMachine  = "machine"  // a machine's state or registry entry changed
-	EventExec     = "exec"     // a command or shell event from a machine's queue
-	EventManeuver = "maneuver" // a maneuver run changed state or agent ACK/status updated
+	EventMachine        = "machine"         // a machine's state or registry entry changed
+	EventMachineRemoved = "machine_removed" // a machine's registry entry was permanently deleted
+	EventExec           = "exec"            // a command or shell event from a machine's queue
+	EventManeuver       = "maneuver"        // a maneuver run changed state or agent ACK/status updated
 )
 
 // Event is one thing the panel may want to push to a browser.
