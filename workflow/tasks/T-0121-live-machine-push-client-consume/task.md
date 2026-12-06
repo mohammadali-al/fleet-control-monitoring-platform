@@ -1,7 +1,7 @@
 ---
 id: T-0121
 title: live-machine-push-client-consume
-state: draft            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/hooks/useMachines.js, web/src/hooks/useMachineDetails.js, web/src/pages/MachinesPage.jsx]
 tests: []
 after: [T-0120]
