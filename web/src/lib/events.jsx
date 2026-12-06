@@ -5,6 +5,7 @@ const EventsContext = createContext(null);
 /**
  * Maintains a single /ws/events WebSocket connection at the persistent shell
  * level with exponential-capped reconnect so route changes never drop events.
+ * Dispatches (re)connect/resync on hello, once per connection including the first.
  */
 export function EventsProvider({ children }) {
   const eventListeners = useRef(new Set());
@@ -20,13 +21,10 @@ export function EventsProvider({ children }) {
       if (closed) return;
       const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
       ws = new WebSocket(`${proto}${window.location.host}/ws/events`);
+      let resynced = false;
 
       ws.onopen = () => {
-        const again = attempt > 0;
         attempt = 0;
-        if (again) {
-          reconnectListeners.current.forEach((fn) => fn());
-        }
       };
 
       ws.onmessage = (ev) => {
@@ -35,6 +33,10 @@ export function EventsProvider({ children }) {
           msg = JSON.parse(ev.data);
         } catch {
           return;
+        }
+        if (msg && msg.type === 'hello' && !resynced) {
+          resynced = true;
+          reconnectListeners.current.forEach((fn) => fn());
         }
         eventListeners.current.forEach((fn) => fn(msg));
       };
@@ -56,6 +58,7 @@ export function EventsProvider({ children }) {
   }, []);
 
   const registry = useRef({
+    // onReconnect receives (re)connect/resync on hello, including the first connection.
     subscribe(onEvent, onReconnect) {
       if (onEvent) eventListeners.current.add(onEvent);
       if (onReconnect) reconnectListeners.current.add(onReconnect);
@@ -74,7 +77,7 @@ export function EventsProvider({ children }) {
 }
 
 /**
- * Subscribe a page/component to /ws/events messages and reconnect notifications.
+ * Subscribe to /ws/events messages and (re)connect/resync on hello.
  */
 export function useEvents(onEvent, onReconnect) {
   const bus = useContext(EventsContext);

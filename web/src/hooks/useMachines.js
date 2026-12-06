@@ -12,10 +12,27 @@ const EMPTY_SUMMARY = {
   disk_critical: [],
 };
 
+function mergeMachines(prev, fetched, protectedIds) {
+  const currentById = new Map(prev.map((machine) => [machine.id, machine]));
+  const fetchedIds = new Set(fetched.map((machine) => machine.id));
+  const next = [];
+  for (const machine of fetched) {
+    if (!protectedIds.has(machine.id)) {
+      next.push(machine);
+    } else if (currentById.has(machine.id)) {
+      next.push(currentById.get(machine.id));
+    }
+  }
+  for (const machine of prev) {
+    if (!fetchedIds.has(machine.id) && protectedIds.has(machine.id)) next.push(machine);
+  }
+  return next;
+}
+
 /**
  * Live-data hook for the Machines registry.
- * Loads GET /api/machines, subscribes to /ws/events ("machine" events + reconnect),
- * and ticks every 15s so relative timestamps stay current.
+ * Loads GET /api/machines, subscribes to /ws/events (machine pushes + hello resync),
+ * and uses a 30s safety poll that also keeps relative timestamps current.
  */
 export function useMachines() {
   const [machines, setMachines] = useState([]);
@@ -26,8 +43,11 @@ export function useMachines() {
   const [loading, setLoading] = useState(true);
   const [, setTick] = useState(0);
 
-  const debounceRef = useRef(0);
   const pausedRef = useRef(false);
+  const seqRef = useRef(0);
+  const touchRef = useRef(new Map());
+  const reqRef = useRef(0);
+  const appliedReqRef = useRef(0);
 
   // Counts always describe the accepted rows; the other summary fields remain GET-owned.
   const summary = useMemo(() => {
@@ -47,7 +67,11 @@ export function useMachines() {
 
   const refresh = useCallback(async ({ ignorePause = false } = {}) => {
     if (pausedRef.current && !ignorePause) return;
+    const myReq = ++reqRef.current;
+    const issued = seqRef.current;
     const r = await api('GET', '/api/machines');
+    if (myReq <= appliedReqRef.current) return;
+    appliedReqRef.current = myReq;
     setLoading(false);
     if (r.status === 503) {
       setNoBackend(true);
@@ -63,35 +87,33 @@ export function useMachines() {
     }
     setNoBackend(false);
     setError('');
-    setMachines(Array.isArray(r.data.machines) ? r.data.machines : []);
+    const g = Array.isArray(r.data.machines) ? r.data.machines : [];
+    // Capture protection before pruning; React may defer or replay the pure merge.
+    const protectedIds = new Set();
+    for (const [id, seq] of touchRef.current) {
+      if (seq > issued) protectedIds.add(id);
+      else touchRef.current.delete(id);
+    }
+    setMachines((prev) => mergeMachines(prev, g, protectedIds));
     setSummary(r.data.summary || EMPTY_SUMMARY);
     setServerVersion(r.data.server_version || '');
   }, []);
-
-  const refreshSoon = useCallback(() => {
-    if (debounceRef.current) window.clearTimeout(debounceRef.current);
-    debounceRef.current = window.setTimeout(() => {
-      debounceRef.current = 0;
-      refresh();
-    }, 150);
-  }, [refresh]);
 
   useEffect(() => {
     refresh({ ignorePause: true });
     const iv = window.setInterval(() => {
       setTick((t) => t + 1);
       refresh({ ignorePause: true });
-    }, 15000);
-    return () => {
-      window.clearInterval(iv);
-      if (debounceRef.current) window.clearTimeout(debounceRef.current);
-    };
+    }, 30000);
+    return () => window.clearInterval(iv);
   }, [refresh]);
 
   useEvents(
     (msg) => {
       if (msg && msg.type === 'machine') {
         if (msg.machine && msg.machine.id) {
+          const s = ++seqRef.current;
+          touchRef.current.set(msg.machine.id, s);
           setMachines((prev) => {
             const idx = prev.findIndex((x) => x.id === msg.machine.id);
             if (idx === -1) return [...prev, msg.machine];
@@ -100,8 +122,9 @@ export function useMachines() {
             return next;
           });
         }
-        refreshSoon();
       } else if (msg && msg.type === 'machine_removed') {
+        const s = ++seqRef.current;
+        touchRef.current.set(msg.on, s);
         setMachines((prev) => prev.filter((machine) => machine.id !== msg.on));
       }
     },

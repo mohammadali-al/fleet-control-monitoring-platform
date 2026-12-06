@@ -31,17 +31,27 @@ export function useMachineDetails(machineId, listMachine) {
   const activeIdRef = useRef(machineId);
   activeIdRef.current = machineId;
   const debounceRef = useRef(0);
+  const reqRef = useRef(0);
+  const appliedReqRef = useRef(0);
+  const floorRef = useRef(0);
+  const existGenRef = useRef(0);
 
   const refresh = useCallback(async () => {
     const id = activeIdRef.current;
     if (!id) return;
+    const myReq = ++reqRef.current;
+    const issuedGen = existGenRef.current;
     const r = await api('GET', `/api/machines/${encodeURIComponent(id)}`);
     if (activeIdRef.current !== id) return;
+    if (myReq <= Math.max(appliedReqRef.current, floorRef.current)) return;
+    appliedReqRef.current = myReq;
     setLoading(false);
     if (r.status === 404) {
-      setNotFound(true);
-      setWatchdog(null);
-      setError(r.data.error || 'This machine is no longer in the registry.');
+      if (existGenRef.current === issuedGen) {
+        setNotFound(true);
+        setWatchdog(null);
+        setError(r.data.error || 'This machine is no longer in the registry.');
+      }
       return;
     }
     if (r.status === 503) {
@@ -54,9 +64,12 @@ export function useMachineDetails(machineId, listMachine) {
       setError(r.data.error || `Could not load machine details (${r.status})`);
       return;
     }
-    setNotFound(false);
     setError('');
-    setFetchedMachine(r.data.machine || null);
+    if (existGenRef.current === issuedGen) {
+      setNotFound(false);
+      setFetchedMachine(r.data.machine || null);
+    }
+    // Ordinary machine pushes must not starve these fetch-only fields.
     setWatchdog(r.data.watchdog || null);
     setServerVersion(r.data.server_version || '');
   }, []);
@@ -70,6 +83,8 @@ export function useMachineDetails(machineId, listMachine) {
   }, [refresh]);
 
   useEffect(() => {
+    // Invalidate every prior request, including an earlier A in an A -> B -> A cycle.
+    floorRef.current = reqRef.current;
     if (!machineId) {
       setFetchedMachine(null);
       setWatchdog(null);
@@ -84,7 +99,7 @@ export function useMachineDetails(machineId, listMachine) {
     setNotFound(false);
     setLoading(true);
     refresh();
-    const iv = window.setInterval(refresh, 15000);
+    const iv = window.setInterval(refresh, 30000);
     return () => {
       window.clearInterval(iv);
       if (debounceRef.current) {
@@ -98,6 +113,8 @@ export function useMachineDetails(machineId, listMachine) {
     (msg) => {
       if (!machineId || !msg) return;
       if (msg.type === 'machine_removed' && msg.on === machineId) {
+        floorRef.current = reqRef.current;
+        existGenRef.current += 1;
         setNotFound(true);
         setWatchdog(null);
         setError('This machine is no longer in the registry.');
@@ -105,12 +122,10 @@ export function useMachineDetails(machineId, listMachine) {
         return;
       }
       if (msg.type !== 'machine') return;
-      if (!msg.machine || msg.machine.id === machineId) {
-        if (msg.machine && msg.machine.id === machineId) {
-          setFetchedMachine(msg.machine);
-          setNotFound(false);
-        }
-        refreshSoon();
+      if (msg.machine && msg.machine.id === machineId) {
+        existGenRef.current += 1;
+        setFetchedMachine(msg.machine);
+        setNotFound(false);
       }
     },
     () => {

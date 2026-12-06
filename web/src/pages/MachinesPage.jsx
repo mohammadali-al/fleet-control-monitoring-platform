@@ -1413,9 +1413,6 @@ export function MachinesPage() {
     document.addEventListener('keydown', onKeyDown);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onScroll);
-    const first = menuPopRef.current?.querySelector('[role="menuitem"]');
-    if (first) first.focus({ preventScroll: true });
-
     return () => {
       document.removeEventListener('click', onDocClick);
       document.removeEventListener('keydown', onKeyDown);
@@ -1423,6 +1420,12 @@ export function MachinesPage() {
       window.removeEventListener('resize', onScroll);
     };
   }, [openMenu]);
+
+  useEffect(() => {
+    if (!openMenu?.id) return;
+    const first = menuPopRef.current?.querySelector('[role="menuitem"]');
+    if (first) first.focus({ preventScroll: true });
+  }, [openMenu?.id]);
 
   // Dialog open/close sync
   useEffect(() => {
