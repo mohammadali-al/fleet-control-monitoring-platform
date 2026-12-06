@@ -30,3 +30,17 @@ live rect on window and section scroll, hidden when the bar leaves view). Added 
 screenshots plus a scripted interaction run; `review-1.md` updated. Still Phase 1: no `web/src`, CSS or bundle edits. STOP for approval.
 
 <!-- wf: commits=9a7b42a left=- tests=none blocked=no -->
+
+## Phase 2 - implementation (claude)
+Brief fact mismatch found and fixed by the supervisor (cf565bc): the commands mapping is in `web/src/hooks/useMonitor.js`, not MonitorPage.jsx, and dropped `shot`.
+Item 0: `useMonitor.js` now passes `shot: c.shot || ''`; T-0106 null pass-through untouched.
+`MonitorPage.jsx`: new `buildOverlayMarkers` groups by shot (empty shot = own bar per session, never merged), one bar per shot
+(earliest start to latest end or now), running tail, end-ticks (not for single-machine shots), greedy lane assignment. New
+`CommandOverlay` component: `.ovl` > `.ovl__scroll` > `.ovl__lanes`, 1 lane default / 2 lanes / cap at 2 and scroll with scrollbar,
+fade and "N more lanes" chip. Hoverable tooltip used only by overlay bars (hide delay + bridge, "+N more" expands a scrollable list,
+repositioned from the bar's rect on window and section scroll and resize, closed when the bar leaves view; focus opens, Enter/ArrowDown
+enters the list, Esc closes). Shared `HoverTip` unchanged. Packets: null shows "packets n/a", never 0. `components.css` updated; bundles
+rebuilt (`cd web && npm ci && node build.mjs`). `scripts/build.sh` ok, `scripts/test.sh server` pass, `node --test web/src/lib/monitorChart.test.mjs` 9 pass.
+No headless/check-app harness exists, so the UI was not exercised in a browser; behavior mirrors the approved lanes sample, which was.
+
+<!-- wf: commits=47d7e6e left=web/node_modules tests=server:pass blocked=no -->
