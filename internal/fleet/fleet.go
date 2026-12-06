@@ -228,6 +228,7 @@ type Command struct {
 	Command    string            `json:"command"`
 	User       string            `json:"user,omitempty"`
 	Mode       string            `json:"mode"`
+	Shot       string            `json:"shot,omitempty"`
 	State      string            `json:"state"` // queued | running | finished
 	Position   int               `json:"position,omitempty"`
 	CgroupPath string            `json:"cgroup_path,omitempty"`
@@ -1134,6 +1135,9 @@ type SubmitRequest struct {
 	// manager then mints the token the agent verifies; the agent refuses the
 	// command without it, whatever the browser says.
 	Confirm bool
+	// Shot groups the per-machine sessions of one Command Runner submit; empty
+	// when the command is not part of a shot.
+	Shot string
 }
 
 func (m *Manager) target(id string) (*node, error) {
@@ -1179,7 +1183,7 @@ func (m *Manager) Submit(req SubmitRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	run := exec.RunPayload{Command: req.Command, User: req.User, Mode: exec.ModeOneShot, TimeoutSec: req.TimeoutSec}
+	run := exec.RunPayload{Command: req.Command, User: req.User, Mode: exec.ModeOneShot, TimeoutSec: req.TimeoutSec, Shot: req.Shot}
 	if pat, hit := m.cfg.Gate.Match(req.Command); hit {
 		if !req.Confirm {
 			return "", &ConfirmRequiredError{Machine: req.Machine, Command: req.Command, Pattern: pat}
@@ -1577,7 +1581,7 @@ func (m *Manager) Commands() []Command {
 
 func commandFromEntry(machine string, e exec.Entry) Command {
 	c := Command{
-		Session: e.SessionID, Machine: machine, Command: e.Command, User: e.User, Mode: e.Mode,
+		Session: e.SessionID, Machine: machine, Command: e.Command, User: e.User, Mode: e.Mode, Shot: e.Shot,
 		State: e.State, CgroupPath: e.CgroupPath, Exit: e.Exit, Queued: e.Queued,
 	}
 	if !e.Started.IsZero() {

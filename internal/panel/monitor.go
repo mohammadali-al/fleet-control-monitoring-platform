@@ -152,6 +152,7 @@ type monCommand struct {
 	Command string     `json:"command"`
 	User    string     `json:"user,omitempty"`
 	Mode    string     `json:"mode"`
+	Shot    string     `json:"shot,omitempty"`
 	Start   time.Time  `json:"start"`
 	End     *time.Time `json:"end,omitempty"` // nil: still running
 	// Packets is the archived packet count of the session from binary metadata
@@ -247,7 +248,7 @@ func (s *server) monLive(w http.ResponseWriter, r *http.Request, _ observer, o *
 		if c.Finished != nil && c.Finished.Before(since) {
 			continue
 		}
-		cmds = append(cmds, monCommand{Session: c.Session, Machine: c.Machine, Command: c.Command, User: c.User, Mode: c.Mode, Start: start, End: c.Finished})
+		cmds = append(cmds, monCommand{Session: c.Session, Machine: c.Machine, Command: c.Command, User: c.User, Mode: c.Mode, Shot: c.Shot, Start: start, End: c.Finished})
 	}
 	sort.Slice(cmds, func(i, j int) bool { return cmds[i].Start.Before(cmds[j].Start) })
 	intervals := buildIntervals(since, now)

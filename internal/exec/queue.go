@@ -58,6 +58,7 @@ type Entry struct {
 	Command    string
 	User       string
 	Mode       string
+	Shot       string
 	State      string // queued | running | finished
 	CgroupPath string
 	Exit       *ExitPayload // set when finished
@@ -155,7 +156,7 @@ func (q *Queue) Submit(req RunPayload) (string, error) {
 		return "", fmt.Errorf("exec: unknown mode %q", req.Mode)
 	}
 	e := &entry{
-		Entry: Entry{SessionID: req.SessionID, Command: req.Command, User: req.User, Mode: req.Mode,
+		Entry: Entry{SessionID: req.SessionID, Command: req.Command, User: req.User, Mode: req.Mode, Shot: req.Shot,
 			State: StateQueued, Queued: time.Now()},
 		req:  req,
 		done: make(chan struct{}),

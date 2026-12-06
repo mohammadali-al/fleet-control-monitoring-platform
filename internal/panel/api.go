@@ -13,6 +13,7 @@ import (
 
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/backup"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/config"
+	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/exec"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/fleet"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/onboard"
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/registry"
@@ -517,8 +518,9 @@ func (s *server) submitCommands(w http.ResponseWriter, r *http.Request) {
 	resp := submitResponse{Results: make([]submitResult, 0, len(b.Machines))}
 	var firstErr error
 	submitted := 0
+	shot := "shot-" + exec.NewSessionID() // one id shared by every machine of this submit
 	for _, m := range b.Machines {
-		id, err := s.be.Submit(fleet.SubmitRequest{Machine: m, Command: b.Command, User: user, TimeoutSec: b.TimeoutSec, Confirm: b.Confirm})
+		id, err := s.be.Submit(fleet.SubmitRequest{Machine: m, Command: b.Command, User: user, TimeoutSec: b.TimeoutSec, Confirm: b.Confirm, Shot: shot})
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err

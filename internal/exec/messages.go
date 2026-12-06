@@ -64,6 +64,9 @@ type RunPayload struct {
 	ItemID     string `json:"item_id,omitempty"`
 	Replica    int    `json:"replica,omitempty"`
 	DurationMS int64  `json:"duration_ms,omitempty"`
+	// Shot groups the sessions of one multi-machine submit (server-side grouping
+	// info; the agent ignores it).
+	Shot string `json:"shot,omitempty"`
 }
 
 // StatePayload is the payload of a state envelope (agent -> server).
