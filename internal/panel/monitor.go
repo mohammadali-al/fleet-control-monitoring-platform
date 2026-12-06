@@ -239,6 +239,9 @@ func (s *server) monLive(w http.ResponseWriter, r *http.Request, _ observer, o *
 
 	cmds := []monCommand{}
 	for _, c := range s.be.Commands() {
+		if c.Mode == "pty" { // interactive terminal, not a command shot: keep it out of the overlay
+			continue
+		}
 		start := c.Queued
 		if c.Started != nil {
 			start = *c.Started
