@@ -1,7 +1,7 @@
 ---
 id: T-0133
 title: live-state-pipeline
-state: draft
+state: merged
 touches: [internal/fleet/bus.go, internal/fleet/fleet.go, internal/panel/server.go, internal/panel/api.go, internal/panel/ws.go, web/src/App.jsx, web/src/lib/events.jsx, web/src/lib/api.js, web/assets/dist/app.js]
 tests: [server]
 after: [T-0122]
