@@ -1,7 +1,7 @@
 ---
 id: T-0119
 title: monitor-overlay-hide-interactive-shells
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/panel/monitor.go]
 tests: [server]
 after: []
