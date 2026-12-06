@@ -10,4 +10,4 @@ MonitorPage contract (`seriesMapRef`, `renderTick`, `liveSnapshot`) unchanged. U
 `monitorChart.test.mjs` (9 pass). Bundle rebuilt via `cd web && node build.mjs`. `scripts/test.sh server`
 passes. No headless-browser harness exists, so no check-app.
 
-<!-- wf: commits=pending left=web/node_modules tests=server:pass blocked=no -->
+<!-- wf: commits=cb4810d left=web/node_modules tests=server:pass blocked=no -->

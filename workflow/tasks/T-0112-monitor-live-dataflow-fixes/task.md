@@ -1,7 +1,7 @@
 ---
 id: T-0112
 title: monitor-live-dataflow-fixes
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/hooks/useMonitor.js, web/src/lib/monitorChart.js, web/assets/dist/app.js]
 tests: [server]
 after: []
