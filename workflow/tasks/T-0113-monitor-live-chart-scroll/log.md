@@ -13,7 +13,7 @@ Sample reworked into one interactive chart (wheel/drag pans a simulated 10 min d
 Live button appear only when detached). Removed the `.mchart-note` nav hint from the sample. `review-1.md`
 updated: Phase 2 must remove that paragraph entirely. Still Phase 1 only; no web/src, CSS or bundle edits.
 
-<!-- wf: commits=see-git-log left=- tests=none:n/a blocked=no -->
+<!-- wf: commits=73df244,184a0e7,0578095 left=- tests=none:n/a blocked=no -->
 
 ## Doer entry (Phase 2)
 Implemented to match the approved sample. `wheelPanPixels`: `deltaX || deltaY` (deltaMode scaling kept; up = back in
@@ -25,4 +25,4 @@ aria-describedby; MonitorChart.jsx untouched). CSS added to `components.css`; bo
 (`cd web && node build.mjs`). Unit test extended (9 pass). `scripts/build.sh` and `scripts/test.sh server` pass.
 No headless/check-app harness exists, so no visual check. useMonitor.js and T-0112 helpers untouched.
 
-<!-- wf: commits=see-git-log left=web/node_modules tests=server:pass blocked=no -->
+<!-- wf: commits=73df244,184a0e7,0578095 left=web/node_modules tests=server:pass blocked=no -->

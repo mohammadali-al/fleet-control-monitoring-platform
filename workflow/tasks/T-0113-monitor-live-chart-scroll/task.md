@@ -1,7 +1,7 @@
 ---
 id: T-0113
 title: monitor-live-chart-scroll
-state: ready            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged            # draft | ready | running | blocked | review | changes | merged | closed
 touches: [web/src/components/MonitorChart.jsx, web/src/lib/monitorChart.js, web/src/pages/MonitorPage.jsx, web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
 after: [T-0112]
