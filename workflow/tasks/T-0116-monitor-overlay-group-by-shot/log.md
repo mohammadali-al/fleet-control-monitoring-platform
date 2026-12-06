@@ -29,4 +29,4 @@ beyond that (thin always-visible scrollbar, bottom fade, "N more lanes" chip), a
 live rect on window and section scroll, hidden when the bar leaves view). Added a scenario switcher to the sample. Checked via headless Chrome
 screenshots plus a scripted interaction run; `review-1.md` updated. Still Phase 1: no `web/src`, CSS or bundle edits. STOP for approval.
 
-<!-- wf: commits=REV3 left=- tests=none blocked=no -->
+<!-- wf: commits=9a7b42a left=- tests=none blocked=no -->
