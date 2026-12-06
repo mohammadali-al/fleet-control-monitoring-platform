@@ -93,6 +93,7 @@ _none_
 - **T-0105** agent-binary-evidence-writer  `after: [T-0104]`
 - **T-0106** evidence-export-only-decoding  `after: [T-0105]`
 - **T-0133** live-state-pipeline  `after: [T-0122]`
+- **T-0134** monitor-live-state  `after: [T-0133]`
 - **T-0141** allow-namespaced-live-stream-names  `after: [T-0133]`
 
 ## Blocked

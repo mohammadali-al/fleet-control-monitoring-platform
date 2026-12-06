@@ -1,7 +1,7 @@
 ---
 id: T-0134
 title: monitor-live-state
-state: draft
+state: merged
 touches: [internal/fleet/series.go, internal/fleet/observe.go, internal/monitor/jobs.go, internal/monitor/ingestor.go, internal/panel/monitor.go, internal/evidence/archive.go, internal/evidence/sync.go, internal/evidence/binary_sync.go, web/src/hooks/useMonitor.js, web/src/lib/monitorChart.js, web/src/pages/MonitorPage.jsx, web/assets/dist/app.js]
 tests: [server]
 after: [T-0133]
