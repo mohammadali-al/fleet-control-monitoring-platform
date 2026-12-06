@@ -2,7 +2,7 @@
 id: T-0116
 title: monitor-overlay-group-by-shot
 state: ready            # draft | ready | running | blocked | review | changes | merged | closed
-touches: [web/src/pages/MonitorPage.jsx, web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
+touches: [web/src/hooks/useMonitor.js, web/src/pages/MonitorPage.jsx, web/assets/css/components.css, web/assets/dist/app.js, web/assets/dist/app.css]
 tests: [server]
 after: [T-0115]
 shares: {}
@@ -35,6 +35,11 @@ Record the proposed grouping + tooltip layout in `review-1.md`, then **STOP and 
 supervisor/operator approval**. Do not edit `MonitorPage.jsx` / CSS / bundles until approved.
 
 ### Phase 2 — implement (after approval)
+0. **Pass `shot` through to the page** (`web/src/hooks/useMonitor.js`): the `setLiveSnapshot` commands
+   map (~`:110-124`) currently copies only `session/machine/command/user/mode/startMs/endMs/packets/
+   interval_packets` and drops `shot`. Add `shot: c.shot || ''` so `displaySnapshot.commands` (and
+   thus `cmds` in MonitorPage) carries the backend id (T-0115 sends it as `commands[].shot`). Without
+   this every bar falls back to per-session. Keep the T-0106 null pass-through unchanged.
 1. **Group `cmds` by `shot`** before building overlay markers (`web/src/pages/MonitorPage.jsx:596-647`). For each
    shot group build ONE marker: `left` from the earliest `startMs`, `width` to the latest
    `endMs || now`; "running" if any member has no `endMs`. **Fallback:** entries with an empty
@@ -73,7 +78,8 @@ supervisor/operator approval**. Do not edit `MonitorPage.jsx` / CSS / bundles un
   `tipLines`).
 - Commands come from the snapshot with the new field: `commands[].shot` (T-0115), mapped into
   `displaySnapshot.commands` with `startMs`/`endMs`/`machine`/`command`/`packets`/`interval_packets`
-  at `web/src/pages/MonitorPage.jsx:110-124`; interval filter for the window at `:517`.
+  in the `setLiveSnapshot` map at `web/src/hooks/useMonitor.js:110-124` (this is where `shot` must be
+  added — item 0); `cmds`/interval filter for the window at `web/src/pages/MonitorPage.jsx:517`.
 - The `.ovl` overlay row container: `web/src/pages/MonitorPage.jsx:1558` (rendered after the chart).
 - Existing sample format to mirror: `workflow/design/samples/T-0113-live-chart-scroll.html`.
 - T-0106 unknown-preservation (do not coerce to 0): `web/src/pages/MonitorPage.jsx:118-123`.
