@@ -20,4 +20,4 @@ focus in, Esc closes. Rendered both in headless Chrome and checked the screensho
 driven by a browser harness (none available), only syntax-checked. `review-1.md` updated with both variants, the tooltip
 behaviour and a recommendation (lanes). Still Phase 1: no `web/src`, CSS or bundle edits. STOP for approval.
 
-<!-- wf: commits=REV2 left=- tests=none blocked=no -->
+<!-- wf: commits=fdf8d38 left=- tests=none blocked=no -->
