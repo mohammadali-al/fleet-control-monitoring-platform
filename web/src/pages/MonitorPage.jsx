@@ -1546,7 +1546,7 @@ export function MonitorPage() {
                   const area = liveChartRef.current?.area();
                   const host = livePlotRef.current;
                   const style = area && host
-                    ? { left: `${area.left}px`, right: `${Math.max(0, host.clientWidth - area.right)}px`, bottom: `${Math.max(0, host.clientHeight - area.bottom)}px` }
+                    ? { left: `${area.left}px`, right: `${Math.max(0, host.clientWidth - area.right)}px`, top: `${area.top}px` }
                     : undefined;
                   return (
                     <div className="mchart-scroll" id="mon-scroll" aria-hidden="true" style={style}>
