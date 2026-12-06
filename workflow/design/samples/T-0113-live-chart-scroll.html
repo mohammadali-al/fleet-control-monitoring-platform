@@ -21,6 +21,8 @@
     /* ===== end proposed ===== */
     /* sample-only (not proposed for the product): the real chart is a canvas; this svg stands in for it. */
     .sample-plot { position: absolute; left: 0; width: 100%; top: var(--live-controls-h); height: calc(100% - var(--live-controls-h)); }
+    .mchart canvas, .sample-plot { touch-action: pan-y; cursor: grab; }
+    .mchart-live[hidden], .mchart-scroll[hidden] { display: none; }
     .sample-state { margin: var(--sp-5) 0 var(--sp-2); font-size: var(--fs-xs); color: var(--text-faint); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
   </style>
 </head>
@@ -55,7 +57,7 @@
         <div class="row row--between">
           <div class="row"><span class="muted">Active job job-0042: Public web and DNS reachability</span></div>
           <div class="row">
-            <select class="select" aria-label="Live window" style="width:auto"><option>Last 60 s (default)</option><option>Last 5 min</option><option selected>Last 10 min</option></select>
+            <select class="select" aria-label="Live window" style="width:auto"><option>Last 60 s (default)</option><option selected>Last 5 min</option><option>Last 10 min</option></select>
             <button class="btn" type="button"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span>Pause</span></button>
           </div>
         </div>
@@ -67,52 +69,24 @@
           <div class="card stat col-3 col-3--md-6"><div class="stat__label">Probe types</div><div class="stat__value">4</div><div class="stat__note">HTTP(S), TCP, ICMP, DNS</div></div>
         </section>
 
-        <!-- ============ State (a): following live. No scrollbar. ============ -->
-        <div class="sample-state">State (a): following live, window keeps moving, no scrollbar</div>
-        <figure class="chart-ph" aria-labelledby="cap-a">
+        <div class="sample-state">Interactive: scroll the mouse wheel over the chart (or drag) to pan back in time; scroll forward or press Live to return</div>
+        <figure class="chart-ph" aria-labelledby="cap">
           <figcaption class="mchart-head">
             <div class="mchart-head__cap">
-              <b id="cap-a">Response time per agent and probe type (max 1.9 s)</b>
-              <span class="muted">Live window 10 min &middot; 12 lines</span>
+              <b id="cap">Response time per agent and probe type (max 1.9 s)</b>
+              <span class="muted" id="sub">Live window 5 min &middot; 12 lines</span>
             </div>
-            <!-- ChartLegend legend markup (data-tpl) is filled in by the script at the bottom -->
             <div class="mchart-legend" role="group" aria-label="Chart legend" data-tpl="legend"></div>
           </figcaption>
-          <div class="mchart" id="mon-plot">
-            <div class="mchart-live-controls"></div>
-            <svg class="sample-plot" data-follow="1" role="img" aria-label="Response time chart: one line per monitor agent and probe type"></svg>
-            <!-- no .mchart-scroll rendered while following -->
+          <div class="mchart" id="mon-plot" data-detached="0">
+            <div class="mchart-live-controls"><button class="btn mchart-live" type="button" id="m-live" aria-label="Return to live" hidden>Live</button></div>
+            <svg class="sample-plot" id="plot" role="img" aria-label="Response time chart: one line per monitor agent and probe type"></svg>
+            <!-- PROPOSED: rendered only while detached (here: [hidden] toggled). track = retained 10 min, thumb = visible window. -->
+            <div class="mchart-scroll" id="scroll" aria-hidden="true" hidden><div class="mchart-scroll__thumb" id="thumb"></div></div>
           </div>
-          <p class="mchart-note">Drag horizontally, scroll horizontally or Shift+scroll to pan. Focus the chart and use Left/Right. Live retains up to 10 min; choose History for earlier data.</p>
           <div class="ovl" style="margin-left:76px;margin-right:10px" role="group" aria-label="Command overlay: commands mapped onto this timeline">
             <span class="ovl__label">Commands</span>
             <button type="button" class="ovl__mark" style="left:52%;width:9%" aria-label="curl health check"></button>
-            <button type="button" class="ovl__mark" style="left:81%;width:5%" aria-label="dig status"></button>
-          </div>
-        </figure>
-
-        <!-- ============ State (b): detached. Thin faint scrollbar + Return to live. ============ -->
-        <div class="sample-state">State (b): detached (scrolled back in time), thin faint scrollbar shown, "Live" return control present</div>
-        <figure class="chart-ph" aria-labelledby="cap-b">
-          <figcaption class="mchart-head">
-            <div class="mchart-head__cap">
-              <b id="cap-b">Response time per agent and probe type (max 1.9 s)</b>
-              <span class="muted">Detached window 10 min &middot; 12 lines</span>
-            </div>
-            <div class="mchart-legend" role="group" aria-label="Chart legend" data-tpl="legend"></div>
-          </figcaption>
-          <div class="mchart">
-            <div class="mchart-live-controls">
-              <button class="btn mchart-live" type="button" aria-label="Return to live">Live</button>
-            </div>
-            <svg class="sample-plot" data-follow="0" role="img" aria-label="Response time chart: one line per monitor agent and probe type"></svg>
-            <!-- PROPOSED: track = retained 10 min extent; thumb = visible window. Here: visible slice ~ 30% of extent, scrolled ~ 40% back from now. -->
-            <div class="mchart-scroll" aria-hidden="true"><div class="mchart-scroll__thumb" style="left:35%;width:30%"></div></div>
-          </div>
-          <p class="mchart-note">Drag horizontally, scroll horizontally or Shift+scroll to pan. Focus the chart and use Left/Right. Live retains up to 10 min; choose History for earlier data.</p>
-          <div class="ovl" style="margin-left:76px;margin-right:10px" role="group" aria-label="Command overlay: commands mapped onto this timeline">
-            <span class="ovl__label">Commands</span>
-            <button type="button" class="ovl__mark" style="left:20%;width:9%" aria-label="curl health check"></button>
           </div>
         </figure>
       </div>
@@ -134,29 +108,51 @@ const legend = '<span class="mchart-legend__group"><span class="mchart-legend__t
 document.querySelectorAll('[data-tpl="legend"]').forEach(el => el.innerHTML = legend);
 
 const W = 1200, H = 360, L = 76, R = 10, T = 6, B = 26, NS = 'http://www.w3.org/2000/svg';
-function rand(seed) { let s = seed; return () => (s = (s * 1664525 + 1013904223) % 4294967296) / 4294967296; }
-document.querySelectorAll('.sample-plot').forEach((svg, k) => {
-  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('preserveAspectRatio', 'none');
-  const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const x in a) e.setAttribute(x, a[x]); svg.appendChild(e); return e; };
+const RETAIN = 600, WIN = 300, STEP = 5;           // seconds: retained extent, visible window, sample step
+const t00 = Math.floor(Date.now() / 1000) - RETAIN; // synthetic series starts 10 min ago
+let now = t00 + RETAIN, viewMax = now, following = true; // viewport = { following, viewMax } as in the real model
+const svg = document.getElementById('plot'), plot = document.getElementById('mon-plot');
+const scrollEl = document.getElementById('scroll'), thumb = document.getElementById('thumb'), liveBtn = document.getElementById('m-live');
+const val = (ai, pi, t) => Math.min(2000, 120 + ai * 60 + pi * 90 + Math.sin(t / 25 + ai + pi) * 40 + ((Math.sin(t * 12.9898 + ai * 7 + pi * 3) * 43758.5453) % 1 + 1) % 1 * 70 + (Math.floor(t / STEP) % 23 === 0 ? 260 : 0));
+const mk = (n, a) => { const e = document.createElementNS(NS, n); for (const x in a) e.setAttribute(x, a[x]); svg.appendChild(e); return e; };
+const clock = t => { const d = new Date(t * 1000); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(v => String(v).padStart(2, '0')).join(':'); };
+function draw() {
+  const xMax = following ? now : viewMax, xMin = xMax - WIN;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('preserveAspectRatio', 'none'); svg.innerHTML = '';
   const css = getComputedStyle(document.documentElement);
   const grid = css.getPropertyValue('--border').trim() || '#333', txt = css.getPropertyValue('--text-muted').trim() || '#999';
   for (let i = 0; i <= 4; i++) {
     const y = T + (H - T - B) * i / 4;
     mk('line', { x1: L, x2: W - R, y1: y, y2: y, stroke: grid, 'stroke-width': 1 });
-    const t = mk('text', { x: L - 8, y: y + 4, 'text-anchor': 'end', fill: txt, 'font-size': 11 }); t.textContent = ((4 - i) * 500) + ' ms';
+    mk('text', { x: L - 8, y: y + 4, 'text-anchor': 'end', fill: txt, 'font-size': 11 }).textContent = ((4 - i) * 500) + ' ms';
   }
-  const t0 = k ? [-8, -7, -6, -5, -4] : [-10, -8, -6, -4, -2, 0];
-  t0.forEach((m, i) => { const x = L + (W - L - R) * i / (t0.length - 1); const t = mk('text', { x, y: H - 8, 'text-anchor': 'middle', fill: txt, 'font-size': 11 });
-    const hh = 14, mm = 52 + m + 10; t.textContent = `${hh}:${String(mm % 60).padStart(2, '0')}:00`; });
+  for (let i = 0; i <= 5; i++) mk('text', { x: L + (W - L - R) * i / 5, y: H - 8, 'text-anchor': 'middle', fill: txt, 'font-size': 11 }).textContent = clock(xMin + WIN * i / 5);
   agents.forEach((a, ai) => probes.forEach((p, pi) => {
-    const r = rand(ai * 31 + pi * 7 + k * 101 + 3), base = 120 + ai * 60 + pi * 90; let pts = '';
-    for (let i = 0; i <= 60; i++) {
-      const x = L + (W - L - R) * i / 60, v = base + Math.sin(i / 5 + ai + pi) * 40 + r() * 70 + (i % 23 === 0 ? 260 : 0);
-      pts += `${x.toFixed(1)},${(H - B - (H - T - B) * Math.min(v, 2000) / 2000).toFixed(1)} `;
-    }
+    let pts = '';
+    for (let t = Math.max(xMin, t00); t <= Math.min(xMax, now); t += STEP) pts += `${(L + (W - L - R) * (t - xMin) / WIN).toFixed(1)},${(H - B - (H - T - B) * val(ai, pi, t) / 2000).toFixed(1)} `;
     mk('polyline', { points: pts, fill: 'none', stroke: `var(--agent-${ai + 1})`, 'stroke-width': 1.6, 'stroke-dasharray': p[1], 'vector-effect': 'non-scaling-stroke' });
   }));
-});
+  // Proposed scrollbar: only while detached. track = [now - RETAIN, now], thumb = [xMin, xMax].
+  const earliest = now - RETAIN, ext = now - earliest;
+  const left = Math.max(0, Math.min(100, (xMin - earliest) / ext * 100)), width = Math.max(0, Math.min(100 - left, WIN / ext * 100));
+  thumb.style.left = left + '%'; thumb.style.width = width + '%';
+  plot.dataset.detached = following ? '0' : '1'; scrollEl.hidden = following; liveBtn.hidden = following;
+  document.getElementById('sub').textContent = `${following ? 'Live' : 'Detached'} window 5 min \u00b7 12 lines`;
+}
+function pan(dSec) { // dSec > 0 = toward newer; reaching the live edge re-follows; clamp at the retained start
+  const next = Math.max(now - RETAIN + WIN, (following ? now : viewMax) + dSec);
+  if (next >= now) { following = true; } else { following = false; viewMax = next; }
+  draw();
+}
+const secPerPx = WIN / (W - L - R) * (W / (svg.getBoundingClientRect().width || W));
+plot.addEventListener('wheel', e => { e.preventDefault(); const px = e.deltaX || e.deltaY; pan(px * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1) * secPerPx); }, { passive: false });
+let dragX = null;
+plot.addEventListener('pointerdown', e => { if (e.target.closest('button')) return; dragX = e.clientX; plot.setPointerCapture(e.pointerId); });
+plot.addEventListener('pointermove', e => { if (dragX == null) return; pan(-(e.clientX - dragX) * secPerPx); dragX = e.clientX; });
+plot.addEventListener('pointerup', () => dragX = null);
+liveBtn.addEventListener('click', () => { following = true; draw(); });
+setInterval(() => { now += 1; draw(); }, 1000); // data keeps arriving; detached window stays put
+draw();
 </script>
 </body>
 </html>

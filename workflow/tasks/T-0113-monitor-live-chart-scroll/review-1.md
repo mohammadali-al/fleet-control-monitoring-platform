@@ -40,3 +40,15 @@ capture and 6px hit-target and conflict with the canvas drag at the same edge, a
 ## Also in Phase 2
 Hint text becomes e.g. "Drag horizontally, use the mouse wheel or Shift+scroll to pan." Mouse wheel
 change in `wheelPanPixels` has no visual in the sample.
+
+## Revision 1 (operator feedback)
+- (a) The sample now demonstrates ONE interactive, scrollable chart instead of two static states. A small
+  vanilla script simulates a 10 min retained synthetic dataset and a 5 min visible window. Mouse wheel
+  (deltaX if present, else deltaY) or drag over the chart pans; moving off the live edge shows `.mchart-scroll`
+  (thumb left/width computed from the extent) and the "Live" button; scrolling forward to the live edge or
+  clicking "Live" hides both. Data keeps arriving while detached (the thumb drifts left), as in the real model.
+- (b) Phase 2 must REMOVE the navigation-hint paragraph (`<p className="mchart-note" id="mon-navigation">`,
+  "Drag horizontally, scroll horizontally or Shift+scroll to pan. ...") from `MonitorPage.jsx` entirely, not
+  reword it. This supersedes the "Also in Phase 2" hint-rewrite note above and brief item 4. Because the chart's
+  `navigationDescription="mon-navigation"` / `aria-describedby` points at that id, Phase 2 must also drop (or
+  repoint) that prop so no dangling reference remains. The sample omits the paragraph.
