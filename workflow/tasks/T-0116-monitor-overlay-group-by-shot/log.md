@@ -21,3 +21,12 @@ driven by a browser harness (none available), only syntax-checked. `review-1.md`
 behaviour and a recommendation (lanes). Still Phase 1: no `web/src`, CSS or bundle edits. STOP for approval.
 
 <!-- wf: commits=fdf8d38 left=- tests=none blocked=no -->
+
+## Phase 1, revision 3 (claude)
+Operator chose lanes. Removed the on-top sample; `workflow/design/samples/T-0116-overlap-lanes.html` is the approved design. Changes:
+slimmer bars (0.8rem), Commands height 1 lane by default / 2 lanes when overlapping / capped at 2 lanes with the whole section scrolling
+beyond that (thin always-visible scrollbar, bottom fade, "N more lanes" chip), and the tooltip glued to its bar (recomputed from the bar's
+live rect on window and section scroll, hidden when the bar leaves view). Added a scenario switcher to the sample. Checked via headless Chrome
+screenshots plus a scripted interaction run; `review-1.md` updated. Still Phase 1: no `web/src`, CSS or bundle edits. STOP for approval.
+
+<!-- wf: commits=REV3 left=- tests=none blocked=no -->

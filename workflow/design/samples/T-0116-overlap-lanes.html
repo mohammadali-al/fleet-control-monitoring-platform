@@ -28,9 +28,23 @@
     .tip__more { all: unset; display: block; margin-top: var(--sp-1); cursor: pointer; text-decoration: underline; font-weight: 700; }
     .tip__more:focus-visible { outline: 2px solid var(--accent); }
     .tip__hint { display: block; opacity: .65; font-weight: 500; margin-top: var(--sp-1); }
-    /* Variant A: overlapping shots stack into lanes. --lanes = number of lanes; each bar gets inline top (lane) and keeps the same height. */
-    .ovl--lanes { height: calc(var(--lanes) * 1.6rem + 0.3rem); }
-    .ovl--lanes .ovl__mark { top: calc(0.25rem + var(--lane) * 1.6rem); bottom: auto; height: 1.2rem; }
+    /* Lanes (approved). Slim bars: lane pitch 1.2rem, bar 0.8rem. Height rule: 1 lane by default, 2 lanes when two shots overlap,
+       capped at 2 lanes tall beyond that; the whole Commands section then scrolls (always-visible thin scrollbar, bottom fade, "+N lanes" chip). */
+    .ovl { height: calc(var(--vis) * 1.2rem + 0.4rem); }
+    .ovl__label { top: 0.3rem; translate: none; z-index: 1; }
+    .ovl__scroll { position: absolute; inset: 0; overflow-y: hidden; overflow-x: hidden; }
+    .ovl--scroll .ovl__scroll { overflow-y: scroll; scrollbar-width: thin; scrollbar-color: var(--series-2) var(--surface-3); overscroll-behavior: contain; }
+    .ovl--scroll .ovl__scroll::-webkit-scrollbar { width: 8px; }
+    .ovl--scroll .ovl__scroll::-webkit-scrollbar-track { background: var(--surface-3); }
+    .ovl--scroll .ovl__scroll::-webkit-scrollbar-thumb { background: var(--series-2); }
+    .ovl__lanes { position: relative; height: calc(var(--lanes) * 1.2rem + 0.4rem); }
+    .ovl__lanes .ovl__mark { top: calc(0.2rem + var(--lane) * 1.2rem); bottom: auto; height: 0.8rem; }
+    .ovl__fade { position: absolute; left: 0; right: 8px; bottom: 0; height: 0.9rem; pointer-events: none; display: none;
+      background: linear-gradient(to bottom, transparent, var(--surface)); }
+    .ovl__more { position: absolute; left: var(--sp-2); bottom: 0.1rem; z-index: 1; display: none; pointer-events: none;
+      font-size: var(--fs-xs); font-weight: 700; color: var(--text); background: var(--surface); padding: 0 var(--sp-1); border: 1px solid var(--series-2); }
+    .ovl--scroll.has-below .ovl__fade, .ovl--scroll.has-below .ovl__more { display: block; }
+    .scn { display: flex; gap: var(--sp-2); align-items: center; margin: var(--sp-2) 0; font-size: var(--fs-xs); }
     /* ===== end proposed ===== */
     /* sample-only (not proposed for the product): the real chart is a canvas; this svg stands in for it. */
     .sample-plot { position: absolute; left: 0; width: 100%; top: var(--live-controls-h); height: calc(100% - var(--live-controls-h)); }
@@ -86,7 +100,8 @@
           <div class="card stat col-3 col-3--md-6"><div class="stat__label">Probe types</div><div class="stat__value">4</div><div class="stat__note">HTTP(S), TCP, ICMP, DNS</div></div>
         </section>
 
-        <div class="sample-state">Hover or focus a bar. Move the pointer INTO the tooltip (it stays open); "+N more" expands a scrollable list of all machines. Enter on a focused bar moves focus into the tooltip; Esc closes. Overlapping shots: stacked in lanes</div>
+        <div class="sample-state">Hover or focus a bar (try scrolling the page or the Commands section while the tooltip is open). Move the pointer INTO the tooltip (it stays open); "+N more" expands a scrollable list of all machines. Enter on a focused bar moves focus into the tooltip; Esc closes. Overlapping shots stack in lanes (1 lane default, 2 when overlapping, scrolls beyond 2). The tooltip is glued to its bar on scroll</div>
+        <div class="scn" role="group" aria-label="Sample scenario"><span class="muted">Scenario:</span><button class="btn" type="button" data-scn="none">No overlap (1 lane)</button><button class="btn" type="button" data-scn="two">2 overlapping (2 lanes)</button><button class="btn" type="button" data-scn="many">More than 2 lanes (scrolls)</button></div>
         <figure class="chart-ph" aria-labelledby="cap">
           <figcaption class="mchart-head">
             <div class="mchart-head__cap">
@@ -99,8 +114,11 @@
             <div class="mchart-live-controls"><button class="btn mchart-live" type="button" hidden>Live</button></div>
             <svg class="sample-plot" id="plot" role="img" aria-label="Response time chart: one line per monitor agent and probe type"></svg>
           </div>
-          <div class="ovl ovl--lanes" id="ovl" style="margin-left:76px;margin-right:10px" role="group" aria-label="Command overlay: commands mapped onto this timeline">
+          <div class="ovl" id="ovl" style="margin-left:76px;margin-right:10px" role="group" aria-label="Command overlay: commands mapped onto this timeline">
             <span class="ovl__label">Commands</span>
+            <div class="ovl__scroll" id="ovl-scroll" tabindex="-1"><div class="ovl__lanes" id="ovl-lanes"></div></div>
+            <span class="ovl__fade" aria-hidden="true"></span>
+            <span class="ovl__more" id="ovl-more" aria-live="polite"></span>
           </div>
         </figure>
 
@@ -154,7 +172,6 @@ function draw() {
 draw();
 
 /* ---- Grouped overlay (what MonitorPage.jsx will build in Phase 2). Synthetic commands[]; times = seconds before now. ---- */
-const VARIANT = 'lanes';
 const M = (machine, command, s, e, packets) => ({ machine, command, startMs: (now - s) * 1000, endMs: e == null ? 0 : (now - e) * 1000, packets });
 const LS = 'ls -la /var/log';
 const cmds = [
@@ -170,6 +187,10 @@ const cmds = [
   { shot: 's-7f3b', ...M('wrk-02', 'ping -c 20 10.0.4.1', 90, 66, 412) },
   { shot: 's-7f3b', ...M('wrk-03', 'ping -c 20 10.0.4.1', 89, 52, 398) },
   { shot: 's-7f3b', ...M('wrk-07', 'ping -c 20 10.0.4.1', 89, 40, 405) },
+  // extra overlapping shots, used only by the 'many' scenario (forces 4 lanes)
+  { shot: 's-7f3f', ...M('wrk-02', 'uptime', 80, 62, 9) },
+  { shot: 's-7f3f', ...M('wrk-05', 'uptime', 80, 58, 9) },
+  { shot: 's-7f3g', ...M('wrk-04', 'whoami', 75, 66, 3) },
   // shot s-7f3e: starts after s-7f3b ended, but still overlaps s-7f3a (35 s ago to 12 s ago)
   { shot: 's-7f3e', ...M('wrk-01', 'df -h', 35, 12, 18) },
 ];
@@ -180,15 +201,19 @@ const clip = (t, n) => t.length > n ? t.slice(0, n) + '...' : t;
 const esc = t => String(t).replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]));
 const CAP = 5;
 
-// 1. group by shot; an empty shot is its own group (never merged); order = first appearance
-const groups = [], byShot = new Map();
-cmds.forEach((c, i) => {
-  if (!c.shot) { groups.push({ key: 'solo-' + i, members: [c] }); return; }
-  if (!byShot.has(c.shot)) { const g = { key: c.shot, members: [] }; byShot.set(c.shot, g); groups.push(g); }
-  byShot.get(c.shot).members.push(c);
-});
-
-// 2. one marker per group
+const SCN = { none: ['s-7f3c', 'solo', 's-7f3d', 's-7f3a'], two: ['s-7f3c', 'solo', 's-7f3d', 's-7f3a', 's-7f3b', 's-7f3e'], many: null };
+const VIS_MAX = 2, PITCH = 1.2, PAD = 0.4; // rem
+let markers = [];
+function group(list) { // group by shot; an empty shot is its own group (never merged); order = first appearance
+  const groups = [], byShot = new Map();
+  list.forEach((c, i) => {
+    if (!c.shot) { groups.push({ key: 'solo-' + i, members: [c] }); return; }
+    if (!byShot.has(c.shot)) { const g = { key: c.shot, members: [] }; byShot.set(c.shot, g); groups.push(g); }
+    byShot.get(c.shot).members.push(c);
+  });
+  return groups;
+}
+// one marker per group
 const from = (now - WIN) * 1000, to = now * 1000, winMs = to - from;
 function build(g) {
   const ms = g.members, running = ms.filter(c => !c.endMs), done = ms.filter(c => c.endMs);
@@ -204,28 +229,23 @@ function build(g) {
   const head = [], rows = [];
   if (ms.length === 1) {
     const c = ms[0];
-    head.push(clip(c.command, 60), `${c.machine} · ${durS(c)} s${c.endMs ? '' : ' (running)'}`, pk(c));
+    head.push(clip(c.command, 60), `${c.machine} \u00b7 ${durS(c)} s${c.endMs ? '' : ' (running)'}`, pk(c));
   } else {
     head.push(same ? clip(ms[0].command, 60) : `${ms.length} machines, ${new Set(ms.map(c => c.command)).size} commands`);
-    head.push(`${ms.length} machines · ${fmtClock(start)} to ${running.length ? 'now' : fmtClock(end)} · ${running.length ? running.length + ' running' : 'all finished'}`);
-    order.forEach(c => rows.push(`${c.machine}${same ? '' : ' · ' + clip(c.command, 30)} · ${c.endMs ? 'ended ' + fmtClock(c.endMs) : 'running'} · ${durS(c)} s · ${c.endMs ? 'finished' : 'running'} · ${pk(c)}`));
+    head.push(`${ms.length} machines \u00b7 ${fmtClock(start)} to ${running.length ? 'now' : fmtClock(end)} \u00b7 ${running.length ? running.length + ' running' : 'all finished'}`);
+    order.forEach(c => rows.push(`${c.machine}${same ? '' : ' \u00b7 ' + clip(c.command, 30)} \u00b7 ${c.endMs ? 'ended ' + fmtClock(c.endMs) : 'running'} \u00b7 ${durS(c)} s \u00b7 ${c.endMs ? 'finished' : 'running'} \u00b7 ${pk(c)}`));
   }
   return { key: g.key, a, b, left, width, ticks, runFrom, head, rows };
 }
-const markers = groups.map(build);
-
-// 3. lanes (variant A): greedy first-fit by start; a bar goes in the first lane whose last bar ended before it starts
-if (VARIANT === 'lanes') {
+// lanes: greedy first-fit by start; a bar goes in the first lane whose last bar ended before it starts
+function assignLanes(ms) {
   const laneEnd = [];
-  [...markers].sort((x, y) => x.a - y.a).forEach(m => {
+  [...ms].sort((x, y) => x.a - y.a).forEach(m => {
     let l = laneEnd.findIndex(e => e <= m.a);
     if (l < 0) { l = laneEnd.length; laneEnd.push(0); }
     laneEnd[l] = m.b; m.lane = l;
   });
-  document.getElementById('ovl').style.setProperty('--lanes', laneEnd.length);
-} else {
-  // variant B: remember which bars start inside an earlier bar (for the thin separator)
-  markers.forEach((m, i) => { m.late = markers.slice(0, i).some(p => p.a <= m.a && p.b > m.a); });
+  return laneEnd.length || 1;
 }
 
 // 4. tooltip DOM: head lines, then (grouped only) the machine list + "+N more"
@@ -245,14 +265,22 @@ let cur = null, hideT = 0, pinnedBtn = null;
 const cancelHide = () => clearTimeout(hideT);
 const scheduleHide = () => { cancelHide(); hideT = setTimeout(closeTip, 220); };
 function closeTip() { tipEl.hidden = true; cur = null; }
+// The tip is glued to its bar: position is recomputed from the bar's live rect on EVERY scroll (window or the Commands
+// section, captured) and on resize. If the bar is scrolled completely out of view (Commands section or viewport) the tip is hidden.
 function place(btn) {
-  const r = btn.getBoundingClientRect();
+  const r = btn.getBoundingClientRect(), sr = document.getElementById('ovl-scroll').getBoundingClientRect();
+  if (r.bottom <= sr.top + 1 || r.top >= sr.bottom - 1 || r.bottom <= 0 || r.top >= innerHeight) { closeTip(); return false; }
+  const top = Math.max(r.top, sr.top); // glue to the visible part of a partly clipped bar
   tipEl.style.left = Math.max(8, Math.min(r.left + r.width / 2 - tipEl.offsetWidth / 2, innerWidth - tipEl.offsetWidth - 8)) + 'px';
-  tipEl.style.top = Math.max(8, r.top - tipEl.offsetHeight - 10) + 'px';
+  tipEl.style.top = Math.max(8, top - tipEl.offsetHeight - 10) + 'px';
+  return true;
 }
+const follow = () => { if (cur && !tipEl.hidden) place(cur.btn); };
+addEventListener('scroll', follow, true); // capture: catches window AND .ovl__scroll scrolling
+addEventListener('resize', follow);
 function openTip(m, btn, open) {
   cancelHide(); cur = { m, btn };
-  tipEl.innerHTML = tipHtml(m, open); tipEl.hidden = false; place(btn);
+  tipEl.innerHTML = tipHtml(m, open); tipEl.hidden = false; if (!place(btn)) return;
   const more = tipEl.querySelector('.tip__more');
   if (more) { const ex = () => { openTip(m, btn, true); const l = tipEl.querySelector('.tip__list'); if (l) l.focus({ preventScroll: true }); }; more.addEventListener('mouseenter', ex); more.addEventListener('click', ex); }
 }
@@ -262,29 +290,49 @@ tipEl.addEventListener('focusin', cancelHide);
 tipEl.addEventListener('focusout', e => { if (!tipEl.contains(e.relatedTarget) && e.relatedTarget !== (cur && cur.btn)) scheduleHide(); });
 tipEl.addEventListener('keydown', e => { if (e.key === 'Escape') { const b = cur && cur.btn; closeTip(); if (b) b.focus(); } });
 
-// 5. render bars (same .ovl__mark button as the product; ticks + run tail are new children)
-const ovl = document.getElementById('ovl');
-markers.forEach(m => {
-  const btn = document.createElement('button');
-  btn.type = 'button'; btn.className = 'ovl__mark' + (m.late ? ' is-late' : '');
-  btn.style.left = m.left.toFixed(2) + '%'; btn.style.width = m.width.toFixed(2) + '%';
-  if (m.lane != null) btn.style.setProperty('--lane', m.lane);
-  btn.setAttribute('aria-label', m.head.join(', ') + (m.rows.length ? ', ' + m.rows.length + ' machines' : ''));
-  if (m.rows.length) btn.setAttribute('aria-describedby', 'tip');
-  if (m.runFrom != null) btn.insertAdjacentHTML('beforeend', `<span class="ovl__run" style="left:${m.runFrom.toFixed(2)}%"></span>`);
-  m.ticks.forEach(t => btn.insertAdjacentHTML('beforeend', `<span class="ovl__tick" style="left:${t.toFixed(2)}%"></span>`));
-  const show = () => { if (!cur || cur.m !== m) openTip(m, btn, false); else cancelHide(); };
-  btn.addEventListener('mouseenter', show); btn.addEventListener('focus', show);
-  btn.addEventListener('mouseleave', scheduleHide);
-  btn.addEventListener('blur', e => { if (!tipEl.contains(e.relatedTarget)) scheduleHide(); });
-  btn.addEventListener('keydown', e => {
-    if (e.key === 'Escape') closeTip();
-    if ((e.key === 'Enter' || e.key === 'ArrowDown') && m.rows.length) {   // move focus into the tooltip
-      e.preventDefault(); openTip(m, btn, true); const l = tipEl.querySelector('.tip__list'); (l && l.tabIndex === 0 ? l : tipEl).focus();
-    }
+// render bars (same .ovl__mark button as the product; ticks + run tail are new children)
+const ovl = document.getElementById('ovl'), lanesEl = document.getElementById('ovl-lanes'), scrollEl = document.getElementById('ovl-scroll'), moreEl = document.getElementById('ovl-more');
+function updateMore() {
+  const n = +lanesEl.style.getPropertyValue('--lanes'), rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+  const shownBottom = (scrollEl.scrollTop + scrollEl.clientHeight - PAD * rem) / (PITCH * rem);
+  const hidden = Math.max(0, n - Math.floor(shownBottom + 0.05));
+  ovl.classList.toggle('has-below', n > VIS_MAX && hidden > 0);
+  moreEl.textContent = hidden > 0 && n > VIS_MAX ? `\u25be ${hidden} more lane${hidden > 1 ? 's' : ''}` : '';
+}
+scrollEl.addEventListener('scroll', updateMore);
+function render(scn) {
+  closeTip(); lanesEl.innerHTML = ''; scrollEl.scrollTop = 0;
+  const list = SCN[scn] ? cmds.filter(c => SCN[scn].includes(c.shot || 'solo')) : cmds;
+  markers = group(list).map(build);
+  const n = assignLanes(markers), vis = Math.min(n, VIS_MAX);
+  ovl.style.setProperty('--vis', vis); lanesEl.style.setProperty('--lanes', n);
+  ovl.classList.toggle('ovl--scroll', n > VIS_MAX);
+  document.querySelectorAll('[data-scn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.scn === scn)));
+  markers.forEach(m => {
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'ovl__mark';
+    btn.style.left = m.left.toFixed(2) + '%'; btn.style.width = m.width.toFixed(2) + '%';
+    btn.style.setProperty('--lane', m.lane);
+    btn.setAttribute('aria-label', m.head.join(', ') + (m.rows.length ? ', ' + m.rows.length + ' machines' : ''));
+    if (m.rows.length) btn.setAttribute('aria-describedby', 'tip');
+    if (m.runFrom != null) btn.insertAdjacentHTML('beforeend', `<span class="ovl__run" style="left:${m.runFrom.toFixed(2)}%"></span>`);
+    m.ticks.forEach(t => btn.insertAdjacentHTML('beforeend', `<span class="ovl__tick" style="left:${t.toFixed(2)}%"></span>`));
+    const show = () => { if (!cur || cur.m !== m) openTip(m, btn, false); else cancelHide(); };
+    btn.addEventListener('mouseenter', show); btn.addEventListener('focus', show);
+    btn.addEventListener('mouseleave', scheduleHide);
+    btn.addEventListener('blur', e => { if (!tipEl.contains(e.relatedTarget)) scheduleHide(); });
+    btn.addEventListener('keydown', e => {
+      if (e.key === 'Escape') closeTip();
+      if ((e.key === 'Enter' || e.key === 'ArrowDown') && m.rows.length) {
+        e.preventDefault(); openTip(m, btn, true); const l = tipEl.querySelector('.tip__list'); (l && l.tabIndex === 0 ? l : tipEl).focus();
+      }
+    });
+    lanesEl.appendChild(btn);
   });
-  ovl.appendChild(btn);
-});
+  updateMore();
+}
+document.querySelectorAll('[data-scn]').forEach(b => b.addEventListener('click', () => render(b.dataset.scn)));
+render('two');
 
 // static tooltip variants (not interactive)
 const demo = document.getElementById('tipdemo');
