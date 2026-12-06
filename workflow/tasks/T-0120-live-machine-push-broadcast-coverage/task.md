@@ -1,7 +1,7 @@
 ---
 id: T-0120
 title: live-machine-push-broadcast-coverage
-state: draft            # draft | ready | running | blocked | review | changes | merged | closed
+state: merged           # draft | ready | running | blocked | review | changes | merged | closed
 touches: [internal/fleet/bus.go, internal/fleet/fleet.go, internal/panel/ws.go, internal/enroll/enroll.go, cmd/fleet-server/enroll.go, internal/panel/api.go]
 tests: [server]
 after: []
