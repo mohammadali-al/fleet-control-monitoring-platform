@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { MachineLabel } from '../components/MachineLabel';
 import { Link } from 'react-router-dom';
 import { useMachineDetails } from '../hooks/useMachineDetails';
@@ -1253,7 +1253,7 @@ export function MachinesPage() {
   const enrollBusyRef = useRef(false);
 
   // Row menu state
-  const [openMenu, setOpenMenu] = useState(null); // { id, top, left }
+  const [openMenu, setOpenMenu] = useState(null); // { id, anchor, top, left }
   const menuPopRef = useRef(null);
 
   // Re-provision / Remove dialog
@@ -1305,7 +1305,7 @@ export function MachinesPage() {
     refresh: refreshDetails,
   } = useMachineDetails(detailsId, selectedMachineFromList);
 
-  // Pause table refreshes while a row menu is open so the menu never closes under the cursor.
+  // Pause event-driven GETs while a row menu is open; pushes and safety polling stay live.
   useEffect(() => {
     setRefreshPaused(Boolean(openMenu));
   }, [openMenu, setRefreshPaused]);
@@ -1412,6 +1412,7 @@ export function MachinesPage() {
     document.addEventListener('click', onDocClick);
     document.addEventListener('keydown', onKeyDown);
     window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onScroll);
     const first = menuPopRef.current?.querySelector('[role="menuitem"]');
     if (first) first.focus({ preventScroll: true });
 
@@ -1419,6 +1420,7 @@ export function MachinesPage() {
       document.removeEventListener('click', onDocClick);
       document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onScroll);
     };
   }, [openMenu]);
 
@@ -1521,6 +1523,21 @@ export function MachinesPage() {
       return hay.includes(q);
     });
   }, [machines, filterQ, filterRole, filterState]);
+
+  // Re-measure after every render, before paint, as live rows move or resize.
+  useLayoutEffect(() => {
+    if (!openMenu) return;
+    if (!openMenu.anchor.isConnected || !filteredMachines.some((m) => m.id === openMenu.id)) {
+      setOpenMenu(null);
+      return;
+    }
+    const rect = openMenu.anchor.getBoundingClientRect();
+    const top = Math.min(rect.bottom + 4, window.innerHeight - 170 - 8);
+    const left = Math.max(8, rect.right - 176);
+    if (top !== openMenu.top || left !== openMenu.left) {
+      setOpenMenu((prev) => (prev && prev.id === openMenu.id ? { ...prev, top, left } : prev));
+    }
+  });
 
   function toggleOnboard() {
     setOnboardOpen((was) => {
@@ -1861,6 +1878,7 @@ export function MachinesPage() {
     const popH = 170;
     setOpenMenu({
       id,
+      anchor: btnEl,
       top: Math.min(rect.bottom + 4, window.innerHeight - popH - 8),
       left: Math.max(8, rect.right - popW),
     });
@@ -1889,7 +1907,7 @@ export function MachinesPage() {
     (m) => !m.removed && m.state === 'online' && isAgentOutdated(m, serverVersion)
   ).length;
 
-  const activeMenuMachine = openMenu ? machines.find((m) => m.id === openMenu.id) : null;
+  const activeMenuMachine = openMenu ? filteredMachines.find((m) => m.id === openMenu.id) : null;
 
   return (
     <>

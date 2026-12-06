@@ -96,7 +96,15 @@ export function useMachineDetails(machineId, listMachine) {
 
   useEvents(
     (msg) => {
-      if (!machineId || !msg || msg.type !== 'machine') return;
+      if (!machineId || !msg) return;
+      if (msg.type === 'machine_removed' && msg.on === machineId) {
+        setNotFound(true);
+        setWatchdog(null);
+        setError('This machine is no longer in the registry.');
+        setLoading(false);
+        return;
+      }
+      if (msg.type !== 'machine') return;
       if (!msg.machine || msg.machine.id === machineId) {
         if (msg.machine && msg.machine.id === machineId) {
           setFetchedMachine(msg.machine);

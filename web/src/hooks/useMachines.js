@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { useEvents } from '../lib/events';
 
@@ -19,7 +19,7 @@ const EMPTY_SUMMARY = {
  */
 export function useMachines() {
   const [machines, setMachines] = useState([]);
-  const [summary, setSummary] = useState(EMPTY_SUMMARY);
+  const [fetchedSummary, setSummary] = useState(EMPTY_SUMMARY);
   const [serverVersion, setServerVersion] = useState('');
   const [noBackend, setNoBackend] = useState(false);
   const [error, setError] = useState('');
@@ -29,8 +29,24 @@ export function useMachines() {
   const debounceRef = useRef(0);
   const pausedRef = useRef(false);
 
-  const refresh = useCallback(async () => {
-    if (pausedRef.current) return;
+  // Counts always describe the accepted rows; the other summary fields remain GET-owned.
+  const summary = useMemo(() => {
+    const counts = { workers: 0, workers_online: 0, monitors: 0, monitors_online: 0 };
+    for (const machine of machines) {
+      if (machine.removed) continue;
+      if (machine.role === 'worker') {
+        counts.workers += 1;
+        if (machine.state === 'online') counts.workers_online += 1;
+      } else if (machine.role === 'monitor') {
+        counts.monitors += 1;
+        if (machine.state === 'online') counts.monitors_online += 1;
+      }
+    }
+    return { ...fetchedSummary, ...counts };
+  }, [machines, fetchedSummary]);
+
+  const refresh = useCallback(async ({ ignorePause = false } = {}) => {
+    if (pausedRef.current && !ignorePause) return;
     const r = await api('GET', '/api/machines');
     setLoading(false);
     if (r.status === 503) {
@@ -61,10 +77,10 @@ export function useMachines() {
   }, [refresh]);
 
   useEffect(() => {
-    refresh();
+    refresh({ ignorePause: true });
     const iv = window.setInterval(() => {
       setTick((t) => t + 1);
-      refresh();
+      refresh({ ignorePause: true });
     }, 15000);
     return () => {
       window.clearInterval(iv);
@@ -75,19 +91,21 @@ export function useMachines() {
   useEvents(
     (msg) => {
       if (msg && msg.type === 'machine') {
-        if (msg.machine && msg.machine.id && !pausedRef.current) {
+        if (msg.machine && msg.machine.id) {
           setMachines((prev) => {
             const idx = prev.findIndex((x) => x.id === msg.machine.id);
-            if (idx === -1) return prev;
+            if (idx === -1) return [...prev, msg.machine];
             const next = prev.slice();
             next[idx] = msg.machine;
             return next;
           });
         }
         refreshSoon();
+      } else if (msg && msg.type === 'machine_removed') {
+        setMachines((prev) => prev.filter((machine) => machine.id !== msg.on));
       }
     },
-    refresh
+    () => refresh({ ignorePause: true })
   );
 
   const setRefreshPaused = useCallback((paused) => {
