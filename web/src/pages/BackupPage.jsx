@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { StatusAlert } from '../components/StatusAlert';
-import { api } from '../lib/api';
+import { useBackup } from '../hooks/useBackup';
 import { fmtBytes, fmtDateTime } from '../lib/fmt';
 import { usePageTitle } from '../lib/title';
 import { useToast } from '../lib/toast';
@@ -16,25 +16,33 @@ export function BackupPage() {
   usePageTitle('Backup');
   const toast = useToast();
 
-  const [status, setStatus] = useState(null);
-  const [noBackend, setNoBackend] = useState(false);
-  const [noServerMsg, setNoServerMsg] = useState('Loading...');
-  const [configured, setConfigured] = useState(false);
-  const [server, setServer] = useState(null);
-  const [lastBackup, setLastBackup] = useState(null);
-  const [job, setJob] = useState(null);
-  const [reminder, setReminder] = useState(null);
+  const {
+    noBackend,
+    noServerMsg,
+    configured,
+    server,
+    lastBackup,
+    job,
+    reminder,
+    schedule,
+    suggested,
+    status,
+    setStatus,
+    diff,
+    diffLoading,
+    diffError,
+    reach,
+    loadDiff,
+    runBackup,
+    runImport,
+    dismissReminder,
+    saveSchedule,
+    addServer,
+  } = useBackup();
 
-  const [schedule, setSchedule] = useState(null);
-  const [suggested, setSuggested] = useState(null);
   const [schedEnabled, setSchedEnabled] = useState(false);
   const [schedTime, setSchedTime] = useState('02:30');
   const [schedSaving, setSchedSaving] = useState(false);
-
-  const [diff, setDiff] = useState(null);
-  const [diffLoading, setDiffLoading] = useState(false);
-  const [diffError, setDiffError] = useState('');
-  const [reach, setReach] = useState(null); // null | 'ok' | 'error'
 
   const [addForm, setAddForm] = useState({ host: '', port: '', user: '', password: '' });
   const [addingServer, setAddingServer] = useState(false);
@@ -45,132 +53,17 @@ export function BackupPage() {
   const [importError, setImportError] = useState(null);
   const [importing, setImporting] = useState(false);
 
-  const mountedRef = useRef(true);
   const schedTouchedRef = useRef(false);
-  const lastJobStateRef = useRef(null);
-  const pollTimerRef = useRef(0);
-  const haveServerRef = useRef(false);
   const importDialogRef = useRef(null);
 
-  const stopPoll = useCallback(() => {
-    if (pollTimerRef.current) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = 0;
-    }
-  }, []);
-
-  const loadDiff = useCallback(async () => {
-    if (!haveServerRef.current) return;
-    setDiffLoading(true);
-    setDiffError('');
-    const r = await api('GET', '/api/backup/diff');
-    if (!mountedRef.current) return;
-    setDiffLoading(false);
-    if (!r.ok) {
-      setDiff(null);
-      setDiffError(r.data.error || 'The backup server could not be reached.');
-      setReach('error');
-      return;
-    }
-    setDiff(r.data);
-    setDiffError('');
-    setReach('ok');
-  }, []);
-
-  const loadRef = useRef(null);
-
-  const startPoll = useCallback(() => {
-    if (pollTimerRef.current) return;
-    pollTimerRef.current = window.setInterval(() => {
-      if (loadRef.current) loadRef.current();
-    }, 2000);
-  }, []);
-
-  const load = useCallback(async () => {
-    const r = await api('GET', '/api/backup');
-    if (!mountedRef.current) return { ok: false, configured: false };
-    if (!r.ok) {
-      haveServerRef.current = false;
-      setNoBackend(r.status === 503);
-      setConfigured(false);
-      setServer(null);
-      setLastBackup(null);
-      setJob(null);
-      setNoServerMsg(r.data.error || 'The backup service is unavailable.');
-      stopPoll();
-      return { ok: false, configured: false };
-    }
-
-    const d = r.data;
-    const hasServer = Boolean(d.configured);
-    haveServerRef.current = hasServer;
-    setNoBackend(false);
-    setConfigured(hasServer);
-    setServer(hasServer ? d.server || null : null);
-    setLastBackup(d.last_backup || null);
-    setJob(d.job || null);
-    setReminder(d.reminder || null);
-    setNoServerMsg(
-      'No backup server is configured yet. Add one on the right: the archive exists in one place only until you do.'
-    );
-    if (!hasServer) {
-      setDiff(null);
-      setDiffError('');
-      setReach(null);
-    }
-
-    const sc = d.schedule || null;
-    const sg = d.suggested || null;
-    setSchedule(sc);
-    setSuggested(sg);
-    if (sc && !schedTouchedRef.current) {
-      setSchedEnabled(Boolean(sc.enabled));
-      // Nothing saved yet (a zero schedule, off): offer the suggested time instead of 00:00.
-      const shown = !sc.enabled && !sc.hour && !sc.minute && sg ? sg : sc;
-      setSchedTime(formatScheduleTime(shown));
-    }
-
-    const isRunning = Boolean(d.job && d.job.state === 'running');
-    if (isRunning) {
-      startPoll();
-    } else {
-      stopPoll();
-    }
-
-    if (lastJobStateRef.current === 'running' && d.job && d.job.state !== 'running') {
-      const done = d.job.state === 'done';
-      const prefix = d.job.kind === 'import' ? 'Import ' : 'Backup ';
-      setStatus({
-        kind: done ? 'ok' : 'danger',
-        msg: prefix + (done ? `finished. ${d.job.summary || ''}` : `failed: ${d.job.error || ''}`),
-      });
-      loadDiff();
-    }
-    lastJobStateRef.current = d.job ? d.job.state : null;
-
-    return { ok: true, configured: hasServer };
-  }, [loadDiff, startPoll, stopPoll]);
-
-  loadRef.current = load;
-
   useEffect(() => {
-    mountedRef.current = true;
-    load().then((res) => {
-      if (mountedRef.current && res?.configured) {
-        loadDiff();
-      }
-    });
-
-    const bgTimer = window.setInterval(() => {
-      if (!document.hidden && loadRef.current) loadRef.current();
-    }, 30000);
-
-    return () => {
-      mountedRef.current = false;
-      stopPoll();
-      window.clearInterval(bgTimer);
-    };
-  }, [load, loadDiff, stopPoll]);
+    if (!schedule || schedTouchedRef.current) return;
+    setSchedEnabled(Boolean(schedule.enabled));
+    // Nothing saved yet (a zero schedule, off): offer the suggested time instead of 00:00.
+    const shown =
+      !schedule.enabled && !schedule.hour && !schedule.minute && suggested ? suggested : schedule;
+    setSchedTime(formatScheduleTime(shown));
+  }, [schedule, suggested]);
 
   useEffect(() => {
     const dlg = importDialogRef.current;
@@ -180,26 +73,11 @@ export function BackupPage() {
   }, [importOpen]);
 
   const handleRunBackup = async () => {
-    const r = await api('POST', '/api/backup/run', {});
-    if (!mountedRef.current) return;
-    if (!r.ok) {
-      setStatus({ kind: 'danger', msg: r.data.error || 'The backup could not be started.' });
-      return;
-    }
-    setStatus({
-      kind: 'info',
-      msg: 'Backup started. Files are copied additively and each one is verified on the backup server.',
-    });
-    lastJobStateRef.current = 'running';
-    if (r.data.job) setJob(r.data.job);
-    load();
-    startPoll();
+    await runBackup();
   };
 
   const handleDismissReminder = async () => {
-    await api('POST', '/api/backup/reminder/dismiss', {});
-    if (!mountedRef.current) return;
-    setReminder(null);
+    await dismissReminder();
   };
 
   const handleScheduleSubmit = async (e) => {
@@ -208,12 +86,7 @@ export function BackupPage() {
     const hour = parseInt(parts[0], 10);
     const minute = parseInt(parts[1], 10);
     setSchedSaving(true);
-    const r = await api('POST', '/api/backup/schedule', {
-      enabled: schedEnabled,
-      hour,
-      minute,
-    });
-    if (!mountedRef.current) return;
+    const r = await saveSchedule({ enabled: schedEnabled, hour, minute });
     setSchedSaving(false);
     if (!r.ok) {
       setStatus({ kind: 'danger', msg: r.data.error || 'The schedule was not saved.' });
@@ -225,7 +98,6 @@ export function BackupPage() {
       kind: 'ok',
       msg: saved?.enabled ? `Schedule saved: ${saved.text}.` : 'Schedule saved (off).',
     });
-    load();
   };
 
   const handleAddServer = async (e) => {
@@ -241,8 +113,7 @@ export function BackupPage() {
       msg: `Connecting to ${host} and installing a key. This can take a moment.`,
     });
 
-    const r = await api('POST', '/api/backup/server', { host, port, user, password });
-    if (!mountedRef.current) return;
+    const r = await addServer({ host, port, user, password });
     setAddingServer(false);
     setAddForm((prev) => ({ ...prev, password: '' }));
 
@@ -261,13 +132,6 @@ export function BackupPage() {
       : `The diff could not be computed: ${r.data.diff_error || ''}`;
     setStatus({ kind: 'ok', msg: `Backup server added. ${diffSummary}` });
     setAddForm({ host: '', port: '', user: '', password: '' });
-
-    await load();
-    if (mountedRef.current && r.data.diff) {
-      setDiff(r.data.diff);
-      setDiffError('');
-      setReach('ok');
-    }
   };
 
   const openImportDialog = () => {
@@ -292,24 +156,14 @@ export function BackupPage() {
     }
     setImporting(true);
     setImportError(null);
-    const r = await api('POST', '/api/backup/import', {
-      confirm: true,
-      overwrite: importOverwrite,
-    });
-    if (!mountedRef.current) return;
+    const r = await runImport(importOverwrite);
     setImporting(false);
     if (!r.ok) {
       const msg = r.data.error || 'The import could not be started.';
-      setStatus({ kind: 'danger', msg });
       setImportError({ kind: 'danger', msg });
       return;
     }
     closeImportDialog();
-    setStatus({ kind: 'info', msg: 'Import started.' });
-    lastJobStateRef.current = 'running';
-    if (r.data.job) setJob(r.data.job);
-    load();
-    startPoll();
   };
 
   const running = Boolean(job && job.state === 'running');

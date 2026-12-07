@@ -20,9 +20,13 @@ type observer interface {
 	SyncStatuses() map[string]fleet.SyncStatus
 
 	StartBackup() error
+	StartBackupJob() (fleet.BackupJob, error)
 	StartImport(overwrite bool) error
+	StartImportJob(overwrite bool) (fleet.BackupJob, error)
 	BackupJobStatus() (fleet.BackupJob, bool)
+	BackupJobSnapshot() (*fleet.BackupJob, *fleet.BackupJob, []fleet.BackupJob)
 	BackupReminder(now time.Time) (backup.Reminder, bool)
+	BackupReminderView(now time.Time) (backup.Reminder, bool)
 	DismissBackupReminder(now time.Time)
 
 	PushMonitorConfigs(ctx context.Context)

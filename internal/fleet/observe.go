@@ -2,10 +2,11 @@ package fleet
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -69,8 +70,10 @@ const (
 	EventWatchdogEvents    = "watchdog_events"
 	EventWatchdogPolicy    = "watchdog_policy"
 	EventWatchdogDay       = "watchdog_day"
+	EventBackup            = "backup"
 
 	defaultDiskSampleInterval = 30 * time.Second
+	maxRecentBackupJobs       = 16
 )
 
 // OpenObserve opens every backend under dataDir (D-0006): the archive
@@ -172,6 +175,12 @@ func (m *Manager) SetObserve(o *Observe) {
 			PolicyFor: o.Profile.PolicyFor,
 			OnEvent:   func(_ string, ev WatchdogEvent) { m.publishWatchdog(ev) },
 		})
+	}
+	if o.Backup != nil {
+		o.Backup.OnChange(func(what string) { m.onBackupServiceChange(what) })
+		o.Backup.OnTick(func(now time.Time) { m.evaluateBackupDeadlines(now) })
+		m.evaluateBackupDeadlines(o.Backup.Now())
+		m.bus.MarkDirty(EventBackup, "config")
 	}
 	m.startObserveLoops()
 }
@@ -424,27 +433,50 @@ func (m *Manager) SyncStatuses() map[string]SyncStatus {
 
 // BackupJob is the state of the last operator-started backup or import.
 type BackupJob struct {
-	Kind     string    `json:"kind"`  // backup | import
-	State    string    `json:"state"` // running | done | failed
-	Started  time.Time `json:"started"`
-	Finished time.Time `json:"finished,omitempty"`
-	Summary  string    `json:"summary,omitempty"`
-	Error    string    `json:"error,omitempty"`
-	Uploaded int       `json:"uploaded"`
-	Replaced int       `json:"replaced"`
-	Same     int       `json:"unchanged"`
-	Failed   int       `json:"failed"`
-	Bytes    int64     `json:"bytes"`
+	ID        string    `json:"id,omitempty"`
+	Kind      string    `json:"kind"`  // backup | import
+	State     string    `json:"state"` // running | done | failed
+	Started   time.Time `json:"started"`
+	Finished  time.Time `json:"finished,omitempty"`
+	Summary   string    `json:"summary,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	Uploaded  int       `json:"uploaded"`
+	Replaced  int       `json:"replaced"`
+	Same      int       `json:"unchanged"`
+	Failed    int       `json:"failed"`
+	Bytes     int64     `json:"bytes"`
 	// Conflicts lists local files an import kept because they differ.
 	Conflicts []string `json:"conflicts,omitempty"`
+}
+
+func cloneBackupJob(j BackupJob) BackupJob {
+	if len(j.Conflicts) > 0 {
+		j.Conflicts = append([]string(nil), j.Conflicts...)
+	}
+	return j
+}
+
+func cloneBackupJobPtr(j *BackupJob) *BackupJob {
+	if j == nil {
+		return nil
+	}
+	c := cloneBackupJob(*j)
+	return &c
 }
 
 // StartBackup runs "back up now" in the background. ErrBusy if a backup or
 // import started here is running; backup.ErrBackupRunning covers a scheduled
 // run that is in progress.
 func (m *Manager) StartBackup() error {
-	return m.startBackupJob("backup", func(ctx context.Context, bk *backup.Service) BackupJob {
-		res, err := bk.BackupNow(ctx)
+	_, err := m.StartBackupJob()
+	return err
+}
+
+// StartBackupJob runs "back up now" in the background and returns the accepted
+// job captured at creation time with its stable run identity.
+func (m *Manager) StartBackupJob() (BackupJob, error) {
+	return m.startBackupJob("backup", func(ctx context.Context, bk *backup.Service, runID string) BackupJob {
+		res, err := bk.BackupNowWithID(ctx, runID)
 		j := BackupJob{}
 		if res != nil {
 			j.Uploaded, j.Replaced, j.Same, j.Failed, j.Bytes = len(res.Uploaded), len(res.Replaced), res.Unchanged, len(res.Errors), res.Bytes
@@ -460,24 +492,25 @@ func (m *Manager) StartBackup() error {
 
 // StartImport restores from the backup server in the background.
 func (m *Manager) StartImport(overwrite bool) error {
-	return m.startBackupJob("import", func(ctx context.Context, bk *backup.Service) BackupJob {
-		res, err := bk.Restore(ctx, backup.RestoreOptions{Overwrite: overwrite})
+	_, err := m.StartImportJob(overwrite)
+	return err
+}
+
+// StartImportJob restores from the backup server in the background and returns
+// the accepted job captured at creation time with its stable run identity.
+func (m *Manager) StartImportJob(overwrite bool) (BackupJob, error) {
+	return m.startBackupJob("import", func(ctx context.Context, bk *backup.Service, _ string) BackupJob {
+		res, err := bk.Restore(ctx, backup.RestoreOptions{
+			Overwrite: overwrite,
+			OnArchiveDir: func(machine string) {
+				if o := m.Observe(); o != nil && o.Archive != nil {
+					o.Archive.Restored(machine)
+				}
+			},
+		})
 		j := BackupJob{}
 		if res != nil {
 			j.Uploaded, j.Same, j.Failed, j.Bytes, j.Conflicts = len(res.Restored), res.Unchanged, len(res.Errors), res.Bytes, res.Conflicts
-			if o := m.Observe(); o != nil && o.Archive != nil {
-				machines := make(map[string]struct{})
-				for _, file := range res.Restored {
-					rel, ok := strings.CutPrefix(file.Path, evidence.ArchiveDir+"/")
-					machine, _, nested := strings.Cut(rel, "/")
-					if ok && nested {
-						machines[machine] = struct{}{}
-					}
-				}
-				for machine := range machines {
-					o.Archive.Restored(machine)
-				}
-			}
 		}
 		if err != nil {
 			j.Error = err.Error()
@@ -488,22 +521,26 @@ func (m *Manager) StartImport(overwrite bool) error {
 	})
 }
 
-func (m *Manager) startBackupJob(kind string, run func(context.Context, *backup.Service) BackupJob) error {
+func (m *Manager) startBackupJob(kind string, run func(context.Context, *backup.Service, string) BackupJob) (BackupJob, error) {
 	o := m.Observe()
 	if o == nil || o.Backup == nil {
-		return ErrUnavailable
+		return BackupJob{}, ErrUnavailable
 	}
 	if _, ok := o.Backup.Server(); !ok {
-		return backup.ErrNoServer
+		return BackupJob{}, backup.ErrNoServer
 	}
-	started := time.Now()
+	started := o.Backup.Now()
 	m.omx.Lock()
 	if m.bjob != nil && m.bjob.State == "running" {
 		m.omx.Unlock()
-		return ErrBusy
+		return BackupJob{}, ErrBusy
 	}
-	m.bjob = &BackupJob{Kind: kind, State: "running", Started: started}
+	m.bjobSeq++
+	id := fmt.Sprintf("%s-%d", m.bjobEpoch, m.bjobSeq)
+	accepted := BackupJob{ID: id, Kind: kind, State: "running", Started: started}
+	m.bjob = cloneBackupJobPtr(&accepted)
 	m.omx.Unlock()
+	m.bus.MarkDirty(EventBackup, "job")
 
 	m.mu.Lock()
 	parent := m.ctx
@@ -514,20 +551,26 @@ func (m *Manager) startBackupJob(kind string, run func(context.Context, *backup.
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
-		j := run(parent, o.Backup)
-		j.Kind, j.Started, j.Finished = kind, started, time.Now()
+		j := run(parent, o.Backup, id)
+		j.ID, j.Kind, j.Started, j.Finished = id, kind, started, o.Backup.Now()
 		j.State = "done"
 		if j.Error != "" {
 			j.State = "failed"
 		}
 		m.omx.Lock()
-		m.bjob = &j
+		m.bjob = cloneBackupJobPtr(&j)
+		m.lastTermJob = cloneBackupJobPtr(&j)
+		m.recentTermJobs = append(m.recentTermJobs, cloneBackupJob(j))
+		if len(m.recentTermJobs) > maxRecentBackupJobs {
+			m.recentTermJobs = append([]BackupJob(nil), m.recentTermJobs[len(m.recentTermJobs)-maxRecentBackupJobs:]...)
+		}
 		m.omx.Unlock()
+		m.bus.MarkDirty(EventBackup, "job")
 		if j.Error != "" {
-			m.log.Warn("backup job failed", "component", "fleet", "kind", kind, "err", j.Error)
+			m.log.Warn("backup job failed", "component", "fleet", "kind", kind, "id", id, "err", j.Error)
 		}
 	}()
-	return nil
+	return accepted, nil
 }
 
 // BackupJobStatus returns the last operator-started backup or import, if any.
@@ -537,7 +580,92 @@ func (m *Manager) BackupJobStatus() (BackupJob, bool) {
 	if m.bjob == nil {
 		return BackupJob{}, false
 	}
-	return *m.bjob, true
+	return cloneBackupJob(*m.bjob), true
+}
+
+// BackupJobSnapshot returns detached copies of the current/latest job, the
+// retained last terminal job, and the bounded tail of recent terminal jobs.
+func (m *Manager) BackupJobSnapshot() (cur *BackupJob, lastTerm *BackupJob, recent []BackupJob) {
+	m.omx.Lock()
+	defer m.omx.Unlock()
+	cur = cloneBackupJobPtr(m.bjob)
+	lastTerm = cloneBackupJobPtr(m.lastTermJob)
+	if len(m.recentTermJobs) > 0 {
+		recent = make([]BackupJob, len(m.recentTermJobs))
+		for i, j := range m.recentTermJobs {
+			recent[i] = cloneBackupJob(j)
+		}
+	}
+	return cur, lastTerm, recent
+}
+
+func (m *Manager) onBackupServiceChange(what string) {
+	if what != "reminder" {
+		if o := m.Observe(); o != nil && o.Backup != nil {
+			m.evaluateBackupDeadlines(o.Backup.Now())
+		}
+	}
+	m.bus.MarkDirty(EventBackup, what)
+}
+
+func (m *Manager) evaluateBackupDeadlines(now time.Time) {
+	o := m.Observe()
+	if o == nil || o.Backup == nil {
+		return
+	}
+	sc := o.Backup.Schedule()
+	_, hasSrv := o.Backup.Server()
+	last, hasLast := o.Backup.LastBackup()
+	var schedNext string
+	if sc.Enabled {
+		schedNext = sc.Next(now).Format(time.RFC3339)
+	}
+	day := now.Format("2006-01-02")
+
+	m.omx.Lock()
+	needEval := m.rem.day != day || (!m.rem.have && !m.rem.dismissed)
+	m.omx.Unlock()
+
+	var evalRem backup.Reminder
+	var haveEval bool
+	if needEval {
+		evalRem, haveEval = o.Backup.Reminder(now)
+	}
+
+	m.omx.Lock()
+	remChanged := false
+	if m.rem.day != day {
+		m.rem = reminderState{day: day}
+		if haveEval {
+			m.rem.r, m.rem.have = evalRem, true
+		}
+		remChanged = true
+	} else if needEval && haveEval && !m.rem.dismissed && !m.rem.have {
+		m.rem.r, m.rem.have = evalRem, true
+		remChanged = true
+	}
+	if m.rem.day == day && m.rem.have {
+		switch {
+		case m.rem.r.Kind == backup.ReminderNoServer && hasSrv:
+			m.rem.have = false
+			remChanged = true
+		case m.rem.r.Kind == backup.ReminderStale && hasLast && last.OK && now.Sub(last.Finished) <= backup.ReminderInterval:
+			m.rem.have = false
+			remChanged = true
+		}
+	}
+	schedChanged := schedNext != m.lastSchedNext
+	if schedChanged {
+		m.lastSchedNext = schedNext
+	}
+	m.omx.Unlock()
+
+	if schedChanged {
+		m.bus.MarkDirty(EventBackup, "schedule")
+	}
+	if remChanged {
+		m.bus.MarkDirty(EventBackup, "reminder")
+	}
 }
 
 // BackupReminder returns today's backup reminder (at most one per local
@@ -548,16 +676,21 @@ func (m *Manager) BackupReminder(now time.Time) (backup.Reminder, bool) {
 	if o == nil || o.Backup == nil {
 		return backup.Reminder{}, false
 	}
+	m.evaluateBackupDeadlines(now)
+	return m.BackupReminderView(now)
+}
+
+// BackupReminderView reads the current day's cached reminder state without
+// triggering delivery side effects.
+func (m *Manager) BackupReminderView(now time.Time) (backup.Reminder, bool) {
+	o := m.Observe()
+	if o == nil || o.Backup == nil {
+		return backup.Reminder{}, false
+	}
 	day := now.Format("2006-01-02")
 	m.omx.Lock()
 	defer m.omx.Unlock()
-	if m.rem.day != day {
-		m.rem = reminderState{day: day}
-		if r, ok := o.Backup.Reminder(now); ok {
-			m.rem.r, m.rem.have = r, true
-		}
-	}
-	if !m.rem.have || m.rem.dismissed {
+	if m.rem.day != day || !m.rem.have || m.rem.dismissed {
 		return backup.Reminder{}, false
 	}
 	return m.rem.r, true
@@ -568,10 +701,18 @@ func (m *Manager) BackupReminder(now time.Time) (backup.Reminder, bool) {
 func (m *Manager) DismissBackupReminder(now time.Time) {
 	day := now.Format("2006-01-02")
 	m.omx.Lock()
-	if m.rem.day == day {
+	changed := false
+	if m.rem.day != day {
+		m.rem = reminderState{day: day, dismissed: true}
+		changed = true
+	} else if !m.rem.dismissed {
 		m.rem.dismissed = true
+		changed = true
 	}
 	m.omx.Unlock()
+	if changed {
+		m.bus.MarkDirty(EventBackup, "reminder")
+	}
 }
 
 type reminderState struct {
@@ -591,17 +732,25 @@ type observeState struct {
 	sync            map[string]SyncStatus
 	syncTokens      map[string]uint64
 	syncSeq         uint64
+	bjobEpoch       string
+	bjobSeq         uint64
 	bjob            *BackupJob
+	lastTermJob     *BackupJob
+	recentTermJobs  []BackupJob
+	lastSchedNext   string
 	rem             reminderState
 	wdsubs          map[int]chan WatchdogEvent
 	wdnext          int
 }
 
 func newObserveState() observeState {
+	var epochBytes [8]byte
+	_, _ = rand.Read(epochBytes[:])
 	return observeState{
 		syncers:    map[string]*nodeSyncer{},
 		sync:       map[string]SyncStatus{},
 		syncTokens: map[string]uint64{},
+		bjobEpoch:  hex.EncodeToString(epochBytes[:]),
 		wdsubs:     map[int]chan WatchdogEvent{},
 	}
 }

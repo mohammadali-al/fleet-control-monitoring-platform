@@ -54,9 +54,13 @@ type bkSchedule struct {
 }
 
 func scheduleView(sc backup.Schedule, withNext bool) bkSchedule {
+	return scheduleViewAt(sc, withNext, time.Now())
+}
+
+func scheduleViewAt(sc backup.Schedule, withNext bool, now time.Time) bkSchedule {
 	v := bkSchedule{Enabled: sc.Enabled, Hour: sc.Hour, Minute: sc.Minute, Text: sc.String(), Reason: sc.Reason}
 	if withNext && sc.Enabled {
-		v.Next = sc.Next(time.Now()).Format(time.RFC3339)
+		v.Next = sc.Next(now).Format(time.RFC3339)
 	}
 	return v
 }
@@ -66,10 +70,11 @@ func (s *server) bkStatus(w http.ResponseWriter, _ *http.Request, ob observer, o
 		notConfigured(w, "the backup service")
 		return
 	}
+	now := o.Backup.Now()
 	out := map[string]any{
 		"configured": false,
-		"schedule":   scheduleView(o.Backup.Schedule(), true),
-		"suggested":  scheduleView(backup.SuggestSchedule(), false),
+		"schedule":   scheduleViewAt(o.Backup.Schedule(), true, now),
+		"suggested":  scheduleViewAt(backup.SuggestSchedule(), false, now),
 		"set":        backup.SetDirs(),
 	}
 	if srv, ok := o.Backup.Server(); ok {
@@ -79,10 +84,17 @@ func (s *server) bkStatus(w http.ResponseWriter, _ *http.Request, ob observer, o
 	if last, ok := o.Backup.LastBackup(); ok {
 		out["last_backup"] = last
 	}
-	if job, ok := ob.BackupJobStatus(); ok {
-		out["job"] = job
+	cur, lastTerm, recent := ob.BackupJobSnapshot()
+	if cur != nil {
+		out["job"] = *cur
 	}
-	if rem, ok := ob.BackupReminder(time.Now()); ok {
+	if lastTerm != nil {
+		out["last_job"] = *lastTerm
+	}
+	if len(recent) > 0 {
+		out["recent_jobs"] = boundBackupRecentJobs(recent)
+	}
+	if rem, ok := ob.BackupReminder(now); ok {
 		out["reminder"] = map[string]string{"kind": rem.Kind, "message": rem.Message}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -197,7 +209,7 @@ func (s *server) bkAddServer(w http.ResponseWriter, r *http.Request, _ observer,
 		writeJSON(w, http.StatusBadGateway, errBody(err.Error()))
 		return
 	}
-	out := map[string]any{"server": serverView(res.Server), "suggested": scheduleView(res.Suggested, false)}
+	out := map[string]any{"server": serverView(res.Server), "suggested": scheduleViewAt(res.Suggested, false, o.Backup.Now())}
 	if res.Diff != nil {
 		out["diff"] = diffView(res.Diff)
 	}
@@ -209,11 +221,11 @@ func (s *server) bkAddServer(w http.ResponseWriter, r *http.Request, _ observer,
 
 func (s *server) bkRun(w http.ResponseWriter, r *http.Request, ob observer, _ *fleet.Observe) {
 	s.log.Info("back up now", "component", "panel", "operator", operatorFrom(r))
-	if err := ob.StartBackup(); err != nil {
+	job, err := ob.StartBackupJob()
+	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	job, _ := ob.BackupJobStatus()
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
 }
 
@@ -232,11 +244,11 @@ func (s *server) bkImport(w http.ResponseWriter, r *http.Request, ob observer, _
 		return
 	}
 	s.log.Warn("import from backup", "component", "panel", "operator", operatorFrom(r), "overwrite", b.Overwrite)
-	if err := ob.StartImport(b.Overwrite); err != nil {
+	job, err := ob.StartImportJob(b.Overwrite)
+	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	job, _ := ob.BackupJobStatus()
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
 }
 
@@ -265,10 +277,14 @@ func (s *server) bkSchedule(w http.ResponseWriter, r *http.Request, _ observer, 
 		return
 	}
 	s.log.Info("backup schedule set", "component", "panel", "operator", operatorFrom(r), "schedule", sc.String(), "enabled", sc.Enabled)
-	writeJSON(w, http.StatusOK, map[string]any{"schedule": scheduleView(sc, true)})
+	writeJSON(w, http.StatusOK, map[string]any{"schedule": scheduleViewAt(sc, true, o.Backup.Now())})
 }
 
-func (s *server) bkDismiss(w http.ResponseWriter, _ *http.Request, ob observer, _ *fleet.Observe) {
-	ob.DismissBackupReminder(time.Now())
+func (s *server) bkDismiss(w http.ResponseWriter, _ *http.Request, ob observer, o *fleet.Observe) {
+	if o.Backup == nil {
+		notConfigured(w, "the backup service")
+		return
+	}
+	ob.DismissBackupReminder(o.Backup.Now())
 	writeJSON(w, http.StatusOK, map[string]bool{"dismissed": true})
 }

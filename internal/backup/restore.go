@@ -24,6 +24,9 @@ type RestoreOptions struct {
 	// Default false: such a file is kept and reported as a conflict, so an
 	// import never destroys newer local data unless the operator asks.
 	Overwrite bool
+	// OnArchiveDir, when non-nil, is called with the machine ID after archive
+	// changes for that machine become visible in Dest.
+	OnArchiveDir func(machine string)
 }
 
 // RestoreResult reports an import.
@@ -127,6 +130,14 @@ func (s *Service) restoreFrom(ctx context.Context, rem Remote, opts RestoreOptio
 			return res, fmt.Errorf("backup: metadata scratch budget exceeded")
 		}
 	}
+	dirtyMachines := map[string]bool{}
+	if opts.OnArchiveDir != nil {
+		defer func() {
+			for machine := range dirtyMachines {
+				opts.OnArchiveDir(machine)
+			}
+		}()
+	}
 	for _, rel := range files {
 		if err := ctx.Err(); err != nil {
 			return res, err
@@ -163,6 +174,14 @@ func (s *Service) restoreFrom(ctx context.Context, rem Remote, opts RestoreOptio
 		default:
 			res.Restored = append(res.Restored, entry)
 			res.Bytes += entry.Size
+			if machine, ok := archiveMachine(rel); ok {
+				if dependencyRank(rel) > 0 && opts.OnArchiveDir != nil {
+					opts.OnArchiveDir(machine)
+					delete(dirtyMachines, machine)
+				} else {
+					dirtyMachines[machine] = true
+				}
+			}
 		}
 	}
 	s.log.Info("backup: import finished", "restored", len(res.Restored), "unchanged", res.Unchanged,
@@ -180,6 +199,18 @@ const (
 	restoreSame
 	restoreConflict
 )
+
+func archiveMachine(rel string) (string, bool) {
+	after, ok := strings.CutPrefix(rel, "archive/")
+	if !ok {
+		return "", false
+	}
+	machine, _, nested := strings.Cut(after, "/")
+	if !nested || machine == "" {
+		return "", false
+	}
+	return machine, true
+}
 
 // inSet reports whether rel is a safe relative path inside one of the set dirs.
 func inSet(rel string) bool {

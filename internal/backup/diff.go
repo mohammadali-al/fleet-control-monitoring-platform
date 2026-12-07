@@ -124,31 +124,59 @@ func (s *Service) Schedule() Schedule {
 }
 
 // SetSchedule stores the nightly schedule. A running Run loop picks it up at
-// its next wake-up (within a minute).
+// once.
 func (s *Service) SetSchedule(sc Schedule) error {
 	if sc.Hour < 0 || sc.Hour > 23 || sc.Minute < 0 || sc.Minute > 59 {
 		return fmt.Errorf("backup: invalid schedule time %02d:%02d", sc.Hour, sc.Minute)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.st.Schedule = &sc
-	return s.saveLocked()
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.notify("schedule")
+	s.Wake()
+	return nil
 }
 
 // Run executes the nightly schedule until ctx ends: when the schedule is
 // enabled and a server is configured it calls BackupNow at the scheduled time.
+// It also evaluates reminder and next-run deadlines via the OnTick hook.
 // A failed run is logged and retried the next night; the operator can always
 // use BackupNow.
 func (s *Service) Run(ctx context.Context) {
+	s.emitTick(s.now())
 	for {
+		now := s.now()
 		sc := s.Schedule()
-		wait := time.Minute // re-read the schedule at least once a minute
+		wait := s.checkInterval
+		if wait <= 0 {
+			wait = time.Minute
+		}
 		var next time.Time
-		if _, ok := s.Server(); ok && sc.Enabled {
-			next = sc.Next(s.now())
-			if d := next.Sub(s.now()); d < wait {
+		_, hasSrv := s.Server()
+		if hasSrv && sc.Enabled {
+			next = sc.Next(now)
+			if d := next.Sub(now); d < wait {
 				wait = d
 			}
+		}
+		midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
+		if d := midnight.Sub(now); d > 0 && d < wait {
+			wait = d
+		}
+		if hasSrv {
+			if last, ok := s.LastBackup(); ok && last.OK {
+				staleAt := last.Finished.Add(ReminderInterval).Add(time.Nanosecond)
+				if d := staleAt.Sub(now); d > 0 && d < wait {
+					wait = d
+				}
+			}
+		}
+		if wait < 0 {
+			wait = 0
 		}
 		t := time.NewTimer(wait)
 		select {
@@ -156,13 +184,19 @@ func (s *Service) Run(ctx context.Context) {
 			t.Stop()
 			return
 		case <-t.C:
+		case <-s.wake:
+			t.Stop()
 		}
-		if next.IsZero() || s.now().Before(next) {
-			continue
+		now = s.now()
+		scNow := s.Schedule()
+		_, hasSrvNow := s.Server()
+		if hasSrvNow && scNow.Enabled && !next.IsZero() && scNow.Hour == sc.Hour && scNow.Minute == sc.Minute && !now.Before(next) {
+			if _, err := s.BackupNow(ctx); err != nil {
+				s.log.Warn("backup: scheduled run did not complete", "err", err)
+			}
+			now = s.now()
 		}
-		if _, err := s.BackupNow(ctx); err != nil {
-			s.log.Warn("backup: scheduled run did not complete", "err", err)
-		}
+		s.emitTick(now)
 	}
 }
 
@@ -192,8 +226,8 @@ const ReminderInterval = 24 * time.Hour
 func (s *Service) Reminder(now time.Time) (Reminder, bool) {
 	day := now.Format("2006-01-02")
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.st.LastReminder == day {
+		s.mu.Unlock()
 		return Reminder{}, false
 	}
 	var r Reminder
@@ -203,11 +237,14 @@ func (s *Service) Reminder(now time.Time) (Reminder, bool) {
 	case s.st.LastBackup == nil || !s.st.LastBackup.OK || now.Sub(s.st.LastBackup.Finished) > ReminderInterval:
 		r = Reminder{Kind: ReminderStale, Message: "There has been no successful backup in the last day."}
 	default:
+		s.mu.Unlock()
 		return Reminder{}, false
 	}
 	s.st.LastReminder = day
 	if err := s.saveLocked(); err != nil {
 		s.log.Debug("backup: could not record the reminder date", "err", err)
 	}
+	s.mu.Unlock()
+	s.notify("reminder")
 	return r, true
 }

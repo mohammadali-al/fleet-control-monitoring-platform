@@ -175,24 +175,32 @@ type DialFunc func(ctx context.Context, srv Server, cred Credential) (Remote, st
 
 // Options configure a Service. The zero value selects production behavior.
 type Options struct {
-	Dial        DialFunc         // default: real SSH
-	Now         func() time.Time // default: time.Now
-	Log         *slog.Logger
-	DialTimeout time.Duration // default 15s
+	Dial          DialFunc         // default: real SSH
+	Now           func() time.Time // default: time.Now
+	Log           *slog.Logger
+	DialTimeout   time.Duration // default 15s
+	CheckInterval time.Duration // default 1m; schedule & reminder deadline check cadence
 }
 
 // Service is the main-server side of the backup: the server record, schedule,
 // replication, diff, restore and reminder. Methods are safe for concurrent use.
 type Service struct {
-	dataDir string
-	dial    DialFunc
-	now     func() time.Time
-	log     *slog.Logger
+	dataDir       string
+	dial          DialFunc
+	now           func() time.Time
+	log           *slog.Logger
+	checkInterval time.Duration
 
 	runMu sync.Mutex // held for the duration of a backup or restore
 
-	mu sync.Mutex // guards st; never held across network or disk-scan work
-	st state
+	wake chan struct{}
+
+	mu       sync.Mutex // guards st and hooks; never held across network, disk-scan, or callback work
+	st       state
+	onChange func(what string)
+	onTick   func(time.Time)
+	runEpoch string
+	runSeq   uint64
 }
 
 type state struct {
@@ -204,6 +212,7 @@ type state struct {
 
 // RunRecord summarizes a finished backup, kept in the state file.
 type RunRecord struct {
+	ID       string    `json:"id,omitempty"`
 	Started  time.Time `json:"started"`
 	Finished time.Time `json:"finished"`
 	OK       bool      `json:"ok"`
@@ -217,7 +226,23 @@ func Open(dataDir string, opts Options) (*Service, error) {
 	if dataDir == "" {
 		return nil, errors.New("backup: needs a data dir")
 	}
-	s := &Service{dataDir: dataDir, dial: opts.Dial, now: opts.Now, log: opts.Log}
+	var epochBytes [8]byte
+	if _, err := rand.Read(epochBytes[:]); err != nil {
+		return nil, fmt.Errorf("backup: random run epoch: %w", err)
+	}
+	checkInterval := opts.CheckInterval
+	if checkInterval <= 0 {
+		checkInterval = time.Minute
+	}
+	s := &Service{
+		dataDir:       dataDir,
+		dial:          opts.Dial,
+		now:           opts.Now,
+		log:           opts.Log,
+		checkInterval: checkInterval,
+		wake:          make(chan struct{}, 1),
+		runEpoch:      hex.EncodeToString(epochBytes[:]),
+	}
 	if s.now == nil {
 		s.now = time.Now
 	}
@@ -295,6 +320,61 @@ func writeFileAtomic(p string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return nil
+}
+
+// Now returns the current time from the service's injectable clock.
+func (s *Service) Now() time.Time { return s.now() }
+
+// Wake nudges a running Run loop to re-evaluate deadlines immediately.
+func (s *Service) Wake() {
+	if s.wake == nil {
+		return
+	}
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// OnChange installs a callback invoked after committed state updates (outside s.mu).
+func (s *Service) OnChange(fn func(what string)) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
+}
+
+// OnTick installs a callback invoked during the Run lifecycle to evaluate
+// reminder and next-run deadlines against the service's clock.
+func (s *Service) OnTick(fn func(time.Time)) {
+	s.mu.Lock()
+	s.onTick = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) notify(what string) {
+	s.mu.Lock()
+	fn := s.onChange
+	s.mu.Unlock()
+	if fn != nil {
+		fn(what)
+	}
+}
+
+func (s *Service) emitTick(now time.Time) {
+	s.mu.Lock()
+	fn := s.onTick
+	s.mu.Unlock()
+	if fn != nil {
+		fn(now)
+	}
+}
+
+func (s *Service) nextRunID() string {
+	s.mu.Lock()
+	s.runSeq++
+	id := fmt.Sprintf("bk-%s-%d", s.runEpoch, s.runSeq)
+	s.mu.Unlock()
+	return id
 }
 
 // Server returns the configured backup server.
@@ -392,6 +472,8 @@ func (s *Service) AddServer(ctx context.Context, srv Server, password []byte) (*
 	if err != nil {
 		return nil, fmt.Errorf("backup: record server: %w", err)
 	}
+	s.notify("server")
+	s.Wake()
 	s.log.Info("backup: server added", "host", srv.Host, "user", srv.User, "auth", srv.Auth, "path", RemoteDataDir)
 
 	res := &AddResult{Server: srv, Suggested: SuggestSchedule()}
@@ -642,6 +724,7 @@ type FileError struct {
 
 // RunResult reports one backup run.
 type RunResult struct {
+	RunID             string
 	Started, Finished time.Time
 	Uploaded          []FileEntry // new files and new versions
 	Replaced          []string    // uploaded paths whose previous version went to history/
@@ -658,6 +741,12 @@ func (r *RunResult) OK() bool { return len(r.Errors) == 0 }
 // what the nightly schedule calls. It does not wait: if a backup or restore is
 // already running it returns ErrBackupRunning.
 func (s *Service) BackupNow(ctx context.Context) (*RunResult, error) {
+	return s.BackupNowWithID(ctx, "")
+}
+
+// BackupNowWithID replicates the set to the backup server and records runID on
+// the resulting RunResult and persisted RunRecord (or generates one when empty).
+func (s *Service) BackupNowWithID(ctx context.Context, runID string) (*RunResult, error) {
 	if !s.runMu.TryLock() {
 		return nil, ErrBackupRunning
 	}
@@ -667,11 +756,14 @@ func (s *Service) BackupNow(ctx context.Context) (*RunResult, error) {
 	if !ok {
 		return nil, ErrNoServer
 	}
-	res := &RunResult{Started: s.now()}
+	if runID == "" {
+		runID = s.nextRunID()
+	}
+	res := &RunResult{RunID: runID, Started: s.now()}
 	err := s.backupLocked(ctx, srv, res)
 	res.Finished = s.now()
 
-	rec := RunRecord{Started: res.Started, Finished: res.Finished, OK: err == nil && res.OK(),
+	rec := RunRecord{ID: runID, Started: res.Started, Finished: res.Finished, OK: err == nil && res.OK(),
 		Uploaded: len(res.Uploaded), Failed: len(res.Errors), Bytes: res.Bytes}
 	s.mu.Lock()
 	s.st.LastBackup = &rec
@@ -679,6 +771,8 @@ func (s *Service) BackupNow(ctx context.Context) (*RunResult, error) {
 		s.log.Warn("backup: could not record the run", "err", serr)
 	}
 	s.mu.Unlock()
+	s.notify("last_backup")
+	s.Wake()
 	s.log.Info("backup: run finished", "ok", rec.OK, "uploaded", rec.Uploaded, "unchanged", res.Unchanged,
 		"failed", rec.Failed, "bytes", rec.Bytes)
 
