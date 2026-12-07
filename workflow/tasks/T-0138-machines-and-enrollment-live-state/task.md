@@ -1,7 +1,7 @@
 ---
 id: T-0138
 title: machines-and-enrollment-live-state
-state: draft
+state: merged
 touches: [cmd/fleet-server/enroll.go, internal/enroll/api.go, internal/enroll/enroll.go, internal/enroll/tokens.go, internal/fleet/fleet.go, internal/panel/api.go, internal/panel/ws.go, web/src/lib/api.js, web/src/hooks/useMachines.js, web/src/pages/MachinesPage.jsx, web/assets/dist/app.js]
 tests: [server]
 after: [T-0137]
