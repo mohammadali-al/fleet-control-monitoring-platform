@@ -9,7 +9,8 @@ baseline and names the concrete repo conventions.
 
 ## Decision
 - **Language:** Go (server + the one agent binary). Module path
-  `github.com/mohammadali-al/fleet-control-monitoring-platform`. Target Go 1.23+.
+  `github.com/mohammadali-al/fleet-control-monitoring-platform`. Target Go 1.24+ (the live-state panel
+  uses the `weak` package and `runtime.AddCleanup`, std since Go 1.24; release CI pins a supported 1.26 patch).
 - **Binaries / layout:** `cmd/fleet-server`, `cmd/fleet-agent`; shared code under `internal/`.
   (`fleet-server` is this repo's name for the "Fleet Server (Go)" of architecture §3; `fleet-agent`
   is from architecture §5 / L228.)

@@ -1,6 +1,6 @@
 module github.com/mohammadali-al/fleet-control-monitoring-platform
 
-go 1.23.0
+go 1.24.0
 
 require github.com/coder/websocket v1.8.15
 
