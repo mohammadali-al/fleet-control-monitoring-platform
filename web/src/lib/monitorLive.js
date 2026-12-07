@@ -198,8 +198,14 @@ export function createMonitorLiveController({
   let activeBaseline = 0;
   let coveredBaseline = 0;
   let baselineCursor = '';
+  let baselineEpoch = '';
   let latestCursor = '';
   let latestHistoryLost = false;
+  let expiredSignal = false;
+  // Incremented on every observed history reset. Each older read captures the
+  // value live at its start; a completion whose captured fence no longer
+  // matches is a pre-reset read and must not touch the new baseline's coverage.
+  let fence = 0;
   let gaps = [];
   let hasGap = false;
   let liveActive = false;
@@ -217,6 +223,12 @@ export function createMonitorLiveController({
     if (!cursor) return NaN;
     if (cursorTimes.has(cursor)) return cursorTimes.get(cursor);
     return parseMonitorCursorAt(cursor);
+  }
+
+  function epochOf(cursor) {
+    if (typeof cursor !== 'string') return '';
+    const dash = cursor.indexOf('-');
+    return dash > 0 ? cursor.slice(0, dash) : '';
   }
 
   function updateGapState(baselineForResolve = activeBaseline) {
@@ -264,23 +276,29 @@ export function createMonitorLiveController({
     const pFrom = Date.parse(piece.from);
     const pTo = Date.parse(piece.to);
     const pCoveredFrom = Date.parse(piece.covered_from);
+    const pStarted = Date.parse(piece.started);
+    // A Series cannot vouch for coverage before it started: clamping keeps a
+    // genuinely lost span (e.g. a reset gap) from being erased by a fresh
+    // Series reporting an empty window it never actually observed.
+    const low = (x) => (Number.isFinite(pStarted) ? Math.max(x, pStarted) : x);
+    const unverified = Boolean(piece.unverified);
     if (piece.incomplete) {
       if (Number.isFinite(pFrom) && Number.isFinite(pTo)) {
         if (Number.isFinite(pCoveredFrom) && pCoveredFrom >= pFrom && pCoveredFrom <= pTo) {
-          gaps = coverInterval(gaps, pCoveredFrom, pTo);
-          gaps = addUnresolvedGap(gaps, pFrom, pCoveredFrom);
-        } else {
-          gaps = addUnresolvedGap(gaps, pFrom, pTo);
+          gaps = coverInterval(gaps, low(pCoveredFrom), pTo);
+          if (!unverified) gaps = addUnresolvedGap(gaps, low(pFrom), pCoveredFrom);
+        } else if (!unverified) {
+          gaps = addUnresolvedGap(gaps, low(pFrom), pTo);
         }
-      } else {
+      } else if (!unverified) {
         const gTo = Number.isFinite(pNow) ? pNow : serverNow();
         const gFrom = Number.isFinite(explicitPrevNow) ? explicitPrevNow : gTo - 1000;
         gaps = addUnresolvedGap(gaps, gFrom, gTo);
       }
     } else if (Number.isFinite(pFrom) && Number.isFinite(pTo)) {
-      gaps = coverInterval(gaps, pFrom, pTo);
+      gaps = coverInterval(gaps, low(pFrom), pTo);
     } else if (Number.isFinite(explicitPrevNow) && Number.isFinite(pNow) && pNow >= explicitPrevNow) {
-      gaps = coverInterval(gaps, explicitPrevNow, pNow);
+      gaps = coverInterval(gaps, low(explicitPrevNow), pNow);
     }
   }
 
@@ -299,9 +317,15 @@ export function createMonitorLiveController({
 
   function scheduleSampleRetry(baseline, cursor, attempts, bandFrom, bandTo) {
     if (attempts > retryDelaysMs.length) {
+      // Retry budget spent on a transient transport failure (not an expiry).
+      // This is unverified coverage, not a confirmed loss: do NOT add it to the
+      // warning-raising gaps. Mark the baseline recovery as resolved (so a real
+      // reset gap can still age out) and keep the band for a fresh-cursor retry
+      // once a later push re-anchors us within retention.
       const cutoff = serverNow() - RETENTION_MS;
-      if (Number.isFinite(bandFrom) && Number.isFinite(bandTo) && bandTo > cutoff) {
-        gaps = addUnresolvedGap(gaps, bandFrom, bandTo);
+      if (Number.isFinite(bandFrom) && Number.isFinite(bandTo) && bandTo > cutoff &&
+          overlapsRetention(cursorAt(latestCursor))) {
+        pendingReanchor = { baseline, cursor, attempts: 0, bandFrom, bandTo };
       }
       coveredBaseline = Math.max(coveredBaseline, baseline);
       updateGapState(baseline);
@@ -338,7 +362,7 @@ export function createMonitorLiveController({
     }
 
     const controller = new AbortController();
-    const task = { baseline, cursor: targetCursor, controller, timer: undefined };
+    const task = { baseline, cursor: targetCursor, controller, timer: undefined, fence };
     inFlight = task;
 
     function handleFailure() {
@@ -355,7 +379,7 @@ export function createMonitorLiveController({
       controller.abort('timeout');
       if (inFlight !== task) return;
       inFlight = null;
-      if (baseline !== activeBaseline) return;
+      if (baseline !== activeBaseline || task.fence !== fence) return;
       handleFailure();
     }, requestTimeoutMs);
     task.timer = timeout;
@@ -366,26 +390,35 @@ export function createMonitorLiveController({
         clearTimer(timeout);
         if (inFlight !== task) return;
         inFlight = null;
-        if (baseline !== activeBaseline) return;
+        // A read begun before a reset must never alter the new baseline's
+        // coverage, even if it resolves late with a successful reply.
+        if (baseline !== activeBaseline || task.fence !== fence) return;
         if (controller.signal.aborted && controller.signal.reason !== 'timeout') return;
 
         if (!controller.signal.aborted && reply?.items && reply.cursor === targetCursor) {
           const older = [];
           let anyIncomplete = false;
+          let anyConfirmedLoss = false;
           let minFrom = Infinity;
           let maxTo = -Infinity;
+          let minStarted = Infinity;
           let maxCoveredFrom = -Infinity;
           let hasCoveredFrom = false;
           for (const piece of reply.items.values()) {
             const stamp = piece.server_now || piece.now;
             if (stamp) anchorClock(stamp);
             older.push(...(piece.points || []));
-            if (piece.incomplete) anyIncomplete = true;
+            if (piece.incomplete) {
+              anyIncomplete = true;
+              if (!piece.unverified) anyConfirmedLoss = true;
+            }
             const pf = Date.parse(piece.from);
             const pt = Date.parse(piece.to);
             const pcf = Date.parse(piece.covered_from);
+            const ps = Date.parse(piece.started);
             if (Number.isFinite(pf)) minFrom = Math.min(minFrom, pf);
             if (Number.isFinite(pt)) maxTo = Math.max(maxTo, pt);
+            if (Number.isFinite(ps)) minStarted = Math.min(minStarted, ps);
             if (Number.isFinite(pcf)) {
               maxCoveredFrom = Math.max(maxCoveredFrom, pcf);
               hasCoveredFrom = true;
@@ -394,15 +427,18 @@ export function createMonitorLiveController({
           onPoints(older, true);
           const effFrom = Number.isFinite(minFrom) ? minFrom : targetAt - RETENTION_MS;
           const effTo = Number.isFinite(maxTo) ? maxTo : targetAt - RECENT_WINDOW_MS;
+          const low = (x) => (Number.isFinite(minStarted) ? Math.max(x, minStarted) : x);
           if (anyIncomplete) {
             if (hasCoveredFrom && maxCoveredFrom >= effFrom && maxCoveredFrom <= effTo) {
-              gaps = coverInterval(gaps, maxCoveredFrom, effTo);
-              gaps = addUnresolvedGap(gaps, effFrom, maxCoveredFrom);
-            } else {
-              gaps = addUnresolvedGap(gaps, effFrom, effTo);
+              gaps = coverInterval(gaps, low(maxCoveredFrom), effTo);
+              // Only a confirmed loss (capacity/retention) warns; a span that is
+              // merely unverified (before the Series started) stays silent.
+              if (anyConfirmedLoss) gaps = addUnresolvedGap(gaps, low(effFrom), maxCoveredFrom);
+            } else if (anyConfirmedLoss) {
+              gaps = addUnresolvedGap(gaps, low(effFrom), effTo);
             }
           } else {
-            gaps = coverInterval(gaps, effFrom, effTo);
+            gaps = coverInterval(gaps, low(effFrom), effTo);
           }
           coveredBaseline = Math.max(coveredBaseline, baseline);
           updateGapState(baseline);
@@ -435,7 +471,7 @@ export function createMonitorLiveController({
         clearTimer(timeout);
         if (inFlight !== task) return;
         inFlight = null;
-        if (baseline !== activeBaseline) return;
+        if (baseline !== activeBaseline || task.fence !== fence) return;
         if (controller.signal.aborted && controller.signal.reason !== 'timeout') return;
         handleFailure();
       });
@@ -524,16 +560,38 @@ export function createMonitorLiveController({
         clearSampleTasks('unsupported');
         return;
       }
+      // The store signals an expiry (410 on the append cursor) through its
+      // error before the replacement baseline snapshot arrives. Fence on that
+      // edge so the pre-reset older read in flight cannot satisfy recovery for
+      // the baseline about to be torn down.
+      const expiredNow = samplesState?.error === 'history_expired';
+      if (expiredNow && !expiredSignal) {
+        fence++;
+        clearSampleTasks('reset');
+        pendingReanchor = null;
+      }
+      expiredSignal = expiredNow;
+
       const data = normalizeSampleData(samplesState?.data);
       if (!data) return;
-      latestHistoryLost = Boolean(data.historyLost);
+      latestHistoryLost = Boolean(data.historyLost) || expiredNow;
       const { items } = data;
       if (!items?.length) return;
+
+      // A new baseline is identified by its anchor's identity (epoch + cursor),
+      // not a numeric increase: leaving Live past the store cache lifetime
+      // recreates the entry with baseline 1, below our previous value, yet it
+      // is still a genuinely new baseline that must re-anchor and backfill.
+      const dataBaselineCursor = data.baselineCursor || items[0][0] || data.cursor || '';
+      const dataEpoch = epochOf(dataBaselineCursor);
+      const isNewBaseline = Boolean(dataBaselineCursor) &&
+        (dataBaselineCursor !== baselineCursor || dataEpoch !== baselineEpoch);
+      const hadPriorBaseline = baselineCursor !== '' || activeBaseline > 0;
+      const priorEnd = prevPieceNow;
 
       const next = new Set();
       const arrivals = [];
       const first = seenPieces.size === 0;
-      const isNewBaseline = data.baseline > activeBaseline;
       let prevNow = isNewBaseline ? null : prevPieceNow;
 
       for (const [key, piece] of items) {
@@ -558,14 +616,22 @@ export function createMonitorLiveController({
       if (first) onFirstPaint();
 
       if (isNewBaseline) {
+        fence++;
         clearSampleTasks('reset');
         activeBaseline = data.baseline;
-        baselineCursor = data.baselineCursor || items[0][0] || latestCursor;
-        const basePiece = items.find(([k]) => k === baselineCursor)?.[1] ?? items[items.length - 1][1];
-        const baseFrom = Date.parse(basePiece?.from);
-        const prevEnd = prevPieceNow;
-        if (data.baseline > 1 && Number.isFinite(baseFrom) && Number.isFinite(prevEnd) && prevEnd < baseFrom) {
-          // Ensure a reset gap before the new baseline is reflected until older recovery repairs it.
+        coveredBaseline = 0;
+        baselineCursor = dataBaselineCursor;
+        baselineEpoch = dataEpoch;
+        const basePiece = items.find(([k]) => k === baselineCursor)?.[1] ?? items[0][1];
+        const baseStarted = Date.parse(basePiece?.started);
+        // Reset gap: readings between the previous baseline's last coverage and
+        // where the new Series actually started are gone. Record it as a
+        // confirmed loss (warns, then ages out) only when nothing can still
+        // hold them — a new baseline that reports unverified coverage means a
+        // durable store may have them, so it stays silent (issue 3).
+        if (hadPriorBaseline && !basePiece?.unverified &&
+            Number.isFinite(priorEnd) && Number.isFinite(baseStarted) && priorEnd < baseStarted) {
+          gaps = addUnresolvedGap(gaps, priorEnd, baseStarted);
         }
         startOlderRead(activeBaseline, baselineCursor, 0);
       } else if (pendingReanchor && pendingReanchor.baseline === activeBaseline &&
@@ -573,7 +639,8 @@ export function createMonitorLiveController({
         const p = pendingReanchor;
         pendingReanchor = null;
         startOlderRead(p.baseline, latestCursor, p.attempts, p.bandFrom, p.bandTo);
-      } else if (!inFlight && !retryTask && coveredBaseline < activeBaseline && baselineCursor) {
+      } else if (!expiredNow && !pendingReanchor && !inFlight && !retryTask &&
+                 coveredBaseline < activeBaseline && baselineCursor) {
         startOlderRead(activeBaseline, baselineCursor, 0);
       }
 

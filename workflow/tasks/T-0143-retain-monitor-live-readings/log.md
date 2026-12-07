@@ -24,3 +24,25 @@ Verification commands and exact results:
 7. `git diff --check` — exit 0.
 
 <!-- wf: commits=HEAD tests=vet:pass,server:pass,panel-race:pass,web-tests:pass,web-build:pass left=none -->
+
+## 2026-12-07 — Fix 5 reviewer-verified defects on top of 3c410a4
+
+Reviewer confirmed the core fix (latch removed, retries, point retention, Monitor-scoped `historyLost` clear) and found 5 remaining defects. All fixed within `touches` plus the free helper/test files; one minimal edit was required outside `touches` (noted below).
+
+1. **Reset interval tracked and repaired, incl. the recent 60 s** (`web/src/lib/monitorLive.js`): `ingestSamples` now snapshots the previous baseline's last coverage (`priorEnd`) BEFORE `prevPieceNow` is overwritten, and the dead no-op comment block now records the reset gap `[priorEnd, newStarted)` as a real unresolved interval. The backend piece carries a new `started` boundary and all coverage is clamped to `>= started`, so a fresh Series' complete-empty reads can no longer erase the lost span (which spans into the recent 60 s the older read never covers).
+2. **Reads fenced at reset + replacement baseline recognised** (`monitorLive.js`): a `fence` token (bumped on every observed history reset, now detected from the store's `history_expired` error BEFORE the replacement baseline arrives, not only on a numeric baseline bump) aborts the in-flight older read and makes any late completion a no-op. New-baseline detection is by identity (epoch + `baselineCursor`), not `data.baseline > activeBaseline`, so a cache-recreated store entry at baseline 1 still re-anchors and backfills instead of skipping it.
+3. **Unverified coverage kept distinct from confirmed loss** (`monitorLive.js` + `internal/panel/live_monitor_samples.go`): transient 503 retry-exhaustion no longer adds a warning-raising gap (it records a pending re-anchor and advances `coveredBaseline` so a real reset gap still ages out, but raises no persistent warning). The backend marks `before_series_start` cuts `unverified: true`; the client covers the verified portion silently and only confirmed loss (`capacity`/`retention`/reset-gap-without-store) warns — so a cold start with an empty durable store no longer warns.
+4. **Every page served from one coherent cut** (`internal/panel/live_snapshot.go` [outside `touches` — minimal change], `internal/panel/live_monitor_samples.go`): `putCut` now returns the snapshot actually bound to the token (the stored cut on a dedup hit), and both handlers serve page 1 from that stored snapshot, so a retry or second reader of the same cursor can no longer splice a fresh page 1 onto cached later pages.
+5. **Reset test fixed + race exercised** (`web/src/lib/monitorLive.test.mjs`): replaced the server-impossible `p-gap-repaired` fixture with in-band time bounds; added a held-request harness so a pre-reset older read delivers a LATE success and is proven fenced; added regressions for a confirmed reset-gap loss that ages out, cache re-entry at a lower baseline number, and (in `live_monitor_samples_test.go`) same-cursor pagination coherence plus `unverified` vs confirmed-loss assertions.
+
+Verification commands and exact results (sockets are not blocked in this sandbox — httptest-based server tests ran normally):
+
+1. `go vet ./...` — exit 0, no diagnostics.
+2. `scripts/test.sh server` — exit 0; `cmd/fleet-server` 1.122s, `internal/panel` 18.344s, all other server/shared packages ok.
+3. `go test -count=1 -race ./internal/panel -run TestMonitorSample` — exit 0 (4.428s) with `-race`.
+4. `npm --prefix web run build` — exit 0; regenerated `assets/dist/app.js` (703.1kb), `assets/dist/app.css` (48.2kb); `git status` shows only `web/assets/dist/app.js` among dist outputs.
+5. `node --test web/src/lib/*.test.mjs` — exit 0; 63 tests passed, 0 failed (incl. 8 `monitorLive.test.mjs` cases).
+
+Note: `internal/panel/live_snapshot.go` is outside the brief's `touches`; the change there is the minimal shared `putCut` signature update required by defect 4 (the generic snapshot path shares the same bug), with both callers updated.
+
+<!-- wf: commits=HEAD tests=vet:pass,server:pass,panel-race:pass,web-tests:pass,web-build:pass left=none -->

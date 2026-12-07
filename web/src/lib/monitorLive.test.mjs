@@ -45,6 +45,9 @@ function createHarness() {
   const samplesDesc = describeLiveKey('monitor.samples', undefined, adapters);
   const resultsDesc = describeLiveKey('results', { scope: 'report' }, adapters);
 
+  // Fragments of URLs whose requests must NOT auto-resolve when aborted, so a
+  // test can deliver a late successful reply after a reset to exercise fencing.
+  const heldAbortFragments = [];
   function enqueueRequest(url, options) {
     return new Promise((resolve) => {
       const entry = {
@@ -58,8 +61,10 @@ function createHarness() {
         },
       };
       requests.push(entry);
+      const held = heldAbortFragments.some((frag) => url.includes(frag));
       options?.signal?.addEventListener('abort', () => {
-        entry.resolve({ ok: false, status: 0, data: { error: 'aborted' } });
+        entry.aborted = true;
+        if (!held) entry.resolve({ ok: false, status: 0, data: { error: 'aborted' } });
       }, { once: true });
     });
   }
@@ -191,6 +196,7 @@ function createHarness() {
   return {
     store, controller, samplesDesc, resultsDesc, requests, sent, flush, advance,
     connectSocket, resolveSnapshot, sync, liveError,
+    holdAbort: (frag) => heldAbortFragments.push(frag),
     get now() { return nowMs; },
     set now(v) { nowMs = v; },
     get seriesMap() { return seriesMap; },
@@ -475,7 +481,7 @@ test('transient failure, timeout, and failed multi-page cut retry and recover wh
   h.store.stop();
 });
 
-test('two separate history-expiration events, in-flight reset fencing, partial cut, replay, and aging out', async () => {
+test('history resets: in-flight + late-reply fencing, unverified vs confirmed loss, replay, and aging out', async () => {
   const h = createHarness();
   const socket = h.connectSocket();
   h.store.subscribe(h.samplesDesc, h.sync);
@@ -484,9 +490,11 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
   const headRes1 = socket.ready(1, EPOCH_A, {}, 'results');
   await h.flush();
 
-  // Baseline 1 on samples & baseline on unrelated append stream 'results'.
+  // Baseline 1 on samples + a baseline on the unrelated append stream 'results'.
   const t0 = h.now;
   const c1 = makeCursor(EPOCH_A, 1, t0);
+  // Hold the pre-reset older read so an aborted read can still deliver a LATE reply.
+  h.holdAbort(`older:${c1}`);
   const reqSamples1 = h.requests.find((r) => r.url.pathname === '/api/live/monitor.samples');
   const reqResults1 = h.requests.find((r) => r.url.pathname === '/api/live/results');
   h.resolveSnapshot(reqSamples1, {
@@ -500,6 +508,7 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
         from: new Date(t0 - 60_000).toISOString(),
         to: new Date(t0).toISOString(),
         covered_from: new Date(t0 - 60_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(), // long-running Series: no reset gap here
         points: [makePoint('p-b1', t0 - 10_000)],
       },
     }],
@@ -507,28 +516,39 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
   h.resolveSnapshot(reqResults1, { epoch: EPOCH_A, revision: 1, cursor: 'r1', items: [{ key: 'r1', value: { ok: true } }] });
   await h.flush();
 
-  // older:c1 is in flight when Reset #1 arrives 5 s later!
   const olderReq1 = h.requests.find((r) => r.url.searchParams.get('scope') === `older:${c1}`);
   assert.ok(olderReq1);
-  assert.equal(olderReq1.options.signal.aborted, false);
+  assert.notEqual(olderReq1.aborted, true);
 
+  // Reset #1 arrives while older:c1 is still in flight.
   await h.advance(5_000);
   const tReset1 = h.now;
   socket.reset(head1, 'history_expired');
   socket.reset(headRes1, 'history_expired');
+  await h.flush();
+  // The reset was observed through the store's history_expired error and fenced
+  // immediately: olderReq1 is aborted before the replacement baseline arrives.
+  assert.equal(olderReq1.aborted, true);
+
   await h.advance(1_000);
-  const head2 = socket.ready(1, EPOCH_B, {}, 'monitor.samples');
-  const headRes2 = socket.ready(1, EPOCH_B, {}, 'results');
+  socket.ready(1, EPOCH_B, {}, 'monitor.samples');
+  socket.ready(1, EPOCH_B, {}, 'results');
   await h.flush();
 
-  // Both monitor.samples and results ask ?after=... and receive 410 history_expired.
   const afterSamples1 = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && r.url.searchParams.get('after') === c1);
   const afterResults1 = h.requests.findLast((r) => r.url.pathname === '/api/live/results' && r.url.searchParams.get('after') === 'r1');
   afterSamples1.resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
   afterResults1.resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
   await h.flush();
 
-  const c2 = makeCursor(EPOCH_B, 5, tReset1 + 1_000);
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'stale');
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, 'history_expired');
+
+  // Baseline 2 is store-backed: its coverage before b2Started is UNVERIFIED, so
+  // the recovery clears cleanly with no persistent warning (issue 3).
+  const c2at = tReset1 + 1_000;
+  const c2 = makeCursor(EPOCH_B, 5, c2at);
+  const b2Started = tReset1 - 30_000;
   const baseSamples2 = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && !r.url.searchParams.has('after') && !r.url.searchParams.has('scope'));
   const baseResults2 = h.requests.findLast((r) => r.url.pathname === '/api/live/results' && !r.url.searchParams.has('after'));
   h.resolveSnapshot(baseSamples2, {
@@ -538,21 +558,20 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
     items: [{
       key: c2,
       value: {
-        now: new Date(tReset1 + 1_000).toISOString(),
+        now: new Date(c2at).toISOString(),
         from: new Date(tReset1 - 59_000).toISOString(),
-        to: new Date(tReset1 + 1_000).toISOString(),
-        covered_from: new Date(tReset1 - 59_000).toISOString(),
+        to: new Date(c2at).toISOString(),
+        covered_from: new Date(b2Started).toISOString(),
+        started: new Date(b2Started).toISOString(),
+        incomplete: true,
+        unverified: true,
+        loss: 'before_series_start',
         points: [makePoint('p-b2', tReset1 - 5_000)],
       },
     }],
   });
   h.resolveSnapshot(baseResults2, { epoch: EPOCH_B, revision: 1, cursor: 'r2', items: [{ key: 'r2', value: { ok: true } }] });
   await h.flush();
-
-  // olderReq1 was aborted and fenced; even if resolved late, it cannot clear Baseline 2.
-  assert.equal(olderReq1.options.signal.aborted, true);
-  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'stale');
-  assert.equal(h.store.getSnapshot(h.samplesDesc).error, 'history_expired');
 
   const olderReq2 = h.requests.findLast((r) => r.url.searchParams.get('scope') === `older:${c2}`);
   assert.ok(olderReq2);
@@ -563,17 +582,22 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
     items: [{
       key: c2,
       value: {
-        now: new Date(tReset1 + 1_000).toISOString(),
-        from: new Date(tReset1 + 1_000 - 600_000).toISOString(),
-        to: new Date(tReset1 - 59_000).toISOString(),
-        covered_from: new Date(tReset1 + 1_000 - 600_000).toISOString(),
-        points: [makePoint('p-gap-repaired', t0 + 30_000)],
+        now: new Date(c2at).toISOString(),
+        from: new Date(c2at - 600_000).toISOString(),
+        to: new Date(c2at - 60_000).toISOString(),
+        covered_from: new Date(b2Started).toISOString(),
+        started: new Date(b2Started).toISOString(),
+        incomplete: true,
+        unverified: true,
+        loss: 'before_series_start',
+        points: [makePoint('p-gap-repaired', c2at - 120_000)], // within [c2at-600s, c2at-60s)
       },
     }],
   });
   await h.flush();
 
-  // Monitor status & error clear cleanly, while unrelated 'results' keeps its stale/history_expired contract!
+  // Monitor status & error clear cleanly; the unrelated 'results' stream keeps
+  // its own stale/history_expired contract (scoped clear only).
   assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
   assert.equal(h.store.getSnapshot(h.samplesDesc).error, null);
   assert.equal(h.liveError(), '');
@@ -582,6 +606,35 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
   assert.equal(h.store.getSnapshot(h.resultsDesc).error, 'history_expired');
   h.store.resolveHistory(h.resultsDesc, 1);
   assert.equal(h.store.getSnapshot(h.resultsDesc).error, 'history_expired');
+
+  // The held pre-reset older read now resolves LATE with a success: it must be
+  // fenced and must not add its point or reopen the warning.
+  olderReq1.resolve({
+    ok: true,
+    status: 200,
+    session: 'op-1',
+    etag: `"${EPOCH_A}-0"`,
+    data: {
+      epoch: EPOCH_A,
+      revision: 0,
+      cursor: c1,
+      after: '',
+      items: [{
+        key: c1,
+        value: {
+          now: new Date(t0).toISOString(),
+          from: new Date(t0 - 600_000).toISOString(),
+          to: new Date(t0 - 60_000).toISOString(),
+          covered_from: new Date(t0 - 600_000).toISOString(),
+          points: [makePoint('p-stale-late', t0 - 300_000)],
+        },
+      }],
+    },
+  });
+  await h.flush();
+  assert.ok(!h.points.some((p) => p.id === 'p-stale-late'));
+  assert.equal(h.points.length, 3);
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
 
   // Reconnect with WS replay_from + late arrival preserves points without duplicating.
   const connReplay = h.connectSocket();
@@ -595,8 +648,8 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
     value: {
       now: new Date(tLate).toISOString(),
       points: [
-        makePoint('p-b2', tReset1 - 5_000), // overlap
-        makePoint('p-late', t0 - 150_000),   // late arrival
+        makePoint('p-b2', tReset1 - 5_000), // overlap, deduped by ID
+        makePoint('p-late', t0 - 150_000),  // late arrival within retention
       ],
     },
   }], c2b);
@@ -604,10 +657,13 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
   assert.equal(h.points.length, 4);
   assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
 
-  // Reset #2 -> 410 -> Baseline 3 returns a partial cut inside recent 60 s + partial older band,
-  // keeping existing recovered points and reporting unresolved loss until it ages out after 600 s!
+  // Reset #2 -> Baseline 3 is a fresh Series with NO durable store, so the span
+  // between the previous coverage and the new Series start is a CONFIRMED reset
+  // loss: it warns, survives the new Series' complete empty reads (started-clamp),
+  // and only clears once it ages out past retention (issue 1).
   await h.advance(10_000);
   const tReset2 = h.now;
+  const resetGapStart = tLate; // previous baseline's last covered reading
   connReplay.reset(head2b, 'history_expired');
   await h.advance(1_000);
   connReplay.ready(1, EPOCH_C, {}, 'monitor.samples');
@@ -616,8 +672,9 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
   afterSamples2.resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
   await h.flush();
 
-  const c3 = makeCursor(EPOCH_C, 2, tReset2 + 1_000);
-  const seriesStartedMs = tReset2 - 20_000; // hole inside recent 60 s: [tReset2-59s, tReset2-20s)
+  const c3at = tReset2 + 1_000;
+  const c3 = makeCursor(EPOCH_C, 2, c3at);
+  const b3Started = tReset2; // fresh Series started at the reset
   const baseSamples3 = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && !r.url.searchParams.has('after') && !r.url.searchParams.has('scope'));
   h.resolveSnapshot(baseSamples3, {
     epoch: EPOCH_C,
@@ -626,13 +683,12 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
     items: [{
       key: c3,
       value: {
-        now: new Date(tReset2 + 1_000).toISOString(),
-        from: new Date(tReset2 - 59_000).toISOString(),
-        to: new Date(tReset2 + 1_000).toISOString(),
-        covered_from: new Date(seriesStartedMs).toISOString(),
-        incomplete: true,
-        loss: 'before_series_start',
-        points: [makePoint('p-b3', tReset2 - 5_000)],
+        now: new Date(c3at).toISOString(),
+        from: new Date(c3at - 60_000).toISOString(),
+        to: new Date(c3at).toISOString(),
+        covered_from: new Date(b3Started).toISOString(),
+        started: new Date(b3Started).toISOString(),
+        points: [makePoint('p-b3', tReset2 - 500)],
       },
     }],
   });
@@ -645,27 +701,30 @@ test('two separate history-expiration events, in-flight reset fencing, partial c
     items: [{
       key: c3,
       value: {
-        now: new Date(tReset2 + 1_000).toISOString(),
-        from: new Date(tReset2 + 1_000 - 600_000).toISOString(),
-        to: new Date(tReset2 - 59_000).toISOString(),
-        covered_from: new Date(tReset2 - 59_000).toISOString(),
-        incomplete: true,
-        loss: 'before_series_start',
+        now: new Date(c3at).toISOString(),
+        from: new Date(c3at - 600_000).toISOString(),
+        to: new Date(c3at - 60_000).toISOString(),
+        covered_from: new Date(b3Started).toISOString(),
+        started: new Date(b3Started).toISOString(),
         points: [],
       },
     }],
   });
   await h.flush();
 
+  // Confirmed reset gap [resetGapStart, b3Started) is reported, and the retained
+  // readings recovered earlier are kept.
   assert.equal(h.gap, true);
   assert.ok(h.liveError().includes('Some older readings are unavailable'));
   assert.ok(h.points.some((p) => p.id === 'p-gap-repaired'));
   assert.ok(h.points.some((p) => p.id === 'p-b3'));
+  const st = h.controller.state();
+  assert.ok(st.gaps.some((g) => g.from <= resetGapStart && g.to >= b3Started - 1));
 
-  // Advance until seriesStartedMs ages out past 600 s retention -> gap & liveStore historyLost clear!
+  // Advance until the reset gap ages out past 600 s retention -> warning clears.
   const head3 = { id: h.sent.findLast((m) => m.type === 'live_subscribe' && m.stream === 'monitor.samples').id, epoch: EPOCH_C, revision: 1 };
   const headRes3 = { id: h.sent.findLast((m) => m.type === 'live_subscribe' && m.stream === 'results').id, epoch: EPOCH_B, revision: 1 };
-  const remainingMs = seriesStartedMs + RETENTION_MS - h.now;
+  const remainingMs = b3Started + RETENTION_MS - h.now + 2_000;
   for (let elapsed = 0; elapsed < remainingMs; elapsed += 10_000) {
     const chunk = Math.min(10_000, remainingMs - elapsed);
     await h.advance(chunk);
@@ -776,7 +835,10 @@ test('older-band 410 re-anchors to pushed cursor and retries remain bounded on p
     await h2.advance(5_000);
   }
   assert.equal(h2.requests.filter((r) => r.url.searchParams.get('scope') === `older:${cStart}`).length, 4); // bounded 1 initial + 3 retries, no runaway loop
-  assert.equal(h2.gap, true);
+  // A purely transient transport failure (no expiry) is unverified, not a
+  // confirmed loss: it must NOT raise the persistent older-readings warning.
+  assert.equal(h2.gap, false);
+  assert.equal(h2.liveError(), '');
   h2.controller.destroy();
   h2.store.stop();
 });
@@ -824,6 +886,109 @@ test('per-topic old-server fallback recovers legacy overlays and legacy samples 
   assert.equal(h.gap, false);
   // Only l-old (< boundary) was added via onPoints from legacy full read.
   assert.deepEqual(h.points.map((p) => p.id), ['l-old']);
+  h.controller.destroy();
+  h.store.stop();
+});
+
+test('returning to Live after cache eviction re-anchors a lower-numbered baseline and backfills', async () => {
+  const h = createHarness();
+  const t0 = h.now;
+  const cA = makeCursor(EPOCH_A, 20, t0);
+  // The prior Live session had advanced to a high baseline number (e.g. after
+  // several resets). Feed that state directly to the controller and complete
+  // its backfill so coverage is settled.
+  h.controller.ingestSamples({
+    status: 'ready',
+    error: null,
+    data: {
+      baseline: 3,
+      baselineCursor: cA,
+      cursor: cA,
+      historyLost: false,
+      items: [[cA, {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 60_000).toISOString(),
+        to: new Date(t0).toISOString(),
+        covered_from: new Date(t0 - 60_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-a', t0 - 5_000)],
+      }]],
+    },
+  }, true);
+  await h.flush();
+  const olderA = h.requests.find((r) => r.url.searchParams.get('scope') === `older:${cA}`);
+  assert.ok(olderA, 'first baseline issues an older read');
+  h.resolveSnapshot(olderA, {
+    epoch: EPOCH_A,
+    revision: 0,
+    cursor: cA,
+    items: [{
+      key: cA,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 600_000).toISOString(),
+        to: new Date(t0 - 60_000).toISOString(),
+        covered_from: new Date(t0 - 600_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-a-old', t0 - 200_000)],
+      },
+    }],
+  });
+  await h.flush();
+  assert.equal(h.gap, false);
+  assert.equal(h.controller.state().coveredBaseline, 3);
+
+  // The store entry is evicted after 120 s away and recreated on return: the
+  // baseline number drops to 1 with a fresh cursor. Detection must be by
+  // identity, not a numeric increase, so backfill is NOT skipped (issue 2).
+  await h.advance(4_000);
+  const t1 = h.now;
+  const cB = makeCursor(EPOCH_A, 1, t1);
+  h.controller.ingestSamples({
+    status: 'ready',
+    error: null,
+    data: {
+      baseline: 1,
+      baselineCursor: cB,
+      cursor: cB,
+      historyLost: false,
+      items: [[cB, {
+        now: new Date(t1).toISOString(),
+        from: new Date(t1 - 60_000).toISOString(),
+        to: new Date(t1).toISOString(),
+        covered_from: new Date(t1 - 60_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-b', t1 - 3_000)],
+      }]],
+    },
+  }, true);
+  await h.flush();
+  assert.equal(h.controller.state().activeBaseline, 1);
+  assert.equal(h.controller.state().coveredBaseline, 0, 're-anchor resets coverage');
+  const olderB = h.requests.findLast((r) => r.url.searchParams.get('scope') === `older:${cB}`);
+  assert.ok(olderB && olderB !== olderA, 'return to Live re-issues an older read for the new cursor');
+  h.resolveSnapshot(olderB, {
+    epoch: EPOCH_A,
+    revision: 0,
+    cursor: cB,
+    items: [{
+      key: cB,
+      value: {
+        now: new Date(t1).toISOString(),
+        from: new Date(t1 - 600_000).toISOString(),
+        to: new Date(t1 - 60_000).toISOString(),
+        covered_from: new Date(t1 - 600_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-b-old', t1 - 250_000)],
+      },
+    }],
+  });
+  await h.flush();
+  assert.equal(h.controller.state().coveredBaseline, 1);
+  assert.equal(h.gap, false);
+  // Points retained across the eviction plus both backfills.
+  assert.ok(h.points.some((p) => p.id === 'p-a'));
+  assert.ok(h.points.some((p) => p.id === 'p-b-old'));
   h.controller.destroy();
   h.store.stop();
 });

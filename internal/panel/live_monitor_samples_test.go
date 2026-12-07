@@ -183,6 +183,11 @@ func TestMonitorSamplePartialCutsCoverageAndStableIDs(t *testing.T) {
 	if !bootPiece.Incomplete || bootPiece.Loss != "before_series_start" || bootPiece.CoveredFrom == nil || len(bootPiece.Points) != 3 {
 		t.Fatalf("store-backed baseline piece = %+v, want incomplete before_series_start with 3 retained points", bootPiece)
 	}
+	// before_series_start is unverified (the store may still hold it), not a
+	// confirmed loss: the client must not raise the persistent warning for it.
+	if !bootPiece.Unverified || bootPiece.Started == nil {
+		t.Fatalf("store-backed baseline piece = %+v, want unverified with a started boundary", bootPiece)
+	}
 	// Stable identity check across repeat band reads.
 	var repeat liveSnapshot
 	if code, _ := e.req("GET", "/api/live/monitor.samples", nil, &repeat); code != http.StatusOK {
@@ -250,6 +255,10 @@ func TestMonitorSamplePartialCutsCoverageAndStableIDs(t *testing.T) {
 	if !capPiece.Incomplete || capPiece.Loss != "capacity" || capPiece.CoveredFrom != nil || len(capPiece.Points) == 0 {
 		t.Fatalf("capacity older piece = %+v, want incomplete capacity cut with retained rows", capPiece)
 	}
+	// A capacity drop is a confirmed loss, never unverified.
+	if capPiece.Unverified {
+		t.Fatalf("capacity older piece unexpectedly marked unverified: %+v", capPiece)
+	}
 
 	// 4. Retention degradation coverage helper check (server running > 10 min, cursor 2 min old).
 	startedLongAgo := now.Add(-20 * time.Minute)
@@ -263,6 +272,10 @@ func TestMonitorSamplePartialCutsCoverageAndStableIDs(t *testing.T) {
 	wantCovered := now.Add(-fleet.DefaultSeriesRetention)
 	if !cov.incomplete || cov.loss != "retention" || cov.coveredFrom == nil || !cov.coveredFrom.Equal(wantCovered) {
 		t.Fatalf("retention coverage = %+v, want incomplete loss=retention coveredFrom=%v", cov, wantCovered)
+	}
+	// Retention loss is confirmed, not unverified.
+	if cov.unverified {
+		t.Fatalf("retention coverage unexpectedly unverified: %+v", cov)
 	}
 }
 
@@ -321,6 +334,46 @@ func TestMonitorSamplePaginationExpiryAndCursorValidation(t *testing.T) {
 	}
 	if len(allOlder) != 150 {
 		t.Fatalf("paged older point count = %d, want 150", len(allOlder))
+	}
+
+	// Issue 4: a second reader (or retry) of the SAME cursor must get page 1
+	// from the same coherent cut that later pages come from. The dedup hit
+	// returns the stored cut's token and its page 1, not a freshly spliced one.
+	var p1b liveSnapshot
+	if code, _ := e.req("GET", baseOlder, nil, &p1b); code != http.StatusOK {
+		t.Fatalf("second older page 1 GET = %d", code)
+	}
+	if p1b.Page != p1.Page || p1b.Next != p1.Next || p1b.Cursor != p1.Cursor || p1b.Epoch != p1.Epoch {
+		t.Fatalf("second older page 1 = %+v, want same coherent cut as %+v", p1b, p1)
+	}
+	if len(p1b.Items) != len(p1.Items) {
+		t.Fatalf("second older page 1 items = %d, want %d (same cut)", len(p1b.Items), len(p1.Items))
+	}
+	for i := range p1.Items {
+		if p1b.Items[i].Key != p1.Items[i].Key || string(p1b.Items[i].Value) != string(p1.Items[i].Value) {
+			t.Fatalf("second older page 1 item %d diverged from the first read", i)
+		}
+	}
+	// Paging the second reader's token yields the same full, coherent cut.
+	coherent := append([]liveItem(nil), p1b.Items...)
+	for cur := p1b; cur.Next != 0; {
+		nextURL := fmt.Sprintf("%s&page=%s&offset=%d", baseOlder, url.QueryEscape(cur.Page), cur.Next)
+		var np liveSnapshot
+		if code, _ := e.req("GET", nextURL, nil, &np); code != http.StatusOK {
+			t.Fatalf("second reader page GET = %d", code)
+		}
+		if np.Epoch != p1b.Epoch || np.Cursor != p1b.Cursor {
+			t.Fatalf("second reader page = %+v, want matching epoch/cursor", np)
+		}
+		coherent = append(coherent, np.Items...)
+		cur = np
+	}
+	var coherentPts []fleet.LivePoint
+	for _, it := range coherent {
+		coherentPts = append(coherentPts, decodeMonitorPiece(t, it).Points...)
+	}
+	if len(coherentPts) != 150 {
+		t.Fatalf("second reader coherent point count = %d, want 150", len(coherentPts))
 	}
 
 	// Unknown/expired page token returns 409 snapshot_expired (transient, distinct from 410).

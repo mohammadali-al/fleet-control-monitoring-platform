@@ -55,9 +55,15 @@ type monitorSamplePiece struct {
 	From        *time.Time        `json:"from,omitempty"`
 	To          *time.Time        `json:"to,omitempty"`
 	CoveredFrom *time.Time        `json:"covered_from,omitempty"`
+	Started     *time.Time        `json:"started,omitempty"`
 	Points      []fleet.LivePoint `json:"points"`
 	Incomplete  bool              `json:"incomplete,omitempty"`
-	Loss        string            `json:"loss,omitempty"`
+	// Unverified marks a cut whose missing span is only beyond this in-memory
+	// Series (e.g. before it started, with a durable store present): the live
+	// owner cannot answer for it, but nothing proves readings were lost. It is
+	// distinct from a confirmed loss (capacity/retention), which does warn.
+	Unverified bool   `json:"unverified,omitempty"`
+	Loss       string `json:"loss,omitempty"`
 }
 
 type monitorSampleCoverage struct {
@@ -65,7 +71,9 @@ type monitorSampleCoverage struct {
 	from        time.Time
 	to          time.Time
 	coveredFrom *time.Time
+	started     time.Time
 	incomplete  bool
+	unverified  bool
 	loss        string
 }
 
@@ -78,11 +86,16 @@ func monitorSampleItems(c monitorCursor, cov monitorSampleCoverage, cut fleet.Se
 		Now:        c.at,
 		Points:     []fleet.LivePoint{},
 		Incomplete: cov.incomplete || cut.Incomplete,
+		Unverified: cov.unverified && !cut.Incomplete,
 		Loss:       cov.loss,
 	}
 	if !cov.serverNow.IsZero() {
 		t := cov.serverNow
 		piece.ServerNow = &t
+	}
+	if !cov.started.IsZero() {
+		t := cov.started
+		piece.Started = &t
 	}
 	if !cov.from.IsZero() {
 		t := cov.from
@@ -116,6 +129,7 @@ func monitorSampleItems(c monitorCursor, cov monitorSampleCoverage, cut fleet.Se
 		}
 		if len(b)+512 > monitorChunkBytes {
 			piece.Incomplete = true
+			piece.Unverified = false
 			piece.CoveredFrom = nil
 			if piece.Loss == "" {
 				piece.Loss = "oversized_point"
@@ -193,7 +207,7 @@ func monitorSampleStream(s *server) liveStream {
 					if from.After(cut.Now) {
 						from = cut.Now
 					}
-					cov := monitorSampleCoverage{serverNow: cut.Now, from: from, to: cut.Now, coveredFrom: &from}
+					cov := monitorSampleCoverage{serverNow: cut.Now, from: from, to: cut.Now, coveredFrom: &from, started: cut.Started}
 					items, err := monitorSampleItems(monitorCursor{cut.Epoch, cut.Cursor, cut.Now}, cov, cut)
 					return items, false, err
 				}
@@ -220,7 +234,7 @@ func monitorSampleStream(s *server) liveStream {
 			if covFrom.After(to.at) {
 				covFrom = to.at
 			}
-			cov := monitorSampleCoverage{serverNow: cut.Now, from: covFrom, to: to.at, coveredFrom: &covFrom}
+			cov := monitorSampleCoverage{serverNow: cut.Now, from: covFrom, to: to.at, coveredFrom: &covFrom, started: cut.Started}
 			return monitorSampleItems(to, cov, cut)
 		},
 	}
@@ -312,12 +326,15 @@ func (s *server) monitorSampleSnapshot(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ETag", snap.etag())
 	first := snap.page("", 0)
 	if first.Next != 0 {
-		first.Page, err = reg.putCut(key, session, snap)
+		var id string
+		var stored liveSnapshot
+		id, stored, err = reg.putCut(key, session, snap)
 		if err != nil {
 			w.Header().Del("ETag")
 			writeLiveError(w, 503, "stream_busy")
 			return
 		}
+		first = stored.page(id, 0)
 	}
 	writeJSON(w, 200, first)
 }
@@ -379,6 +396,7 @@ func monitorSampleBandCoverage(o *fleet.Observe, from, to time.Time, cut fleet.S
 		serverNow: cut.Now,
 		from:      from,
 		to:        to,
+		started:   cut.Started,
 	}
 	switch {
 	case hasCapacityDrop:
@@ -398,7 +416,11 @@ func monitorSampleBandCoverage(o *fleet.Observe, from, to time.Time, cut fleet.S
 		}
 		cov.coveredFrom = &cf
 		if hasStoreGap && (!hasRetentionGap || cut.Started.After(retentionFrom)) {
+			// The only missing span is before this in-memory Series started and
+			// a durable store may still hold it: unverified, not a confirmed
+			// loss, so it must not raise the persistent older-readings warning.
 			cov.loss = "before_series_start"
+			cov.unverified = true
 		} else {
 			cov.loss = "retention"
 		}

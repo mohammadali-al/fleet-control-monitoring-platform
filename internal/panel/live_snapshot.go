@@ -114,12 +114,15 @@ func (s *server) liveSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	first := cut.page("", 0)
 	if first.Next != 0 {
-		first.Page, err = reg.putCut(key, session, cut)
+		var id string
+		var stored liveSnapshot
+		id, stored, err = reg.putCut(key, session, cut)
 		if err != nil {
 			w.Header().Del("ETag")
 			writeLiveError(w, 503, "stream_busy")
 			return
 		}
+		first = stored.page(id, 0)
 	}
 	writeJSON(w, http.StatusOK, first)
 }
@@ -205,7 +208,12 @@ func (s liveSnapshot) page(token string, start int) liveSnapshot {
 	return page
 }
 
-func (h *liveRegistry) putCut(key liveKey, session string, snap liveSnapshot) (string, error) {
+// putCut stores snap for paged retrieval and returns its page token together
+// with the snapshot now bound to that token. On a dedup hit it returns the
+// already-stored snapshot, not snap, so the caller serves page 1 from the same
+// coherent cut that later pages come from (a fresh page 1 spliced onto cached
+// later pages would otherwise mix inconsistent coverage).
+func (h *liveRegistry) putCut(key liveKey, session string, snap liveSnapshot) (string, liveSnapshot, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	now := time.Now()
@@ -219,19 +227,19 @@ func (h *liveRegistry) putCut(key liveKey, session string, snap liveSnapshot) (s
 			delete(h.cuts, id)
 		} else if cut.key == key && cut.session == session && cut.snapshot.Epoch == snap.Epoch &&
 			cut.snapshot.Revision == snap.Revision && cut.snapshot.After == snap.After {
-			return id, nil
+			return id, cut.snapshot, nil
 		} else {
 			total += cut.size
 		}
 	}
 	if len(h.cuts) >= liveCutLimit || total > liveCutBytes {
-		return "", errLiveLimit
+		return "", liveSnapshot{}, errLiveLimit
 	}
 	id := liveID()
 	h.cuts[id] = liveCut{
 		key: key, session: session, snapshot: snap, size: size, expires: now.Add(liveCutTTL),
 	}
-	return id, nil
+	return id, snap, nil
 }
 
 func (h *liveRegistry) getCut(id string, key liveKey, session string) (liveSnapshot, bool) {
