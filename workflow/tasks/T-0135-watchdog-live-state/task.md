@@ -1,7 +1,7 @@
 ---
 id: T-0135
 title: watchdog-live-state
-state: draft
+state: merged
 touches: [internal/fleet/fleet.go, internal/fleet/watchdog.go, internal/fleet/policystore.go, internal/fleet/observe.go, internal/panel/watchdog.go, internal/panel/machines.go, web/src/pages/WatchdogPage.jsx, web/src/pages/MachinesPage.jsx, web/src/hooks/useMachineDetails.js, web/assets/dist/app.js]
 tests: [server]
 after: [T-0134]
