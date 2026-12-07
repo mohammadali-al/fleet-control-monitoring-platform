@@ -1,7 +1,7 @@
 ---
 id: T-0136
 title: evidence-live-state
-state: draft
+state: merged
 touches: [internal/fleet/observe.go, internal/fleet/fleet.go, internal/evidence/archive.go, internal/evidence/sync.go, internal/evidence/binary_sync.go, internal/panel/evidence.go, web/src/pages/EvidencePage.jsx, web/assets/dist/app.js]
 tests: [server]
 after: [T-0135]
