@@ -1,7 +1,7 @@
 ---
 id: T-0140
 title: command-and-terminal-live-state
-state: draft
+state: merged
 touches: [internal/exec/queue.go, internal/fleet/fleet.go, internal/panel/api.go, internal/panel/ws.go, web/src/pages/CommandsPage.jsx, web/src/pages/TerminalPage.jsx, web/assets/dist/app.js]
 tests: [server]
 after: [T-0139]
