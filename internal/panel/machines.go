@@ -38,6 +38,10 @@ func (s *server) getMachine(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) machineWatchdogState(m fleet.MachineInfo) *hostState {
+	return s.machineWatchdogStateAt(m, watchdogNow())
+}
+
+func (s *server) machineWatchdogStateAt(m fleet.MachineInfo, now time.Time) *hostState {
 	if m.Removed || m.Role != registry.RoleWorker {
 		return nil
 	}
@@ -63,7 +67,7 @@ func (s *server) machineWatchdogState(m fleet.MachineInfo) *hostState {
 			pol = p
 		}
 	}
-	h := deriveHost(ob.WatchdogEvents(m.ID), pol.AutoResetMidnight, time.Now())
+	h := deriveHost(ob.WatchdogEvents(m.ID), pol.AutoResetMidnight, now)
 	h.Machine, h.Connection = m.ID, m.State
 	h.RestartsX, h.RebootsX = pol.Caps.RestartsPerDay, pol.Caps.RebootsPerDay
 	if st, ok := ob.WatchdogStatus(m.ID); ok {

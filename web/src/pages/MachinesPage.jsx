@@ -5,6 +5,7 @@ import { useMachineDetails } from '../hooks/useMachineDetails';
 import { useMachines } from '../hooks/useMachines';
 import { api } from '../lib/api';
 import { useEvents } from '../lib/events';
+import { useLiveState } from '../lib/liveState';
 import { diskView, fmtAgo, fmtBytes, fmtDateTime } from '../lib/fmt';
 import { useToast } from '../lib/toast';
 import { usePageTitle } from '../lib/title';
@@ -578,7 +579,8 @@ function MachineDetailsDrawer({
   const [groupDirty, setGroupDirty] = useState(false);
   const [groupBusy, setGroupBusy] = useState(false);
   const [groupStatus, setGroupStatus] = useState(null);
-  const [policyGroups, setPolicyGroups] = useState([]);
+  const policyState = useLiveState('watchdog.policy', undefined, { enabled: Boolean(machineId) });
+  const policyGroups = Array.isArray(policyState.data?.groups) ? policyState.data.groups : [];
 
   const machineGroupsKey = Array.isArray(machine?.groups) ? machine.groups.join('\0') : '';
 
@@ -594,18 +596,6 @@ function MachineDetailsDrawer({
       setGroupDraft(Array.isArray(machine?.groups) ? machine.groups : []);
     }
   }, [machineGroupsKey, groupDirty]);
-
-  useEffect(() => {
-    if (!machineId) return undefined;
-    let active = true;
-    api('GET', '/api/watchdog/policy').then((r) => {
-      if (!active || !r.ok) return;
-      setPolicyGroups(Array.isArray(r.data.groups) ? r.data.groups : []);
-    });
-    return () => {
-      active = false;
-    };
-  }, [machineId]);
 
   if (!machineId) return null;
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../lib/api';
 import { useEvents } from '../lib/events';
+import { useLiveState } from '../lib/liveState';
+import { isMachineNotFoundError, isNoBackendError } from '../lib/watchdogLive';
 
 function maxTimestampMs(m) {
   if (!m) return 0;
@@ -16,63 +17,39 @@ function maxTimestampMs(m) {
 
 /**
  * Live-data hook for a single machine's details drawer.
- * Uses the existing machine object from useMachines immediately when available,
- * fetches GET /api/machines/{id} for full details + watchdog stage, and stays
- * synchronized with /ws/events ("machine" events + reconnect) and /ws/watchdog.
+ * Seeds immediately from listMachine, subscribes to the scoped watchdog.machine
+ * live stream on supported servers, and falls back independently to legacy
+ * /api/machines/{id} + /ws/events + /ws/watchdog on older servers.
  */
 export function useMachineDetails(machineId, listMachine) {
-  const [fetchedMachine, setFetchedMachine] = useState(null);
-  const [watchdog, setWatchdog] = useState(null);
-  const [serverVersion, setServerVersion] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
-  const [notFound, setNotFound] = useState(false);
+  const detail = useLiveState(
+    'watchdog.machine',
+    machineId ? { scope: machineId } : undefined,
+    { enabled: Boolean(machineId) }
+  );
 
+  const [legacyRemovedFor, setLegacyRemovedFor] = useState('');
   const activeIdRef = useRef(machineId);
   activeIdRef.current = machineId;
   const debounceRef = useRef(0);
-  const reqRef = useRef(0);
-  const appliedReqRef = useRef(0);
-  const floorRef = useRef(0);
-  const existGenRef = useRef(0);
 
-  const refresh = useCallback(async () => {
-    const id = activeIdRef.current;
-    if (!id) return;
-    const myReq = ++reqRef.current;
-    const issuedGen = existGenRef.current;
-    const r = await api('GET', `/api/machines/${encodeURIComponent(id)}`);
-    if (activeIdRef.current !== id) return;
-    if (myReq <= Math.max(appliedReqRef.current, floorRef.current)) return;
-    appliedReqRef.current = myReq;
-    setLoading(false);
-    if (r.status === 404) {
-      if (existGenRef.current === issuedGen) {
-        setNotFound(true);
-        setWatchdog(null);
-        setError(r.data.error || 'This machine is no longer in the registry.');
+  useEffect(() => {
+    setLegacyRemovedFor('');
+    return () => {
+      if (debounceRef.current) {
+        window.clearTimeout(debounceRef.current);
+        debounceRef.current = 0;
       }
-      return;
-    }
-    if (r.status === 503) {
-      setNotFound(false);
-      setWatchdog(null);
-      setError('');
-      return;
-    }
-    if (!r.ok) {
-      setError(r.data.error || `Could not load machine details (${r.status})`);
-      return;
-    }
-    setError('');
-    if (existGenRef.current === issuedGen) {
-      setNotFound(false);
-      setFetchedMachine(r.data.machine || null);
-    }
-    // Ordinary machine pushes must not starve these fetch-only fields.
-    setWatchdog(r.data.watchdog || null);
-    setServerVersion(r.data.server_version || '');
-  }, []);
+    };
+  }, [machineId]);
+
+  const detailData = machineId ? detail.data : undefined;
+  const isLegacy = Boolean(machineId && detailData?.legacy);
+  const hasLegacyWatchdog = Boolean(isLegacy && detailData?.watchdog);
+
+  const refresh = useCallback(() => {
+    return activeIdRef.current ? detail.refresh() : Promise.resolve();
+  }, [detail.refresh]);
 
   const refreshSoon = useCallback(() => {
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
@@ -82,62 +59,26 @@ export function useMachineDetails(machineId, listMachine) {
     }, 150);
   }, [refresh]);
 
-  useEffect(() => {
-    // Invalidate every prior request, including an earlier A in an A -> B -> A cycle.
-    floorRef.current = reqRef.current;
-    if (!machineId) {
-      setFetchedMachine(null);
-      setWatchdog(null);
-      setLoading(false);
-      setError('');
-      setNotFound(false);
-      return undefined;
-    }
-    setFetchedMachine(null);
-    setWatchdog(null);
-    setError('');
-    setNotFound(false);
-    setLoading(true);
-    refresh();
-    const iv = window.setInterval(refresh, 30000);
-    return () => {
-      window.clearInterval(iv);
-      if (debounceRef.current) {
-        window.clearTimeout(debounceRef.current);
-        debounceRef.current = 0;
-      }
-    };
-  }, [machineId, refresh]);
-
+  // Legacy-only /ws/events fallback for unsupported servers.
   useEvents(
     (msg) => {
-      if (!machineId || !msg) return;
+      if (!isLegacy || !machineId || !msg) return;
       if (msg.type === 'machine_removed' && msg.on === machineId) {
-        floorRef.current = reqRef.current;
-        existGenRef.current += 1;
-        setNotFound(true);
-        setWatchdog(null);
-        setError('This machine is no longer in the registry.');
-        setLoading(false);
+        setLegacyRemovedFor(machineId);
         return;
       }
-      if (msg.type !== 'machine') return;
-      if (msg.machine && msg.machine.id === machineId) {
-        existGenRef.current += 1;
-        setFetchedMachine(msg.machine);
-        setNotFound(false);
+      if (msg.type === 'machine' && msg.machine?.id === machineId) {
+        refreshSoon();
       }
     },
     () => {
-      if (machineId) refresh();
+      if (isLegacy && machineId) refresh();
     }
   );
 
-  // When watchdog state is active for this machine, subscribe to /ws/watchdog
-  // so ladder stage and counters update live while the drawer is open.
-  const hasWatchdog = Boolean(machineId && watchdog);
+  // Legacy-only /ws/watchdog socket when watchdog state is active on an unsupported server.
   useEffect(() => {
-    if (!hasWatchdog) return undefined;
+    if (!hasLegacyWatchdog) return undefined;
     let closed = false;
     let attempt = 0;
     let timer = 0;
@@ -176,17 +117,46 @@ export function useMachineDetails(machineId, listMachine) {
       if (timer) window.clearTimeout(timer);
       if (ws) ws.close();
     };
-  }, [hasWatchdog, machineId, refresh, refreshSoon]);
+  }, [hasLegacyWatchdog, machineId, refresh, refreshSoon]);
+
+  const listed = useMemo(
+    () => (machineId && listMachine?.id === machineId ? listMachine : null),
+    [machineId, listMachine]
+  );
+
+  const legacyDeleted = Boolean(
+    machineId &&
+      (isMachineNotFoundError(detail.error) ||
+        legacyRemovedFor === machineId ||
+        (isLegacy && detailData && !detailData.machine))
+  );
+  const liveDeleted = Boolean(machineId && detail.status === 'ready' && detailData?.present === false);
+  const notFound = liveDeleted || legacyDeleted;
+  const unavailable503 = Boolean(
+    machineId && (detail.status === 'unavailable' || detail.status === 'stale') && isNoBackendError(detail.error)
+  );
+  const loading = Boolean(machineId && detail.status === 'loading' && !notFound);
+  const watchdog = !machineId || notFound || unavailable503 ? null : detailData?.watchdog || null;
+  const serverVersion = machineId && detailData?.server_version ? detailData.server_version : '';
+  const error = !machineId
+    ? ''
+    : notFound
+      ? 'This machine is no longer in the registry.'
+      : unavailable503
+        ? ''
+        : detail.status === 'unavailable'
+          ? detail.error || 'Could not load machine details'
+          : '';
 
   const machine = useMemo(() => {
     if (!machineId) return null;
-    if (notFound) return listMachine || fetchedMachine;
-    const fetched = fetchedMachine && fetchedMachine.id === machineId ? fetchedMachine : null;
-    const listed = listMachine && listMachine.id === machineId ? listMachine : null;
-    if (!fetched) return listed;
-    if (!listed) return fetched;
-    return maxTimestampMs(listed) > maxTimestampMs(fetched) ? listed : fetched;
-  }, [machineId, fetchedMachine, listMachine, notFound]);
+    const detailMachine = detailData?.machine?.id === machineId ? detailData.machine : null;
+    if (notFound) return listed || detailMachine;
+    if (detail.status === 'ready' && detailMachine) return detailMachine;
+    if (!detailMachine) return listed;
+    if (!listed) return detailMachine;
+    return maxTimestampMs(listed) > maxTimestampMs(detailMachine) ? listed : detailMachine;
+  }, [machineId, detail.status, detailData, listed, notFound]);
 
   return { machine, watchdog, serverVersion, loading, error, notFound, refresh };
 }

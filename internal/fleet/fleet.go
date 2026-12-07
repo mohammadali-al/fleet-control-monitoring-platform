@@ -291,8 +291,14 @@ type Manager struct {
 	mon    MonitorSource
 	wsrc   WatchdogSource
 
-	wmu sync.Mutex // guards wd
-	wd  map[string]*wdState
+	wmu     sync.Mutex // guards wd, wdepoch, wdseq, wdfloor, wdlog, wdDay, wdNow
+	wd      map[string]*wdState
+	wdepoch string
+	wdseq   uint64
+	wdfloor uint64
+	wdlog   []wdLogEntry
+	wdDay   string
+	wdNow   func() time.Time
 
 	scMu      sync.Mutex // guards scPending
 	scPending map[string]chan channel.ServiceControlResultPayload
@@ -380,6 +386,8 @@ func New(cfg Config) (*Manager, error) {
 	mgr := &Manager{
 		cfg: cfg, log: cfg.Logger, bus: newBus(), mon: cfg.Monitor, wsrc: cfg.Watchdog,
 		wd:            map[string]*wdState{},
+		wdepoch:       newWatchdogEpoch(),
+		wdDay:         time.Now().In(time.Local).Format("2006-01-02"),
 		scPending:     map[string]chan channel.ServiceControlResultPayload{},
 		updates:       map[string]*AgentUpdateState{},
 		updCanceled:   map[string]string{},
@@ -864,11 +872,29 @@ type senderFunc func(ctx context.Context, env channel.Envelope) error
 
 func (f senderFunc) Send(ctx context.Context, env channel.Envelope) error { return f(ctx, env) }
 
+func (m *Manager) wdTime() time.Time {
+	m.wmu.Lock()
+	fn := m.wdNow
+	m.wmu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
 // poll samples every link and publishes state transitions.
 func (m *Manager) poll() {
 	m.reconcileUpdates()
 	m.sweepStalledUpdates(time.Now())
 	m.tickReboots()
+	wdToday := m.wdTime().In(time.Local).Format("2006-01-02")
+	m.wmu.Lock()
+	dayChanged := m.wdDay != "" && m.wdDay != wdToday
+	m.wdDay = wdToday
+	m.wmu.Unlock()
+	if dayChanged {
+		m.bus.MarkDirty(EventWatchdogDay, "")
+	}
 	type change struct {
 		id     string
 		online bool
@@ -917,12 +943,16 @@ func (m *Manager) poll() {
 			m.maneuverMachineOffline(c.id)
 		}
 		m.publishMachine(c.id)
+		m.bus.MarkDirty(EventWatchdogHost, c.id)
 	}
 }
 
 // PublishMachine broadcasts the current machine snapshot, if the machine exists.
 func (m *Manager) PublishMachine(id string) {
 	m.publishMachine(id)
+	if _, ok := m.Machine(id); ok {
+		m.bus.MarkDirty(EventWatchdogHost, id)
+	}
 }
 
 func (m *Manager) publishMachine(id string) {
@@ -1071,6 +1101,7 @@ func (m *Manager) Onboard(ctx context.Context, req OnboardRequest) (MachineInfo,
 		return MachineInfo{}, nil, err
 	}
 	m.publishMachine(res.Machine.ID)
+	m.bus.MarkDirty(EventWatchdogHost, res.Machine.ID)
 	info, _ := m.Machine(res.Machine.ID)
 	return info, res, nil
 }
@@ -1097,6 +1128,7 @@ func (m *Manager) Reprovision(ctx context.Context, id string, creds Credentials)
 		return MachineInfo{}, nil, err
 	}
 	m.publishMachine(id)
+	m.bus.MarkDirty(EventWatchdogHost, id)
 	info, _ := m.Machine(id)
 	return info, res, nil
 }
@@ -1116,6 +1148,7 @@ func (m *Manager) Remove(ctx context.Context, id string, creds Credentials, skip
 		return err
 	}
 	m.publishMachine(id)
+	m.bus.MarkDirty(EventWatchdogHost, id)
 	return nil
 }
 
@@ -1151,6 +1184,7 @@ func (m *Manager) Delete(_ context.Context, id string) error {
 	}
 	m.reconcile() // drops any in-memory node/link for the id (none is expected)
 	m.persistRegistry()
+	m.bus.MarkDirty(EventWatchdogHost, id)
 	m.bus.publish(Event{Kind: EventMachineRemoved, Machine: id})
 	return nil
 }
@@ -2281,31 +2315,18 @@ func (m *Manager) RefreshPublicIP(ctx context.Context, machine string) error {
 // --- watchdog host state persistence -----------------------------------------
 
 func (m *Manager) handleWatchdogEvent(n *node, env channel.Envelope) {
-	var p channel.WatchdogEventPayload
-	if err := json.Unmarshal(env.Payload, &p); err != nil {
-		m.recordWatchdogEvent(n, env)
+	ev, accepted := m.recordWatchdogEvent(n, env)
+	if !accepted {
 		return
 	}
-	for _, old := range m.WatchdogEvents(n.id) {
-		if sameWatchdogPayload(old.WatchdogEventPayload, p) {
-			return
-		}
-	}
-	m.recordWatchdogEvent(n, env)
-
-	evs := m.WatchdogEvents(n.id)
-	if len(evs) == 0 {
-		return
-	}
-	ev := evs[len(evs)-1]
 
 	autoReset := true
 	if mc, ok := m.cfg.Registry.Get(n.id); ok {
 		autoReset = m.watchdogAutoReset(mc.ID, mc.Role)
 	}
-	now := time.Now()
+	now := m.wdTime()
 	changed := false
-	if err := m.cfg.Registry.Update(n.id, func(mc *registry.Machine) {
+	err := m.cfg.Registry.Update(n.id, func(mc *registry.Machine) {
 		if mc.WatchdogState == nil {
 			mc.WatchdogState = &registry.WatchdogState{}
 		}
@@ -2314,13 +2335,19 @@ func (m *Manager) handleWatchdogEvent(n *node, env channel.Envelope) {
 		}
 		ApplyWatchdogEvent(mc.WatchdogState, ev, autoReset, now)
 		changed = true
-	}); err != nil {
+	})
+	if err != nil {
 		m.log.Warn("update watchdog state", "component", "fleet", "machine", n.id, "err", err)
-		return
+	} else {
+		m.persistRegistry()
 	}
-	m.persistRegistry()
+	m.bus.MarkDirty(EventWatchdogEvents, "")
 	if changed {
 		m.publishMachine(n.id)
+	}
+	m.bus.MarkDirty(EventWatchdogHost, n.id)
+	if cb := m.watchdogSource().OnEvent; cb != nil {
+		cb(n.id, ev)
 	}
 }
 

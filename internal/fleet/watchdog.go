@@ -2,7 +2,10 @@ package fleet
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/channel"
@@ -19,6 +22,10 @@ const policyEnvelopeID = "policy"
 
 // maxWatchdogEvents is how many events are kept per machine (oldest dropped).
 const maxWatchdogEvents = 200
+
+// maxRetainedWatchdogEvents is how many accepted events are retained across the
+// fleet for live append-stream replay and gap recovery.
+const maxRetainedWatchdogEvents = 1024
 
 // WatchdogPolicy is one policy profile for one machine.
 type WatchdogPolicy struct {
@@ -43,6 +50,7 @@ type WatchdogSource struct {
 
 // WatchdogEvent is one event a machine's watchdog reported.
 type WatchdogEvent struct {
+	ID      string `json:"id,omitempty"`
 	Machine string `json:"machine"`
 	channel.WatchdogEventPayload
 	// Received is when the manager got it.
@@ -67,6 +75,26 @@ type WatchdogStatus struct {
 type wdState struct {
 	st     WatchdogStatus
 	events []WatchdogEvent
+}
+
+type wdLogEntry struct {
+	seq uint64
+	ev  WatchdogEvent
+}
+
+func newWatchdogEpoch() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%032x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func (m *Manager) ensureWatchdogEpochLocked() string {
+	if m.wdepoch == "" {
+		m.wdepoch = newWatchdogEpoch()
+	}
+	return m.wdepoch
 }
 
 // wdFor returns the machine's watchdog state. m.wmu is held.
@@ -118,6 +146,7 @@ func (m *Manager) pushPolicy(ctx context.Context, n *node) {
 	s := m.wdFor(n.id)
 	s.st.Pushed, s.st.Pushes = p.Version, s.st.Pushes+1
 	m.wmu.Unlock()
+	m.bus.MarkDirty(EventWatchdogHost, n.id)
 	m.log.Info("pushed watchdog policy", "component", "fleet", "machine", n.id, "version", p.Version)
 }
 
@@ -168,6 +197,7 @@ func (m *Manager) recordPolicyAck(n *node, env channel.Envelope) {
 	s := m.wdFor(n.id)
 	s.st.Acked, s.st.AckOK, s.st.AckErr, s.st.InForce, s.st.AckedAt = true, ack.OK, ack.Error, ack.Version, time.Now()
 	m.wmu.Unlock()
+	m.bus.MarkDirty(EventWatchdogHost, n.id)
 	if ack.OK {
 		m.log.Info("agent stored watchdog policy", "component", "fleet", "machine", n.id, "version", ack.Version)
 	} else {
@@ -178,32 +208,74 @@ func (m *Manager) recordPolicyAck(n *node, env channel.Envelope) {
 // recordWatchdogEvent stores one forwarded event under the machine this link
 // is verified against (never a field of the payload). Forwarding is
 // at-least-once, so an event seen before is dropped.
-func (m *Manager) recordWatchdogEvent(n *node, env channel.Envelope) {
+func (m *Manager) recordWatchdogEvent(n *node, env channel.Envelope) (WatchdogEvent, bool) {
 	var p channel.WatchdogEventPayload
 	if err := json.Unmarshal(env.Payload, &p); err != nil {
 		m.log.Warn("bad watchdog event", "component", "fleet", "machine", n.id, "err", err)
-		return
+		return WatchdogEvent{}, false
 	}
-	ev := WatchdogEvent{Machine: n.id, WatchdogEventPayload: p, Received: time.Now()}
+	ev := WatchdogEvent{Machine: n.id, WatchdogEventPayload: p, Received: m.wdTime()}
 	m.wmu.Lock()
 	s := m.wdFor(n.id)
 	for _, old := range s.events {
 		if old.WatchdogEventPayload == p || (old.Time.Equal(p.Time) && old.Kind == p.Kind && old.Scope == p.Scope &&
 			old.Metric == p.Metric && old.Target == p.Target && old.Step == p.Step && old.Detail == p.Detail && old.Value == p.Value) {
 			m.wmu.Unlock()
-			return
+			return WatchdogEvent{}, false
 		}
 	}
+	epoch := m.ensureWatchdogEpochLocked()
+	m.wdseq++
+	seq := m.wdseq
+	ev.ID = fmt.Sprintf("%s-%d", epoch, seq)
 	s.events = append(s.events, ev)
 	if len(s.events) > maxWatchdogEvents {
 		s.events = append([]WatchdogEvent(nil), s.events[len(s.events)-maxWatchdogEvents:]...)
 	}
+	m.wdlog = append(m.wdlog, wdLogEntry{seq: seq, ev: ev})
+	if len(m.wdlog) > maxRetainedWatchdogEvents {
+		drop := len(m.wdlog) - maxRetainedWatchdogEvents
+		m.wdfloor = m.wdlog[drop-1].seq
+		m.wdlog = append([]wdLogEntry(nil), m.wdlog[drop:]...)
+	}
 	m.wmu.Unlock()
 	m.log.Info("watchdog event", "component", "fleet", "machine", n.id, "kind", p.Kind, "scope", p.Scope,
 		"metric", p.Metric, "step", p.Step, "detail", p.Detail)
-	if cb := m.watchdogSource().OnEvent; cb != nil {
-		cb(n.id, ev)
+	return ev, true
+}
+
+// WatchdogEventLog returns retained accepted watchdog events in acceptance order
+// (oldest first). When afterEpoch == "" and afterSeq == 0 it returns the full
+// retained log. When a non-empty cursor is unknown or evicted it sets expired.
+func (m *Manager) WatchdogEventLog(afterEpoch string, afterSeq, throughSeq uint64) (string, []WatchdogEvent, bool) {
+	m.wmu.Lock()
+	defer m.wmu.Unlock()
+	epoch := m.ensureWatchdogEpochLocked()
+	if afterEpoch == "" && afterSeq == 0 {
+		out := make([]WatchdogEvent, len(m.wdlog))
+		for i, entry := range m.wdlog {
+			out[i] = entry.ev
+		}
+		return epoch, out, false
 	}
+	if afterEpoch != epoch || afterSeq < m.wdfloor || afterSeq > m.wdseq || (throughSeq != 0 && (throughSeq < afterSeq || throughSeq > m.wdseq)) {
+		out := make([]WatchdogEvent, len(m.wdlog))
+		for i, entry := range m.wdlog {
+			out[i] = entry.ev
+		}
+		return epoch, out, true
+	}
+	var out []WatchdogEvent
+	for _, entry := range m.wdlog {
+		if entry.seq <= afterSeq {
+			continue
+		}
+		if throughSeq != 0 && entry.seq > throughSeq {
+			break
+		}
+		out = append(out, entry.ev)
+	}
+	return epoch, out, false
 }
 
 // WatchdogEvents returns the stored events of a machine, oldest first (the

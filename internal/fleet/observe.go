@@ -57,6 +57,10 @@ const (
 	EventMonitorSamples  = "monitor_samples"
 	EventMonitorJobs     = "monitor_jobs"
 	EventArchiveChanged  = "archive_changed"
+	EventWatchdogHost    = "watchdog_host"
+	EventWatchdogEvents  = "watchdog_events"
+	EventWatchdogPolicy  = "watchdog_policy"
+	EventWatchdogDay     = "watchdog_day"
 )
 
 // OpenObserve opens every backend under dataDir (D-0006): the archive
@@ -150,6 +154,7 @@ func (m *Manager) SetObserve(o *Observe) {
 		m.SetMonitor(src)
 	}
 	if o.Profile != nil {
+		o.Profile.OnSave(func() { m.bus.MarkDirty(EventWatchdogPolicy, "") })
 		m.SetWatchdog(WatchdogSource{
 			PolicyFor: o.Profile.PolicyFor,
 			OnEvent:   func(_ string, ev WatchdogEvent) { m.publishWatchdog(ev) },

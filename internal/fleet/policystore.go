@@ -13,8 +13,16 @@ import (
 // format the agents keep as their last-known policy. The manager pushes it to
 // every worker agent (WatchdogSource.PolicyFor).
 type PolicyStore struct {
-	dir string
-	mu  sync.Mutex
+	dir    string
+	mu     sync.Mutex
+	onSave func()
+}
+
+// OnSave installs a callback invoked after a profile is successfully saved.
+func (s *PolicyStore) OnSave(notify func()) {
+	s.mu.Lock()
+	s.onSave = notify
+	s.mu.Unlock()
 }
 
 // ErrPolicyVersion means a saved profile does not carry a newer version than
@@ -41,16 +49,23 @@ func (s *PolicyStore) Save(raw []byte) (*watchdog.Profile, error) {
 		return nil, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	cur, err := watchdog.LoadLastKnown(s.dir)
 	if err != nil {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("fleet: stored policy: %w", err)
 	}
 	if cur != nil && pf.Version <= cur.Version {
+		s.mu.Unlock()
 		return nil, fmt.Errorf("%w (saving %d, stored %d)", ErrPolicyVersion, pf.Version, cur.Version)
 	}
 	if err := watchdog.SaveLastKnown(s.dir, pf); err != nil {
+		s.mu.Unlock()
 		return nil, err
+	}
+	notify := s.onSave
+	s.mu.Unlock()
+	if notify != nil {
+		notify()
 	}
 	return pf, nil
 }

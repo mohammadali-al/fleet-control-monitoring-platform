@@ -176,59 +176,73 @@ type wdSummary struct {
 	NotReporting int `json:"not_reporting"`
 }
 
-func (s *server) wdHosts(w http.ResponseWriter, _ *http.Request, ob observer, o *fleet.Observe) {
-	var pf *watchdog.Profile
-	if o.Profile != nil {
-		var err error
-		if pf, err = o.Profile.Current(); err != nil {
-			s.log.Warn("watchdog: stored policy", "component", "panel", "err", err)
+var watchdogNow = time.Now
+
+type wdHostsMeta struct {
+	Summary wdSummary      `json:"summary"`
+	Policy  map[string]any `json:"policy"`
+}
+
+func (s *server) loadWatchdogProfile(o *fleet.Observe) *watchdog.Profile {
+	if o == nil || o.Profile == nil {
+		return nil
+	}
+	pf, err := o.Profile.Current()
+	if err != nil {
+		s.log.Warn("watchdog: stored policy", "component", "panel", "err", err)
+		return nil
+	}
+	return pf
+}
+
+func (s *server) projectWatchdogHost(m fleet.MachineInfo, pf *watchdog.Profile, ob observer, now time.Time) (hostState, bool) {
+	if m.Removed || (m.Role != registry.RoleWorker && m.Role != registry.RoleMonitor) {
+		return hostState{}, false
+	}
+	pol := watchdog.DefaultPolicy()
+	if m.Role == registry.RoleWorker && pf != nil {
+		if p, err := pf.Effective(m.ID, m.Groups); err == nil {
+			pol = p
 		}
 	}
-	now := time.Now()
-	hosts := []hostState{}
+	var h hostState
+	evs := ob.WatchdogEvents(m.ID)
+	if m.WatchdogState != nil {
+		h = hostStateFromWatchdogState(m.WatchdogState, now)
+		if len(evs) > h.Events {
+			h.Events = len(evs)
+		}
+	} else {
+		h = deriveHost(evs, pol.AutoResetMidnight, now)
+	}
+	h.Machine, h.Role, h.Headless, h.Connection = m.ID, m.Role, m.Role == registry.RoleMonitor, m.State
+	if len(m.Groups) > 0 {
+		h.Groups = append([]string(nil), m.Groups...)
+	}
+	h.RestartsX, h.RebootsX = pol.Caps.RestartsPerDay, pol.Caps.RebootsPerDay
+	if m.Role == registry.RoleWorker {
+		effCopy := pol
+		h.EffectivePolicy = &effCopy
+		if st, ok := ob.WatchdogStatus(m.ID); ok {
+			h.PolicyPushed, h.PolicyInForc, h.PolicyAcked, h.PolicyOK, h.PolicyErr = st.Pushed, st.InForce, st.Acked, st.AckOK, st.AckErr
+		}
+	}
+	if m.State != fleet.StateOnline {
+		h.Condition = "not-reporting"
+	}
+	return h, true
+}
+
+func summarizeWatchdogHosts(hosts []hostState, pf *watchdog.Profile) (wdSummary, map[string]any) {
 	var sum wdSummary
 	pushed := 0
 	workers := 0
-	for _, m := range s.be.Machines() {
-		if m.Removed || (m.Role != registry.RoleWorker && m.Role != registry.RoleMonitor) {
-			continue
-		}
-		pol := watchdog.DefaultPolicy()
-		if m.Role == registry.RoleWorker {
+	for _, h := range hosts {
+		if h.Role == registry.RoleWorker {
 			workers++
-			if pf != nil {
-				if p, err := pf.Effective(m.ID, m.Groups); err == nil {
-					pol = p
-				}
-			}
-		}
-		var h hostState
-		evs := ob.WatchdogEvents(m.ID)
-		if m.WatchdogState != nil {
-			h = hostStateFromWatchdogState(m.WatchdogState, now)
-			if len(evs) > h.Events {
-				h.Events = len(evs)
-			}
-		} else {
-			h = deriveHost(evs, pol.AutoResetMidnight, now)
-		}
-		h.Machine, h.Role, h.Headless, h.Connection = m.ID, m.Role, m.Role == registry.RoleMonitor, m.State
-		if len(m.Groups) > 0 {
-			h.Groups = append([]string(nil), m.Groups...)
-		}
-		h.RestartsX, h.RebootsX = pol.Caps.RestartsPerDay, pol.Caps.RebootsPerDay
-		if m.Role == registry.RoleWorker {
-			effCopy := pol
-			h.EffectivePolicy = &effCopy
-			if st, ok := ob.WatchdogStatus(m.ID); ok {
-				h.PolicyPushed, h.PolicyInForc, h.PolicyAcked, h.PolicyOK, h.PolicyErr = st.Pushed, st.InForce, st.Acked, st.AckOK, st.AckErr
-			}
 			if pf != nil && h.PolicyAcked && h.PolicyOK && h.PolicyInForc == pf.Version {
 				pushed++
 			}
-		}
-		if m.State != fleet.StateOnline {
-			h.Condition = "not-reporting"
 		}
 		switch h.Condition {
 		case "normal":
@@ -240,12 +254,53 @@ func (s *server) wdHosts(w http.ResponseWriter, _ *http.Request, ob observer, o 
 		default:
 			sum.Acting++
 		}
-		hosts = append(hosts, h)
 	}
 	policy := map[string]any{"stored": pf != nil, "workers": workers, "in_force": pushed}
 	if pf != nil {
 		policy["version"] = pf.Version
 	}
+	return sum, policy
+}
+
+func buildWatchdogPolicyDoc(profile *fleet.PolicyStore) (map[string]any, error) {
+	pf, err := profile.Current()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"has_profile": pf != nil}
+	if pf == nil {
+		def := watchdog.DefaultPolicy()
+		out["version"] = 0
+		out["yaml"] = policyTemplate(1, def)
+		out["effective"] = def
+		out["hosts"], out["groups"] = []string{}, []string{}
+		return out, nil
+	}
+	eff, err := pf.Effective("", nil)
+	if err != nil {
+		return nil, err
+	}
+	hosts, groups := pf.Names()
+	if hosts == nil {
+		hosts = []string{}
+	}
+	if groups == nil {
+		groups = []string{}
+	}
+	out["version"], out["yaml"], out["effective"], out["hosts"], out["groups"] = pf.Version, string(pf.Raw), eff, hosts, groups
+	return out, nil
+}
+
+func (s *server) wdHosts(w http.ResponseWriter, _ *http.Request, ob observer, o *fleet.Observe) {
+	pf := s.loadWatchdogProfile(o)
+	now := watchdogNow()
+	hosts := []hostState{}
+	for _, m := range s.be.Machines() {
+		if h, ok := s.projectWatchdogHost(m, pf, ob, now); ok {
+			hosts = append(hosts, h)
+		}
+	}
+	sum, policy := summarizeWatchdogHosts(hosts, pf)
 	writeJSON(w, http.StatusOK, map[string]any{"summary": sum, "hosts": hosts, "policy": policy})
 }
 
@@ -282,32 +337,10 @@ func (s *server) wdPolicy(w http.ResponseWriter, _ *http.Request, _ observer, o 
 		notConfigured(w, "the watchdog policy store")
 		return
 	}
-	pf, err := o.Profile.Current()
+	out, err := buildWatchdogPolicyDoc(o.Profile)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
 		return
-	}
-	out := map[string]any{"has_profile": pf != nil}
-	if pf == nil {
-		def := watchdog.DefaultPolicy()
-		out["version"] = 0
-		out["yaml"] = policyTemplate(1, def)
-		out["effective"] = def
-		out["hosts"], out["groups"] = []string{}, []string{}
-	} else {
-		eff, err := pf.Effective("", nil)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, errBody(err.Error()))
-			return
-		}
-		hosts, groups := pf.Names()
-		if hosts == nil {
-			hosts = []string{}
-		}
-		if groups == nil {
-			groups = []string{}
-		}
-		out["version"], out["yaml"], out["effective"], out["hosts"], out["groups"] = pf.Version, string(pf.Raw), eff, hosts, groups
 	}
 	writeJSON(w, http.StatusOK, out)
 }

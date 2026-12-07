@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { MachineLabel } from '../components/MachineLabel';
 import { StatusAlert } from '../components/StatusAlert';
-import { api } from '../lib/api';
 import { useMachines } from '../hooks/useMachines';
-import { useEvents } from '../lib/events';
+import { useWatchdog } from '../hooks/useWatchdog';
+import { api } from '../lib/api';
 import { fmtAgo, fmtDateTime } from '../lib/fmt';
 import { usePageTitle } from '../lib/title';
+import { formatWatchdogEditorYaml } from '../lib/watchdogLive';
 
 const RESET_NOTE =
   'The watchdog clears the counters at its next sample (a few seconds). Cooldowns are kept, so a reset does not allow an immediate second restart or reboot.';
@@ -71,26 +72,31 @@ function Ladder({ level, alertOnly }) {
 export function WatchdogPage() {
   usePageTitle('Watchdog');
 
-  const [noBackend, setNoBackend] = useState(false);
   const [status, setStatus] = useState(null);
 
-  // Hosts & summary
+  // Hosts, summary, policy & recent events via shared live-state subscriptions
   const { machines } = useMachines();
-  const [hostsLoaded, setHostsLoaded] = useState(false);
-  const [hostsError, setHostsError] = useState('');
-  const [summary, setSummary] = useState(null);
-  const [policyMeta, setPolicyMeta] = useState({});
-  const [hosts, setHosts] = useState([]);
-
-  // Events
-  const [eventsError, setEventsError] = useState('');
-  const [events, setEvents] = useState([]);
+  const {
+    noBackend,
+    hostsLoaded,
+    hostsError,
+    summary,
+    policyMeta,
+    hosts,
+    eventsError,
+    eventsHistoryGap,
+    events,
+    policyDoc,
+    policyUnavailable,
+    refreshHosts,
+    refreshEvents,
+    refreshPolicy,
+  } = useWatchdog();
 
   // Policy editor
   const [policyTab, setPolicyTab] = useState('yaml'); // 'yaml' | 'form'
   const [effTarget, setEffTarget] = useState('__default__');
   const [yamlText, setYamlText] = useState('');
-  const [policyDoc, setPolicyDoc] = useState(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const dirtyRef = useRef(false);
 
@@ -98,152 +104,35 @@ export function WatchdogPage() {
   const [resettingAll, setResettingAll] = useState(false);
   const [resettingHost, setResettingHost] = useState('');
 
-  // Periodic tick to keep relative "ago" timestamps current
+  // Periodic local tick to keep relative "ago" timestamps current
   const [, setTick] = useState(0);
 
   const tabRefs = useRef({});
-  const debounceRef = useRef(0);
-
-  const loadHosts = useCallback(async () => {
-    const r = await api('GET', '/api/watchdog');
-    setHostsLoaded(true);
-    if (r.status === 503) {
-      setNoBackend(true);
-      setHostsError('');
-      setSummary(null);
-      setPolicyMeta({});
-      setHosts([]);
-      return;
-    }
-    if (!r.ok) {
-      setHostsError(r.data.error || 'The watchdog data is unavailable.');
-      return;
-    }
-    setNoBackend(false);
-    setHostsError('');
-    setSummary(r.data.summary || null);
-    setPolicyMeta(r.data.policy || {});
-    setHosts(Array.isArray(r.data.hosts) ? r.data.hosts : []);
-  }, []);
-
-  const loadEvents = useCallback(async () => {
-    const r = await api('GET', '/api/watchdog/events');
-    if (r.status === 503) {
-      setNoBackend(true);
-      setEventsError('');
-      setEvents([]);
-      return;
-    }
-    if (!r.ok) {
-      setEventsError(r.data.error || 'Unavailable.');
-      return;
-    }
-    setEventsError('');
-    setEvents(Array.isArray(r.data.events) ? r.data.events : []);
-  }, []);
-
-  const loadPolicy = useCallback(async (force = false) => {
-    const r = await api('GET', '/api/watchdog/policy');
-    if (r.status === 503) {
-      setNoBackend(true);
-      setYamlText('');
-      setPolicyDoc(null);
-      return;
-    }
-    if (!r.ok) {
-      setYamlText('');
-      setStatus({ kind: 'danger', msg: r.data.error || 'The policy is unavailable.' });
-      return;
-    }
-    const d = r.data;
-    if (force || !dirtyRef.current) {
-      const nextYaml = d.has_profile
-        ? String(d.yaml || '').replace(/^version:\s*\d+/m, `version: ${(d.version || 0) + 1}`)
-        : String(d.yaml || '');
-      setYamlText(nextYaml);
-      dirtyRef.current = false;
-    }
-    setPolicyDoc(d);
-  }, []);
-
-  const refreshHostsAndEvents = useCallback(() => {
-    loadHosts();
-    loadEvents();
-  }, [loadHosts, loadEvents]);
-
-  const refreshSoon = useCallback(() => {
-    if (debounceRef.current) window.clearTimeout(debounceRef.current);
-    debounceRef.current = window.setTimeout(() => {
-      debounceRef.current = 0;
-      refreshHostsAndEvents();
-    }, 300);
-  }, [refreshHostsAndEvents]);
 
   useEffect(() => {
-    loadHosts();
-    loadEvents();
-    loadPolicy(true);
+    if (noBackend) {
+      setYamlText('');
+      dirtyRef.current = false;
+      return;
+    }
+    if (!policyDoc || dirtyRef.current) return;
+    setYamlText(formatWatchdogEditorYaml(policyDoc));
+  }, [noBackend, policyDoc]);
+
+  useEffect(() => {
+    if (policyUnavailable) {
+      setStatus({ kind: 'danger', msg: policyUnavailable });
+    }
+  }, [policyUnavailable]);
+
+  useEffect(() => {
     const iv = window.setInterval(() => {
       setTick((t) => t + 1);
-      if (!document.hidden) {
-        loadHosts();
-        loadEvents();
-      }
     }, 15000);
     return () => {
       window.clearInterval(iv);
-      if (debounceRef.current) window.clearTimeout(debounceRef.current);
     };
-  }, [loadHosts, loadEvents, loadPolicy]);
-
-  // Subscribe to persistent shell /ws/events for machine online/offline updates.
-  useEvents(
-    (msg) => {
-      if (msg && msg.type === 'machine') refreshSoon();
-    },
-    refreshHostsAndEvents
-  );
-
-  // Subscribe to /ws/watchdog for live watchdog events pushed by worker and monitor agents.
-  useEffect(() => {
-    if (noBackend) return undefined;
-    let closed = false;
-    let attempt = 0;
-    let timer = 0;
-    let ws = null;
-
-    function connect() {
-      if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-      ws = new WebSocket(`${proto}${window.location.host}/ws/watchdog`);
-      ws.onopen = () => {
-        const again = attempt > 0;
-        attempt = 0;
-        if (again) refreshHostsAndEvents();
-      };
-      ws.onmessage = (ev) => {
-        let m;
-        try {
-          m = JSON.parse(ev.data);
-        } catch {
-          return;
-        }
-        if (m && m.type === 'event') refreshSoon();
-      };
-      ws.onclose = () => {
-        if (closed) return;
-        attempt += 1;
-        timer = window.setTimeout(connect, Math.min(10000, 500 * attempt));
-      };
-    }
-
-    connect();
-    return () => {
-      closed = true;
-      if (timer) window.clearTimeout(timer);
-      if (ws) ws.close();
-    };
-  }, [noBackend, refreshHostsAndEvents, refreshSoon]);
+  }, []);
 
   const handleReset = async (machine) => {
     const what = machine
@@ -280,8 +169,8 @@ export function WatchdogPage() {
         }. ${RESET_NOTE}`,
       });
     }
-    loadHosts();
-    loadEvents();
+    refreshHosts();
+    refreshEvents();
   };
 
   const handlePolicySave = async (e) => {
@@ -294,17 +183,23 @@ export function WatchdogPage() {
       return;
     }
     dirtyRef.current = false;
+    if (policyDoc && policyDoc.version >= r.data.version) {
+      setYamlText(formatWatchdogEditorYaml(policyDoc));
+    }
     setStatus({
       kind: 'ok',
       msg: `Version ${r.data.version} saved and pushed to ${r.data.pushed_to} connected worker agent(s). Offline agents get it when they reconnect.`,
     });
-    loadPolicy(true);
-    loadHosts();
+    refreshPolicy();
+    refreshHosts();
   };
 
   const handlePolicyRevert = () => {
     dirtyRef.current = false;
-    loadPolicy(true);
+    if (policyDoc) {
+      setYamlText(formatWatchdogEditorYaml(policyDoc));
+    }
+    refreshPolicy();
     setStatus({ kind: 'info', msg: 'Edits discarded.' });
   };
 
@@ -826,6 +721,14 @@ export function WatchdogPage() {
               <p>Every watchdog action and every attempt to stop it is logged here.</p>
             </div>
           </div>
+          {eventsHistoryGap && (
+            <div className="alert alert--warn" role="status" style={{ margin: 'var(--sp-3) var(--sp-4) 0' }}>
+              <svg className="icon" aria-hidden="true">
+                <use href="#i-alert" />
+              </svg>
+              <div>Some intermediate watchdog events expired before recovery; showing the retained tail.</div>
+            </div>
+          )}
           <div className="table-wrap">
             <table className="table">
               <caption className="sr-only">Watchdog events</caption>
@@ -861,7 +764,7 @@ export function WatchdogPage() {
                     const hostMeta = hostById[ev.machine];
                     const isMonEv = hostMeta && (hostMeta.role === 'monitor' || hostMeta.headless);
                     return (
-                      <tr key={`${ev.machine}-${ev.time}-${ev.kind}-${idx}`}>
+                      <tr key={ev._liveKey || `${ev.machine}-${ev.time}-${ev.kind}-${idx}`}>
                         <td className="nowrap">{fmtDateTime(ev.time)}</td>
                         <td>
                           {ev.machine}
