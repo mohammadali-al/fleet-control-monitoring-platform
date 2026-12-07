@@ -3,7 +3,7 @@ import { MachineLabel } from '../components/MachineLabel';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useMachines } from '../hooks/useMachines';
 import { api } from '../lib/api';
-import { useEvents } from '../lib/events';
+import { useCommandList } from '../lib/commandLive';
 import { fmtTime } from '../lib/fmt';
 import { useTheme } from '../lib/theme';
 import { usePageTitle } from '../lib/title';
@@ -65,7 +65,6 @@ function TerminalTabPanel({
   onReattach,
   onRefusedLine,
   onError,
-  onSessionsChanged,
 }) {
   const mountRef = useRef(null);
   const termRef = useRef(null);
@@ -78,13 +77,11 @@ function TerminalTabPanel({
     onUpdate,
     onRefusedLine,
     onError,
-    onSessionsChanged,
   });
   callbacksRef.current = {
     onUpdate,
     onRefusedLine,
     onError,
-    onSessionsChanged,
   };
 
   const pushToast = useToast();
@@ -164,7 +161,6 @@ function TerminalTabPanel({
             sessionId: m.session,
             machine: m.machine || session.machine,
           });
-          callbacksRef.current.onSessionsChanged();
           break;
         case 'state':
           stateRef.current = m.state;
@@ -184,7 +180,6 @@ function TerminalTabPanel({
             }
             term.focus();
           }
-          callbacksRef.current.onSessionsChanged();
           break;
         case 'refused':
           if (m.line) {
@@ -221,7 +216,6 @@ function TerminalTabPanel({
         callbacksRef.current.onUpdate(session.key, { state: 'detached' });
         term.write('\r\n\x1b[2m[fleet] detached (shell remains active on server)\x1b[0m\r\n');
       }
-      callbacksRef.current.onSessionsChanged();
     };
 
     const dataSub = term.onData((d) => {
@@ -395,7 +389,7 @@ export function TerminalPage() {
   const { theme } = useTheme();
   const pushToast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { machines, noBackend, loading: machinesLoading, refresh: refreshMachines } = useMachines();
+  const { machines, noBackend, loading: machinesLoading } = useMachines();
 
   const [xtermApi, setXtermApi] = useState(null);
   const [formError, setFormError] = useState('');
@@ -445,43 +439,8 @@ export function TerminalPage() {
   activeKeyRef.current = activeKey;
 
   // Active PTY sessions list (server-wide)
-  const [activeSessions, setActiveSessions] = useState([]);
-  const sessionsDebounceRef = useRef(0);
+  const { commands: activeSessions } = useCommandList('pty.active');
 
-  const refreshSessions = useCallback(async () => {
-    const res = await api('GET', '/api/commands?mode=pty&active=1');
-    setActiveSessions(res.ok && Array.isArray(res.data.commands) ? res.data.commands : []);
-  }, []);
-
-  const refreshSessionsSoon = useCallback(() => {
-    if (sessionsDebounceRef.current) window.clearTimeout(sessionsDebounceRef.current);
-    sessionsDebounceRef.current = window.setTimeout(() => {
-      sessionsDebounceRef.current = 0;
-      refreshSessions();
-    }, 150);
-  }, [refreshSessions]);
-
-  useEffect(() => {
-    refreshSessions();
-    return () => {
-      if (sessionsDebounceRef.current) window.clearTimeout(sessionsDebounceRef.current);
-    };
-  }, [refreshSessions]);
-
-  useEvents(
-    (m) => {
-      if (!m) return;
-      if (m.type === 'command' && m.mode === 'pty') {
-        refreshSessionsSoon();
-      }
-    },
-    () => {
-      refreshMachines();
-      refreshSessions();
-    }
-  );
-
-  // Dangerous-line confirmation dialog (#dlg-tgate)
   const [tgate, setTgate] = useState(null); // { machine, line, sendConfirm, focusTerm }
   const [tgatePhrase, setTgatePhrase] = useState('');
   const tgateDialogRef = useRef(null);
@@ -574,9 +533,8 @@ export function TerminalPage() {
         setActiveKey(next.length ? next[next.length - 1].key : null);
         if (next.length) setFocusTick((n) => n + 1);
       }
-      refreshSessions();
     },
-    [refreshSessions]
+    []
   );
 
   const selectTab = (key, focus = true) => {
@@ -632,7 +590,6 @@ export function TerminalPage() {
   const handleTerminateSession = async (session) => {
     const r = await api('POST', `/api/commands/${encodeURIComponent(session)}/cancel`, {});
     if (!r.ok) pushToast(r.data.error || 'Could not terminate.');
-    refreshSessions();
   };
 
   const commandsHref = routeHref('commands');
@@ -715,7 +672,6 @@ export function TerminalPage() {
                 onReattach={reattachShell}
                 onRefusedLine={handleRefusedLine}
                 onError={setFormError}
-                onSessionsChanged={refreshSessions}
               />
             ))}
             <p className="empty" id="term-empty" hidden={tabs.length > 0}>

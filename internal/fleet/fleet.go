@@ -233,6 +233,7 @@ type Command struct {
 	Position   int               `json:"position,omitempty"`
 	CgroupPath string            `json:"cgroup_path,omitempty"`
 	Exit       *exec.ExitPayload `json:"exit,omitempty"`
+	Refusal    string            `json:"refusal,omitempty"`
 	Queued     time.Time         `json:"queued_at"`
 	Started    *time.Time        `json:"started_at,omitempty"`
 	Finished   *time.Time        `json:"finished_at,omitempty"`
@@ -323,6 +324,7 @@ type Manager struct {
 
 	omu          sync.Mutex
 	outputs      map[string]*outBuf
+	liveOutput   commandOutputStore
 	sessions     map[string]string  // session id -> machine id
 	history      map[string]Command // session id -> latest Command snapshot
 	order        []string           // session ids, oldest first
@@ -573,6 +575,9 @@ func (m *Manager) reconcile() {
 		n.cancel()
 		<-n.done
 		n.q.ConnectionLost()
+		for _, row := range n.q.Snapshot() {
+			m.bus.MarkDirty(commandListKind(row.Mode), row.SessionID)
+		}
 		_ = m.cfg.Registry.SetOnline(n.id, false)
 	}
 }
@@ -590,6 +595,7 @@ func (m *Manager) startNode(mc registry.Machine, key string) (*node, error) {
 	n.q = exec.NewQueue(mc.ID, senderFunc(func(ctx context.Context, env channel.Envelope) error {
 		return n.link.Send(ctx, env)
 	}), func(ev exec.Event) { m.onExec(mc.ID, ev) })
+	n.q.SetOnCommit(func(ev exec.Event, neighbors []string) { m.commitCommand(mc.ID, ev, neighbors) })
 	ctx, cancel := context.WithCancel(m.ctx)
 	n.cancel = cancel
 	if mc.Role == registry.RoleWorker {
@@ -1609,6 +1615,7 @@ func commandFromEntry(machine string, e exec.Entry) Command {
 	c := Command{
 		Session: e.SessionID, Machine: machine, Command: e.Command, User: e.User, Mode: e.Mode, Shot: e.Shot,
 		State: e.State, CgroupPath: e.CgroupPath, Exit: e.Exit, Queued: e.Queued,
+		Refusal: e.Refusal,
 	}
 	if !e.Started.IsZero() {
 		t := e.Started
@@ -1676,23 +1683,21 @@ func (m *Manager) remember(session, machine string) {
 		m.order = m.order[1:]
 		delete(m.sessions, old)
 		delete(m.outputs, old)
-		delete(m.history, old)
+		if row, ok := m.history[old]; ok {
+			delete(m.history, old)
+			m.bus.MarkDirty(commandListKind(row.Mode), old)
+		}
 	}
 }
 
-// onExec runs on the channel read loop: record one-shot output, drain PTY
-// output into bounded per-session scrollback, update command history, and
-// publish.
+// onExec handles legacy fanout, PTY I/O and disk persistence outside the
+// queue lock. The in-memory command and output cuts are already committed.
 func (m *Manager) onExec(machine string, ev exec.Event) {
 	if ev.Entry.Mode == exec.ModePTY {
 		m.handleShellExec(ev)
 	}
-	if ev.Kind == exec.EventChunk && ev.Chunk != nil && ev.Entry.Mode == exec.ModeOneShot {
-		m.appendOutput(ev.SessionID, ev.Chunk)
-	}
 	if ev.Kind == exec.EventQueued || ev.Kind == exec.EventRunning || ev.Kind == exec.EventExited {
-		rec, persist := m.recordCommandHistory(machine, ev)
-		if persist {
+		if rec, ok := m.commandHistoryRecord(ev.SessionID); ok {
 			m.appendHistory(rec)
 		}
 	}
@@ -1753,26 +1758,21 @@ type persistedCommand struct {
 	Truncated bool            `json:"truncated,omitempty"`
 }
 
-func (m *Manager) recordCommandHistory(machine string, ev exec.Event) (persistedCommand, bool) {
-	c := commandFromEntry(machine, ev.Entry)
-	if ev.Kind == exec.EventExited && ev.Exit != nil && c.Exit == nil {
-		x := *ev.Exit
-		c.Exit = &x
+func (m *Manager) commandHistoryRecord(session string) (persistedCommand, bool) {
+	if m.historyPath == "" {
+		return persistedCommand{}, false
 	}
 	m.omu.Lock()
-	m.history[ev.SessionID] = cloneCommand(c)
-	var rec persistedCommand
-	if m.historyPath != "" {
-		rec.Command = cloneCommand(c)
-		if ev.Kind == exec.EventExited {
-			if b := m.outputs[ev.SessionID]; b != nil {
-				rec.Output = append([]OutputSegment(nil), b.segs...)
-				rec.Truncated = b.truncated
-			}
+	defer m.omu.Unlock()
+	c, ok := m.history[session]
+	rec := persistedCommand{Command: cloneCommand(c)}
+	if c.State == exec.StateFinished {
+		if b := m.outputs[session]; b != nil {
+			rec.Output = append([]OutputSegment(nil), b.segs...)
+			rec.Truncated = b.truncated
 		}
 	}
-	m.omu.Unlock()
-	return rec, m.historyPath != ""
+	return rec, ok
 }
 
 func (m *Manager) appendHistory(rec persistedCommand) {
@@ -1897,6 +1897,8 @@ func (m *Manager) loadHistory() error {
 		prev, exists := byID[id]
 		if !exists {
 			seq = append(seq, id)
+		} else if prev.Command.State == exec.StateFinished && rec.Command.State != exec.StateFinished {
+			continue // an older legacy fanout may have persisted after exit
 		} else if len(rec.Output) == 0 && len(prev.Output) > 0 {
 			rec.Output = prev.Output
 			rec.Truncated = prev.Truncated
@@ -1950,9 +1952,8 @@ func (m *Manager) loadHistory() error {
 	return nil
 }
 
+// appendOutput retains the legacy captured prefix. m.omu is held.
 func (m *Manager) appendOutput(session string, c *exec.ChunkPayload) {
-	m.omu.Lock()
-	defer m.omu.Unlock()
 	b := m.outputs[session]
 	if b == nil {
 		b = &outBuf{}

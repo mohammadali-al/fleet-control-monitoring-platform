@@ -12,19 +12,17 @@ import {
 } from '../hooks/useCommandShots';
 import { useMachines } from '../hooks/useMachines';
 import { api } from '../lib/api';
-import { useEvents } from '../lib/events';
+import {
+  CommandOutputFeeds, OUTPUT_CARD_LIMIT, useCommandList, visibleCommandOutput,
+} from '../lib/commandLive';
 import { fmtDateTime, fmtDur, fmtTime } from '../lib/fmt';
 import { usePageTitle } from '../lib/title';
 import { useToast } from '../lib/toast';
 import { isRoutePorted, routeHref } from '../routes';
 
-const MAX_OUTPUT_SEGMENTS = 400;
-
-function b64bytes(s) {
-  const bin = atob(s);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
+function mergeRun(existing, row) {
+  if (existing?.state === 'finished' && row.state !== 'finished') return existing;
+  return { ...existing, ...row, shot: row.shot || existing?.shot, position: row.position };
 }
 
 function StateChip({ state }) {
@@ -92,7 +90,7 @@ function stepClassName(stepName, state, badExit) {
   return 'step';
 }
 
-function RunCard({ run, onCancel }) {
+function RunCard({ run, segments, onCancel }) {
   const bodyRef = useRef(null);
   const stickBottomRef = useRef(true);
 
@@ -106,7 +104,7 @@ function RunCard({ run, onCancel }) {
     const el = bodyRef.current;
     if (!el || !stickBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [run.segments]);
+  }, [segments]);
 
   const exit = run.exit || { reason: 'error', exit_code: -1 };
   const badExit = !(exit.reason === 'exited' && exit.exit_code === 0);
@@ -137,7 +135,7 @@ function RunCard({ run, onCancel }) {
       </div>
       <div className="term-ph" role="log" data-run-out aria-label={`Output of ${run.machine}`}>
         <div className="term-ph__body" ref={bodyRef} onScroll={handleScroll}>
-          {run.segments.map((seg) => (
+          {segments.map((seg) => (
             <span
               key={seg.id}
               className={seg.stream === 'stderr' ? 'out-err' : seg.stream === 'note' ? 'term-dim' : undefined}
@@ -264,7 +262,7 @@ function HistoryShotRow({ shot, multi, single, isExpanded, subRowId, onToggle, o
 export function CommandsPage() {
   usePageTitle('Command runner');
   const pushToast = useToast();
-  const { machines, noBackend, refresh: refreshMachines } = useMachines();
+  const { machines, noBackend } = useMachines();
 
   const workers = useMemo(
     () => machines.filter((m) => m.role === 'worker' && !m.removed),
@@ -317,220 +315,76 @@ export function CommandsPage() {
     }
   }, [pendingGate]);
 
-  // Live runs (ordered newest-first) and history
-  const [runs, setRuns] = useState([]); // [{ session, machine, command, user, queued_at, state, position, started_at, exit, segments }]
-  const [history, setHistory] = useState([]);
-  const [historyError, setHistoryError] = useState('');
-  const [historyLoaded, setHistoryLoaded] = useState(false);
+  // Cards outlive their active membership and their history row.
+  const [runs, setRuns] = useState([]);
+  const [output, setOutput] = useState(() => new Map());
   const [historyFilter, setHistoryFilter] = useState('');
   const [shotMapVersion, setShotMapVersion] = useState(0);
   const [terminatingShots, setTerminatingShots] = useState(() => new Set());
   const [expandedShots, setExpandedShots] = useState(() => new Set());
 
-  const decodersRef = useRef(new Map());
-  const nextSegIdRef = useRef(1);
-  const knownSessionsRef = useRef(new Set());
   const sessionShotMapRef = useRef(new Map());
-  // Sessions whose finished cards were swept by a later submit; never re-added from history/ws replays.
   const sweptSessionsRef = useRef(new Set());
+  const initialFinishedRef = useRef(null);
   const nextShotSeqRef = useRef(1);
-  const historyDebounceRef = useRef(0);
-  const machinesDebounceRef = useRef(0);
 
-  const loadOutput = useCallback(async (session) => {
-    const res = await api('GET', `/api/commands/${encodeURIComponent(session)}`);
-    if (!res.ok) return;
-    const output = Array.isArray(res.data.output) ? res.data.output : [];
-    const loadedSegs = output.map((seg) => ({
-      id: nextSegIdRef.current++,
-      stream: seg.stream,
-      text: seg.text,
-    }));
-    setRuns((prev) =>
-      prev.map((r) => (r.session === session ? { ...r, segments: loadedSegs.slice(-MAX_OUTPUT_SEGMENTS) } : r))
-    );
-  }, []);
-
-  const refreshHistory = useCallback(async () => {
-    const res = await api('GET', '/api/commands?mode=oneshot');
-    setHistoryLoaded(true);
-    if (!res.ok) {
-      setHistoryError(res.data.error || 'History is unavailable.');
-      return;
-    }
-    setHistoryError('');
-    const list = Array.isArray(res.data.commands) ? res.data.commands : [];
-    setHistory(list);
-
-    const sessionsToLoad = [];
-    for (const c of list.slice().reverse()) {
-      if (!knownSessionsRef.current.has(c.session) && c.state !== 'finished') {
-        knownSessionsRef.current.add(c.session);
-        sessionsToLoad.push(c.session);
-      }
-    }
-
+  const commandState = useCommandList('oneshot', (frame) => {
+    const row = {
+      ...frame,
+      machine: frame.on,
+      queued_at: frame.queued_at || new Date().toISOString(),
+      refusal: frame.event === 'refused' ? frame.detail : undefined,
+    };
     setRuns((prev) => {
-      const bySession = new Map(prev.map((r) => [r.session, r]));
-      const next = [...prev];
-
-      for (const c of list.slice().reverse()) {
-        const existing = bySession.get(c.session);
-        if (!existing && (c.state === 'finished' || sweptSessionsRef.current.has(c.session))) continue;
-        if (existing) {
-          const updated = {
-            ...existing,
-            user: c.user || existing.user || '',
-            queued_at: c.queued_at || existing.queued_at || '',
-            state: c.state,
-            position: c.position,
-            started_at: c.started_at || existing.started_at,
-            exit: c.exit || existing.exit,
-          };
-          const idx = next.findIndex((r) => r.session === c.session);
-          if (idx !== -1) next[idx] = updated;
-          bySession.set(c.session, updated);
-        } else {
-          const created = {
-            session: c.session,
-            machine: c.machine,
-            command: c.command,
-            user: c.user || '',
-            queued_at: c.queued_at || '',
-            state: c.state,
-            position: c.position,
-            started_at: c.started_at,
-            exit: c.exit,
-            segments: [],
-          };
-          next.unshift(created);
-          bySession.set(c.session, created);
-        }
+      if (sweptSessionsRef.current.has(row.session)) return prev;
+      if (prev.some((r) => r.session === row.session)) {
+        return prev.map((run) => run.session === row.session ? mergeRun(run, row) : run);
       }
-
-      // Finished cards stay in the Live Runs panel; they are swept only on the next submit.
-      return next;
+      return frame.event === 'queued' ? [row, ...prev] : prev;
     });
-
-    sessionsToLoad.forEach((sid) => {
-      loadOutput(sid);
-    });
-  }, [loadOutput]);
-
-  const refreshHistorySoon = useCallback(() => {
-    if (historyDebounceRef.current) window.clearTimeout(historyDebounceRef.current);
-    historyDebounceRef.current = window.setTimeout(() => {
-      historyDebounceRef.current = 0;
-      refreshHistory();
-    }, 120);
-  }, [refreshHistory]);
-
-  const refreshMachinesSoon = useCallback(() => {
-    if (machinesDebounceRef.current) window.clearTimeout(machinesDebounceRef.current);
-    machinesDebounceRef.current = window.setTimeout(() => {
-      machinesDebounceRef.current = 0;
-      refreshMachines();
-    }, 200);
-  }, [refreshMachines]);
+  });
+  const history = commandState.commands;
+  const historyLoaded = commandState.data !== undefined || commandState.status === 'unavailable';
+  const historyError = commandState.data === undefined && historyLoaded
+    ? 'History is unavailable.' : '';
 
   useEffect(() => {
-    refreshHistory();
-    return () => {
-      if (historyDebounceRef.current) window.clearTimeout(historyDebounceRef.current);
-      if (machinesDebounceRef.current) window.clearTimeout(machinesDebounceRef.current);
-    };
-  }, [refreshHistory]);
-
-  // Subscribe to /ws/events for live command lifecycle & output chunks.
-  useEvents(
-    (m) => {
-      if (!m) return;
-      if (m.type === 'chunk') {
-        const key = `${m.session}:${m.stream}`;
-        let dec = decodersRef.current.get(key);
-        if (!dec) {
-          dec = new TextDecoder('utf-8');
-          decodersRef.current.set(key, dec);
-        }
-        let text = '';
-        try {
-          text = dec.decode(b64bytes(m.data || ''), { stream: true });
-        } catch {
-          return;
-        }
-        if (!text) return;
-        setRuns((prev) =>
-          prev.map((r) => {
-            if (r.session !== m.session) return r;
-            const nextSegs = [...r.segments, { id: nextSegIdRef.current++, stream: m.stream, text }];
-            return {
-              ...r,
-              segments: nextSegs.length > MAX_OUTPUT_SEGMENTS ? nextSegs.slice(-MAX_OUTPUT_SEGMENTS) : nextSegs,
-            };
-          })
-        );
-        return;
-      }
-      if (m.type === 'command' && m.mode === 'oneshot') {
-        if (m.event === 'queued' && !knownSessionsRef.current.has(m.session)) {
-          knownSessionsRef.current.add(m.session);
-          setRuns((prev) => {
-            if (prev.some((r) => r.session === m.session)) return prev;
-            return [
-              {
-                session: m.session,
-                machine: m.on,
-                command: m.command,
-                user: m.user || '',
-                queued_at: m.queued_at || new Date().toISOString(),
-                state: 'queued',
-                position: 0,
-                started_at: null,
-                exit: null,
-                segments: [],
-              },
-              ...prev,
-            ];
-          });
-          loadOutput(m.session);
-        } else if (m.event === 'running') {
-          setRuns((prev) =>
-            prev.map((r) =>
-              r.session === m.session
-                ? {
-                    ...r,
-                    user: r.user || m.user || '',
-                    queued_at: r.queued_at || m.queued_at || '',
-                    state: 'running',
-                    started_at: m.started_at,
-                  }
-                : r
-            )
-          );
-        } else if (m.event === 'exited') {
-          setRuns((prev) =>
-            prev.map((r) =>
-              r.session === m.session
-                ? {
-                    ...r,
-                    user: r.user || m.user || '',
-                    queued_at: r.queued_at || m.queued_at || '',
-                    state: 'finished',
-                    exit: m.exit || r.exit,
-                  }
-                : r
-            )
-          );
-        }
-        refreshHistorySoon();
-        refreshMachinesSoon();
-      }
-    },
-    () => {
-      refreshHistory();
-      refreshMachines();
+    if (commandState.data === undefined) return;
+    if (initialFinishedRef.current === null) {
+      initialFinishedRef.current = new Set(history.filter((c) => c.state === 'finished').map((c) => c.session));
     }
-  );
+    const beforeMount = initialFinishedRef.current;
+    const rows = new Map(history.map((c) => [c.session, c]));
+    setRuns((prev) => {
+      const known = new Set(prev.map((r) => r.session));
+      const additions = history.filter((c) => !known.has(c.session) && !sweptSessionsRef.current.has(c.session) &&
+        (c.state !== 'finished' || !beforeMount.has(c.session)));
+      return [...additions, ...prev.map((r) => rows.has(r.session) ? mergeRun(r, rows.get(r.session)) : r)];
+    });
+  }, [commandState.data, history]);
+
+  const publishOutput = useCallback((cuts) => {
+    setOutput((prev) => {
+      const next = new Map(prev);
+      for (const [id, cut] of cuts) next.set(id, cut);
+      return next;
+    });
+    // The output boundary carries the terminal result even if the history
+    // entry was evicted before the list's coalesced update reached this tab.
+    setRuns((prev) => prev.map((run) => {
+      const head = cuts.get(run.session)?.head;
+      if (!head?.closed || run.state === 'finished') return run;
+      return mergeRun(run, { ...head, state: 'finished' });
+    }));
+  }, []);
+
+  useEffect(() => {
+    const visible = new Set(runs.slice(0, OUTPUT_CARD_LIMIT).map((run) => run.session));
+    setOutput((prev) => {
+      const next = new Map([...prev].filter(([id]) => visible.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [runs]);
 
   const toggleTarget = (id, checked) => {
     setSelectedIds((prev) => {
@@ -591,13 +445,12 @@ export function CommandsPage() {
         position: 0,
         started_at: null,
         exit: null,
-        segments: [],
       });
     }
     if (newCards.length > 0) {
-      const shotKey = `client-shot-${nextShotSeqRef.current++}`;
+      const shotKey = r.data.shot || `client-shot-${nextShotSeqRef.current++}`;
       newCards.forEach((c) => {
-        knownSessionsRef.current.add(c.session);
+        c.shot = shotKey;
         sessionShotMapRef.current.set(c.session, shotKey);
       });
       setShotMapVersion((v) => v + 1);
@@ -618,7 +471,6 @@ export function CommandsPage() {
       });
     }
     setFormStatus(errors.length ? { kind: 'danger', msg: errors.join(' | ') } : null);
-    refreshHistorySoon();
   };
 
   const handleFormSubmit = (e) => {
@@ -729,19 +581,15 @@ export function CommandsPage() {
     [liveShots]
   );
 
+  const limitedOutput = useMemo(
+    () => new Set(runs.slice(OUTPUT_CARD_LIMIT).map((run) => run.session)),
+    [runs]
+  );
+
   const finishedShots = useMemo(
     () => groupSessionsIntoShots(history, sessionShotMapRef.current).filter((s) => s.isFinished),
     [history, shotMapVersion]
   );
-
-  useEffect(() => {
-    for (const shot of finishedShots) {
-      for (const s of shot.sessions) {
-        decodersRef.current.delete(`${s.session}:stdout`);
-        decodersRef.current.delete(`${s.session}:stderr`);
-      }
-    }
-  }, [finishedShots]);
 
   const filteredShots = useMemo(
     () => finishedShots.filter((s) => shotMatchesFilter(s, historyFilter)),
@@ -998,7 +846,12 @@ export function CommandsPage() {
                       </div>
                       <div className="shot__runs runs">
                         {shot.sessions.map((r) => (
-                          <RunCard key={r.session} run={r} onCancel={handleCancelRun} />
+                          <RunCard
+                            key={r.session}
+                            run={r}
+                            segments={visibleCommandOutput(r, output.get(r.session), limitedOutput.has(r.session))}
+                            onCancel={handleCancelRun}
+                          />
                         ))}
                       </div>
                     </section>
@@ -1022,6 +875,8 @@ export function CommandsPage() {
             for the records.
           </div>
         </section>
+
+        <CommandOutputFeeds runs={runs} publish={publishOutput} />
 
         {/* History (full-width band) */}
         <section className="card col-12" aria-labelledby="hist-title">

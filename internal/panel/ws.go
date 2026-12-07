@@ -49,17 +49,19 @@ type eventMsg struct {
 	Type    string             `json:"type"`
 	Machine *fleet.MachineInfo `json:"machine,omitempty"`
 
-	Event   string            `json:"event,omitempty"`
-	Session string            `json:"session,omitempty"`
-	On      string            `json:"on,omitempty"` // machine id of a command or removal
-	Command string            `json:"command,omitempty"`
-	Mode    string            `json:"mode,omitempty"`
-	User    string            `json:"user,omitempty"`
-	State   string            `json:"state,omitempty"`
-	Detail  string            `json:"detail,omitempty"`
-	Exit    *exec.ExitPayload `json:"exit,omitempty"`
-	Queued  *time.Time        `json:"queued_at,omitempty"`
-	Started *time.Time        `json:"started_at,omitempty"`
+	Event    string            `json:"event,omitempty"`
+	Session  string            `json:"session,omitempty"`
+	On       string            `json:"on,omitempty"` // machine id of a command or removal
+	Command  string            `json:"command,omitempty"`
+	Mode     string            `json:"mode,omitempty"`
+	User     string            `json:"user,omitempty"`
+	Shot     string            `json:"shot,omitempty"`
+	State    string            `json:"state,omitempty"`
+	Detail   string            `json:"detail,omitempty"`
+	Exit     *exec.ExitPayload `json:"exit,omitempty"`
+	Queued   *time.Time        `json:"queued_at,omitempty"`
+	Started  *time.Time        `json:"started_at,omitempty"`
+	Finished *time.Time        `json:"finished_at,omitempty"`
 
 	Stream string `json:"stream,omitempty"`
 	Data   []byte `json:"data,omitempty"`
@@ -89,7 +91,8 @@ func toEventMsg(ev fleet.Event) (eventMsg, bool) {
 		}
 		m := eventMsg{
 			Type: "command", Event: x.Kind, Session: x.SessionID, On: ev.Machine,
-			Command: x.Entry.Command, Mode: x.Entry.Mode, User: x.Entry.User, State: x.Entry.State, Exit: x.Exit,
+			Command: x.Entry.Command, Mode: x.Entry.Mode, User: x.Entry.User, Shot: x.Entry.Shot,
+			State: x.Entry.State, Exit: x.Exit,
 		}
 		if !x.Entry.Queued.IsZero() {
 			t := x.Entry.Queued
@@ -98,6 +101,10 @@ func toEventMsg(ev fleet.Event) (eventMsg, bool) {
 		if !x.Entry.Started.IsZero() {
 			t := x.Entry.Started
 			m.Started = &t
+		}
+		if !x.Entry.Finished.IsZero() {
+			t := x.Entry.Finished
+			m.Finished = &t
 		}
 		if x.State != nil {
 			m.Detail = x.State.Detail

@@ -35,6 +35,7 @@ type Queue struct {
 	tr            Sender
 	onEvent       func(Event)
 	onQueueChange func(empty bool)
+	onCommit      func(Event, []string)
 
 	mu        sync.Mutex
 	pending   []*entry // one-shot FIFO, waiting
@@ -54,17 +55,19 @@ type entry struct {
 
 // Entry is the observable state of a submitted command.
 type Entry struct {
-	SessionID  string
-	Command    string
-	User       string
-	Mode       string
-	Shot       string
-	State      string // queued | running | finished
-	CgroupPath string
-	Exit       *ExitPayload // set when finished
-	Queued     time.Time
-	Started    time.Time
-	Finished   time.Time
+	SessionID   string
+	Command     string
+	User        string
+	Mode        string
+	Shot        string
+	State       string // queued | running | finished
+	CgroupPath  string
+	Exit        *ExitPayload // set when finished
+	Refusal     string
+	OutputBytes uint64 // raw one-shot bytes committed by this queue
+	Queued      time.Time
+	Started     time.Time
+	Finished    time.Time
 }
 
 // Event kinds surfaced by the queue.
@@ -112,6 +115,15 @@ func NewQueue(machineID string, tr Sender, onEvent func(Event)) *Queue {
 func (q *Queue) SetOnQueueChange(fn func(empty bool)) {
 	q.mu.Lock()
 	q.onQueueChange = fn
+	q.mu.Unlock()
+}
+
+// SetOnCommit registers the state owner. It runs under the queue lock, in
+// commit order, and must not call back into the queue or perform I/O. The
+// additional IDs have changed positions or left the queue's retained history.
+func (q *Queue) SetOnCommit(fn func(Event, []string)) {
+	q.mu.Lock()
+	q.onCommit = fn
 	q.mu.Unlock()
 }
 
@@ -175,14 +187,15 @@ func (q *Queue) Submit(req RunPayload) (string, error) {
 	} else {
 		q.pending = append(q.pending, e)
 	}
-	snap := e.Entry
+	ev := Event{Kind: EventQueued, SessionID: req.SessionID, Entry: e.Entry}
+	q.commit(ev, req.Mode == ModePTY, "")
 	qfn, qempty := q.queueChangeLocked()
 	q.mu.Unlock()
 
 	if qfn != nil {
 		qfn(qempty)
 	}
-	q.emit(Event{Kind: EventQueued, SessionID: req.SessionID, Entry: snap})
+	q.emit(ev)
 	q.kick()
 	return req.SessionID, nil
 }
@@ -269,6 +282,7 @@ func (q *Queue) dispatch() []*entry {
 	for _, s := range q.shells {
 		if s.State == StateQueued {
 			s.State, s.Started = StateRunning, now
+			q.commit(Event{Kind: EventRunning, SessionID: s.SessionID, Entry: s.Entry}, true, "")
 			out = append(out, s)
 		}
 	}
@@ -277,6 +291,7 @@ func (q *Queue) dispatch() []*entry {
 		q.pending = q.pending[1:]
 		e.State, e.Started = StateRunning, now
 		q.current, q.busy = e, true
+		q.commit(Event{Kind: EventRunning, SessionID: e.SessionID, Entry: e.Entry}, true, "")
 		out = append(out, e)
 	}
 	return out
@@ -309,10 +324,16 @@ func (q *Queue) execute(ctx context.Context, e *entry) {
 // finish records the end of e (idempotent) and emits the exited event.
 func (q *Queue) finish(e *entry, x ExitPayload) {
 	q.mu.Lock()
+	q.finishLocked(e, x, false)
+}
+
+// finishLocked takes ownership of q.mu and releases it before legacy fanout.
+func (q *Queue) finishLocked(e *entry, x ExitPayload, shifted bool) {
 	if e.State == StateFinished {
 		q.mu.Unlock()
 		return
 	}
+	shifted = shifted || (e.Mode == ModePTY && e.State == StateQueued)
 	e.State, e.Finished, e.Exit = StateFinished, time.Now(), &x
 	if q.current == e {
 		q.current = nil
@@ -324,14 +345,18 @@ func (q *Queue) finish(e *entry, x ExitPayload) {
 		}
 	}
 	q.finished = append([]Entry{e.Entry}, q.finished...)
+	var evicted string
 	if len(q.finished) > maxFinished {
+		evicted = q.finished[maxFinished].SessionID
+		q.finished[maxFinished] = Entry{}
 		q.finished = q.finished[:maxFinished]
 	}
-	snap := e.Entry
+	ev := Event{Kind: EventExited, SessionID: e.SessionID, Entry: e.Entry, Exit: &x}
+	q.commit(ev, shifted, evicted)
 	q.mu.Unlock()
 	// Emit before releasing execute: the next one-shot cannot be dispatched until
 	// this one's exit has been reported.
-	q.emit(Event{Kind: EventExited, SessionID: e.SessionID, Entry: snap, Exit: &x})
+	q.emit(ev)
 	close(e.done)
 }
 
@@ -357,13 +382,17 @@ func (q *Queue) Handle(_ context.Context, env channel.Envelope) {
 		if p.CgroupPath != "" {
 			e.CgroupPath = p.CgroupPath
 		}
-		snap := e.Entry
-		q.mu.Unlock()
 		kind := EventRunning
 		if p.State == StateRefused {
 			kind = EventRefused
+			if e.Mode == ModeOneShot {
+				e.Refusal = p.Detail
+			}
 		}
-		q.emit(Event{Kind: kind, SessionID: p.SessionID, Entry: snap, State: &p})
+		ev := Event{Kind: kind, SessionID: p.SessionID, Entry: e.Entry, State: &p}
+		q.commit(ev, false, "")
+		q.mu.Unlock()
+		q.emit(ev)
 	case channel.TypeChunk:
 		var p ChunkPayload
 		if decode(env, &p) != nil {
@@ -371,14 +400,16 @@ func (q *Queue) Handle(_ context.Context, env channel.Envelope) {
 		}
 		q.mu.Lock()
 		e := q.active(p.SessionID)
-		ok := e != nil
-		var snap Entry
-		if ok {
-			snap = e.Entry
-		}
-		q.mu.Unlock()
-		if ok {
-			q.emit(Event{Kind: EventChunk, SessionID: p.SessionID, Entry: snap, Chunk: &p})
+		if e != nil {
+			if e.Mode == ModeOneShot {
+				e.OutputBytes += uint64(len(p.Data))
+			}
+			ev := Event{Kind: EventChunk, SessionID: p.SessionID, Entry: e.Entry, Chunk: &p}
+			q.commit(ev, false, "")
+			q.mu.Unlock()
+			q.emit(ev)
+		} else {
+			q.mu.Unlock()
 		}
 	case channel.TypeExit:
 		var p ExitPayload
@@ -423,17 +454,15 @@ func (q *Queue) Cancel(ctx context.Context, id string) error {
 		if e.SessionID == id {
 			q.pending = append(q.pending[:i], q.pending[i+1:]...)
 			qfn, qempty := q.queueChangeLocked()
-			q.mu.Unlock()
+			q.finishLocked(e, ExitPayload{SessionID: id, ExitCode: -1, Reason: ReasonCancelled}, true)
 			if qfn != nil {
 				qfn(qempty)
 			}
-			q.finish(e, ExitPayload{SessionID: id, ExitCode: -1, Reason: ReasonCancelled})
 			return nil
 		}
 	}
 	if s := q.shell(id); s != nil && s.State == StateQueued { // not yet started
-		q.mu.Unlock()
-		q.finish(s, ExitPayload{SessionID: id, ExitCode: -1, Reason: ReasonCancelled})
+		q.finishLocked(s, ExitPayload{SessionID: id, ExitCode: -1, Reason: ReasonCancelled}, false)
 		return nil
 	}
 	running := q.active(id) != nil
@@ -510,4 +539,26 @@ func (q *Queue) emit(ev Event) {
 	if q.onEvent != nil {
 		q.onEvent(ev)
 	}
+}
+
+func (q *Queue) commit(ev Event, shifted bool, evicted string) {
+	if q.onCommit == nil {
+		return
+	}
+	var neighbors []string
+	if shifted {
+		neighbors = make([]string, 0, len(q.pending)+len(q.shells)+1)
+		for _, e := range q.shells {
+			if e.State == StateQueued && e.SessionID != ev.SessionID {
+				neighbors = append(neighbors, e.SessionID)
+			}
+		}
+		for _, e := range q.pending {
+			neighbors = append(neighbors, e.SessionID)
+		}
+	}
+	if evicted != "" {
+		neighbors = append(neighbors, evicted)
+	}
+	q.onCommit(ev, neighbors)
 }

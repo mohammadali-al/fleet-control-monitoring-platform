@@ -59,7 +59,7 @@ const (
 
 func (s *server) routesAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/machines", s.live(s.listMachines))
-	mux.HandleFunc("GET /api/live/{stream}", s.live(s.liveSnapshot))
+	mux.HandleFunc("GET /api/live/{stream}", s.live(s.snapshotLiveTopic))
 	mux.HandleFunc("POST /api/machines", s.live(s.onboardMachine))
 	mux.HandleFunc("GET /api/machines/{id}", s.live(s.getMachine))
 	mux.HandleFunc("POST /api/machines/{id}/groups", s.live(s.setMachineGroups))
@@ -446,8 +446,12 @@ type commandsResponse struct {
 func (s *server) listCommands(w http.ResponseWriter, r *http.Request) {
 	mode := r.URL.Query().Get("mode")
 	activeOnly := r.URL.Query().Get("active") != ""
+	writeJSON(w, http.StatusOK, commandsResponse{Commands: commandRows(s.be.Commands(), mode, activeOnly)})
+}
+
+func commandRows(commands []fleet.Command, mode string, activeOnly bool) []fleet.Command {
 	out := []fleet.Command{}
-	for _, c := range s.be.Commands() {
+	for _, c := range commands {
 		if mode != "" && c.Mode != mode {
 			continue
 		}
@@ -456,7 +460,7 @@ func (s *server) listCommands(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, c)
 	}
-	writeJSON(w, http.StatusOK, commandsResponse{Commands: out})
+	return out
 }
 
 type submitBody struct {
@@ -474,6 +478,7 @@ type submitResult struct {
 }
 
 type submitResponse struct {
+	Shot    string         `json:"shot,omitempty"`
 	Results []submitResult `json:"results"`
 }
 
@@ -525,6 +530,7 @@ func (s *server) submitCommands(w http.ResponseWriter, r *http.Request) {
 	var firstErr error
 	submitted := 0
 	shot := "shot-" + exec.NewSessionID() // one id shared by every machine of this submit
+	resp.Shot = shot
 	for _, m := range b.Machines {
 		id, err := s.be.Submit(fleet.SubmitRequest{Machine: m, Command: b.Command, User: user, TimeoutSec: b.TimeoutSec, Confirm: b.Confirm, Shot: shot})
 		if err != nil {
