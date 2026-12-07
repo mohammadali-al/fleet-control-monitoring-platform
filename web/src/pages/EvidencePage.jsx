@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StatusAlert } from '../components/StatusAlert';
+import { useEvidence } from '../hooks/useEvidence';
 import { useMachines } from '../hooks/useMachines';
-import { api } from '../lib/api';
-import { useEvents } from '../lib/events';
 import { fmtAgo, fmtBytes, fmtDateTime, fmtTime } from '../lib/fmt';
 import { usePageTitle } from '../lib/title';
 
@@ -85,37 +84,64 @@ export function EvidencePage() {
     [machines]
   );
 
-  const [archiveNoBackend, setArchiveNoBackend] = useState(false);
-  const noBackend = machinesNoBackend || archiveNoBackend;
   const [status, setStatus] = useState(null);
   const [activeTab, setActiveTab] = useState('sessions'); // 'sessions' | 'sync' | 'export'
   const tabRefs = useRef({});
 
-  // Sessions browser + filters
+  // Sessions browser + filters (250 ms search debounce, immediate machine/kind scope)
   const [filterQ, setFilterQ] = useState('');
+  const [appliedQ, setAppliedQ] = useState('');
   const [filterMachine, setFilterMachine] = useState('');
   const [filterKind, setFilterKind] = useState('');
-  const [sessionsLoaded, setSessionsLoaded] = useState(false);
-  const [sessionsError, setSessionsError] = useState('');
-  const [sessions, setSessions] = useState([]);
+  const searchDebounceRef = useRef(0);
 
-  // Selected session: metadata-only detail. Opening a session never requests
-  // packet records (/records); packet detail is obtained by an explicit export.
-  const [selectedSession, setSelectedSession] = useState(null); // session object
-
-  // Sync & disk state
-  const [syncLoaded, setSyncLoaded] = useState(false);
-  const [syncError, setSyncError] = useState('');
-  const [syncWorkers, setSyncWorkers] = useState([]);
-  const [diskInfo, setDiskInfo] = useState(null);
-  const [pullingAll, setPullingAll] = useState(false);
-  const [pollingSync, setPollingSync] = useState(false);
-
-  // Manifest
+  // Manifest machine selection
   const [manifestMachine, setManifestMachine] = useState('');
-  const [manifestError, setManifestError] = useState('');
-  const [manifestSegments, setManifestSegments] = useState([]);
-  const [manifestLoaded, setManifestLoaded] = useState(false);
+
+  const {
+    archiveNoBackend,
+    sessions,
+    sessionsLoaded,
+    sessionsError,
+    syncWorkers,
+    syncLoaded,
+    syncError,
+    diskInfo,
+    manifestSegments,
+    manifestLoaded,
+    manifestError,
+    reconcileSyncTab,
+    pullEvidence,
+  } = useEvidence({
+    q: appliedQ,
+    machine: filterMachine,
+    kind: filterKind,
+    manifestMachine,
+  });
+
+  const noBackend = machinesNoBackend || archiveNoBackend;
+
+  // Selected session: metadata-only detail kept current by row identity. Opening
+  // a session never requests packet records (/records); packet detail comes from
+  // an explicit export.
+  const [selectedKey, setSelectedKey] = useState('');
+  const [selectedSnapshot, setSelectedSnapshot] = useState(null);
+  const liveSelectedSession = useMemo(
+    () => (selectedKey ? sessions.find((s) => `${s.machine}/${s.session}` === selectedKey) ?? null : null),
+    [selectedKey, sessions]
+  );
+  useEffect(() => {
+    if (liveSelectedSession) setSelectedSnapshot(liveSelectedSession);
+  }, [liveSelectedSession]);
+  useEffect(() => {
+    if (noBackend) {
+      setSelectedKey('');
+      setSelectedSnapshot(null);
+    }
+  }, [noBackend]);
+  const selectedSession = noBackend ? null : liveSelectedSession || selectedSnapshot;
+
+  const [pullingAll, setPullingAll] = useState(false);
 
   // Export form + export history (browser session)
   const [exportScope, setExportScope] = useState('session'); // 'session' | 'machine' | 'range'
@@ -126,9 +152,12 @@ export function EvidencePage() {
   const [exportFormat, setExportFormat] = useState('pcapng');
   const [exportsList, setExportsList] = useState([]);
 
-  const filterDebounceRef = useRef(0);
-  const eventDebounceRef = useRef(0);
-  const wasPullingRef = useRef(false);
+  useEffect(() => () => {
+    if (searchDebounceRef.current) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = 0;
+    }
+  }, []);
 
   // Keep manifestMachine defaulted to the first registered worker.
   useEffect(() => {
@@ -153,152 +182,27 @@ export function EvidencePage() {
     }
   }, [sessions, exportSession]);
 
-  const loadSessions = useCallback(async (qVal = filterQ, mVal = filterMachine, kVal = filterKind) => {
-    const qs = new URLSearchParams();
-    if (qVal.trim()) qs.set('q', qVal.trim());
-    if (mVal) qs.set('machine', mVal);
-    if (kVal) qs.set('kind', kVal);
-
-    const r = await api('GET', `/api/evidence/sessions?${qs.toString()}`);
-    setSessionsLoaded(true);
-    if (r.status === 503) {
-      setArchiveNoBackend(true);
-      setSessionsError('');
-      setSessions([]);
-      return;
-    }
-    if (!r.ok) {
-      setSessionsError(r.data.error || 'The archive could not be read.');
-      return;
-    }
-    setArchiveNoBackend(false);
-    setSessionsError('');
-    setSessions(Array.isArray(r.data.sessions) ? r.data.sessions : []);
-  }, [filterQ, filterMachine, filterKind]);
-
-  const loadManifest = useCallback(async (machineId) => {
-    if (!machineId) {
-      setManifestSegments([]);
-      setManifestError('');
-      setManifestLoaded(false);
-      return;
-    }
-    const r = await api('GET', `/api/evidence/manifest/${encodeURIComponent(machineId)}`);
-    setManifestLoaded(true);
-    if (r.status === 503) {
-      setArchiveNoBackend(true);
-      setManifestSegments([]);
-      setManifestError('');
-      return;
-    }
-    if (!r.ok) {
-      setManifestSegments([]);
-      setManifestError(r.data.error || 'Unavailable.');
-      return;
-    }
-    setManifestError('');
-    setManifestSegments(Array.isArray(r.data.segments) ? r.data.segments : []);
-  }, []);
-
-  const loadSync = useCallback(async () => {
-    const r = await api('GET', '/api/evidence/sync');
-    setSyncLoaded(true);
-    if (r.status === 503) {
-      setArchiveNoBackend(true);
-      setSyncError('');
-      setSyncWorkers([]);
-      setDiskInfo(null);
-      setPollingSync(false);
-      return;
-    }
-    if (!r.ok) {
-      setSyncError(r.data.error || 'Sync status is unavailable.');
-      setPollingSync(false);
-      return;
-    }
-    setArchiveNoBackend(false);
-    setSyncError('');
-    const list = Array.isArray(r.data.workers) ? r.data.workers : [];
-    setSyncWorkers(list);
-    setDiskInfo(r.data.disk || null);
-
-    const busy = list.some((w) => w.sync && w.sync.state === 'pulling');
-    setPollingSync(busy);
-    if (busy) {
-      loadSessions();
-    } else if (wasPullingRef.current) {
-      loadSessions();
-      if (manifestMachine) loadManifest(manifestMachine);
-    }
-    wasPullingRef.current = busy;
-  }, [loadSessions, loadManifest, manifestMachine]);
-
-  // Initial fetch
-  useEffect(() => {
-    loadSessions('', '', '');
-    loadSync();
-    return () => {
-      if (filterDebounceRef.current) window.clearTimeout(filterDebounceRef.current);
-      if (eventDebounceRef.current) window.clearTimeout(eventDebounceRef.current);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Reload sessions when filters change (debounced for search input)
-  const scheduleSessionsLoad = useCallback(
-    (qVal, mVal, kVal, delayMs) => {
-      if (filterDebounceRef.current) window.clearTimeout(filterDebounceRef.current);
-      filterDebounceRef.current = window.setTimeout(() => {
-        filterDebounceRef.current = 0;
-        loadSessions(qVal, mVal, kVal);
-      }, delayMs);
-    },
-    [loadSessions]
-  );
-
-  // Poll /api/evidence/sync every 2s while a pull is active
-  useEffect(() => {
-    if (!pollingSync) return undefined;
-    const iv = window.setInterval(() => {
-      loadSync();
-    }, 2000);
-    return () => window.clearInterval(iv);
-  }, [pollingSync, loadSync]);
-
-  // Reload manifest when selected manifest machine changes
-  useEffect(() => {
-    if (manifestMachine) {
-      loadManifest(manifestMachine);
-    }
-  }, [manifestMachine, loadManifest]);
-
-  // Keep sessions & sync responsive to /ws/events (agent connect/drop or finished commands)
-  const refreshLiveSoon = useCallback(() => {
-    if (eventDebounceRef.current) window.clearTimeout(eventDebounceRef.current);
-    eventDebounceRef.current = window.setTimeout(() => {
-      eventDebounceRef.current = 0;
-      loadSync();
-      loadSessions();
+  const scheduleSearchScope = useCallback((nextQ) => {
+    if (searchDebounceRef.current) window.clearTimeout(searchDebounceRef.current);
+    searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = 0;
+      setAppliedQ(nextQ);
     }, 250);
-  }, [loadSync, loadSessions]);
+  }, []);
 
-  useEvents(
-    (msg) => {
-      if (!msg) return;
-      if (msg.type === 'machine' || (msg.type === 'command' && msg.event === 'exited')) {
-        refreshLiveSoon();
-      }
-    },
-    () => {
-      loadSync();
-      loadSessions();
+  const flushSearchScope = useCallback(() => {
+    if (searchDebounceRef.current) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = 0;
     }
-  );
+    setAppliedQ(filterQ);
+  }, [filterQ]);
 
   // Opening a session shows its metadata only; it issues no request and never
   // decodes packets. Packet detail comes from an explicit export.
   const openSession = (s) => {
-    setSelectedSession(s);
+    setSelectedKey(`${s.machine}/${s.session}`);
+    setSelectedSnapshot(s);
   };
 
   // Export this session: preselect it and switch to the Export tab.
@@ -312,7 +216,7 @@ export function EvidencePage() {
 
   const handlePull = async (machine) => {
     if (!machine) setPullingAll(true);
-    const r = await api('POST', '/api/evidence/pull', machine ? { machine } : {});
+    const r = await pullEvidence(machine);
     if (!machine) setPullingAll(false);
 
     const res = Array.isArray(r.data.results) ? r.data.results : [];
@@ -334,8 +238,6 @@ export function EvidencePage() {
           : 'No worker agent is online to pull from.',
       });
     }
-    loadSync();
-    setPollingSync(true);
   };
 
   const handleExportSubmit = (e) => {
@@ -395,8 +297,7 @@ export function EvidencePage() {
   const selectTab = (tab) => {
     setActiveTab(tab);
     if (tab === 'sync') {
-      loadSync();
-      if (manifestMachine) loadManifest(manifestMachine);
+      reconcileSyncTab();
     }
   };
 
@@ -424,7 +325,7 @@ export function EvidencePage() {
       }`
     : 'Checking...';
 
-  const selectedKey = selectedSession ? `${selectedSession.machine}/${selectedSession.session}` : '';
+  const selectedRowKey = selectedSession ? `${selectedSession.machine}/${selectedSession.session}` : '';
 
   return (
     <>
@@ -548,7 +449,7 @@ export function EvidencePage() {
                   onChange={(e) => {
                     const next = e.target.value;
                     setFilterQ(next);
-                    scheduleSessionsLoad(next, filterMachine, filterKind, 250);
+                    scheduleSearchScope(next);
                   }}
                 />
               </div>
@@ -561,9 +462,8 @@ export function EvidencePage() {
                 style={{ width: 'auto' }}
                 value={filterMachine}
                 onChange={(e) => {
-                  const next = e.target.value;
-                  setFilterMachine(next);
-                  scheduleSessionsLoad(filterQ, next, filterKind, 0);
+                  flushSearchScope();
+                  setFilterMachine(e.target.value);
                 }}
               >
                 <option value="">All worker agents</option>
@@ -582,9 +482,8 @@ export function EvidencePage() {
                 style={{ width: 'auto' }}
                 value={filterKind}
                 onChange={(e) => {
-                  const next = e.target.value;
-                  setFilterKind(next);
-                  scheduleSessionsLoad(filterQ, filterMachine, next, 0);
+                  flushSearchScope();
+                  setFilterKind(e.target.value);
                 }}
               >
                 <option value="">All kinds</option>
@@ -646,7 +545,7 @@ export function EvidencePage() {
                     ) : (
                       sessions.map((s) => {
                         const key = `${s.machine}/${s.session}`;
-                        const isSel = key === selectedKey;
+                        const isSel = key === selectedRowKey;
                         return (
                           <tr
                             key={key}

@@ -254,6 +254,14 @@ func (p *liveProjection) sync() error {
 	for attempt := 0; attempt < 2; attempt++ {
 		keys, overflow := p.dirty.Take()
 		full := p.revision == 0 || p.failed || overflow || time.Since(p.checked) >= liveReconcile
+		if !full && p.source.appendRead == nil {
+			for _, key := range keys {
+				if key == "*" {
+					full = true
+					break
+				}
+			}
+		}
 		if full {
 			p.checked = time.Now()
 		}

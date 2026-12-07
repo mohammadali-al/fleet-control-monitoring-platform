@@ -587,6 +587,7 @@ func (m *Manager) reconcile() {
 			m.bus.MarkDirty(commandListKind(row.Mode), row.SessionID)
 		}
 		_ = m.cfg.Registry.SetOnline(n.id, false)
+		m.bus.MarkDirty(EventMachineConnection, n.id)
 	}
 }
 
@@ -603,7 +604,12 @@ func (m *Manager) startNode(mc registry.Machine, key string) (*node, error) {
 	n.q = exec.NewQueue(mc.ID, senderFunc(func(ctx context.Context, env channel.Envelope) error {
 		return n.link.Send(ctx, env)
 	}), func(ev exec.Event) { m.onExec(mc.ID, ev) })
-	n.q.SetOnCommit(func(ev exec.Event, neighbors []string) { m.commitCommand(mc.ID, ev, neighbors) })
+	n.q.SetOnCommit(func(ev exec.Event, neighbors []string) {
+		m.commitCommand(mc.ID, ev, neighbors)
+		if ev.Kind != exec.EventChunk {
+			m.bus.MarkDirty(EventCommandMeta, mc.ID+"/"+ev.SessionID)
+		}
+	})
 	ctx, cancel := context.WithCancel(m.ctx)
 	n.cancel = cancel
 	if mc.Role == registry.RoleWorker {
@@ -944,6 +950,7 @@ func (m *Manager) poll() {
 		}
 		m.publishMachine(c.id)
 		m.bus.MarkDirty(EventWatchdogHost, c.id)
+		m.bus.MarkDirty(EventMachineConnection, c.id)
 	}
 }
 
@@ -952,6 +959,7 @@ func (m *Manager) PublishMachine(id string) {
 	m.publishMachine(id)
 	if _, ok := m.Machine(id); ok {
 		m.bus.MarkDirty(EventWatchdogHost, id)
+		m.bus.MarkDirty(EventMachineConnection, id)
 	}
 }
 
@@ -1102,6 +1110,7 @@ func (m *Manager) Onboard(ctx context.Context, req OnboardRequest) (MachineInfo,
 	}
 	m.publishMachine(res.Machine.ID)
 	m.bus.MarkDirty(EventWatchdogHost, res.Machine.ID)
+	m.bus.MarkDirty(EventMachineConnection, res.Machine.ID)
 	info, _ := m.Machine(res.Machine.ID)
 	return info, res, nil
 }
@@ -1129,6 +1138,7 @@ func (m *Manager) Reprovision(ctx context.Context, id string, creds Credentials)
 	}
 	m.publishMachine(id)
 	m.bus.MarkDirty(EventWatchdogHost, id)
+	m.bus.MarkDirty(EventMachineConnection, id)
 	info, _ := m.Machine(id)
 	return info, res, nil
 }
@@ -1149,6 +1159,7 @@ func (m *Manager) Remove(ctx context.Context, id string, creds Credentials, skip
 	}
 	m.publishMachine(id)
 	m.bus.MarkDirty(EventWatchdogHost, id)
+	m.bus.MarkDirty(EventMachineConnection, id)
 	return nil
 }
 
@@ -1720,6 +1731,9 @@ func (m *Manager) remember(session, machine string) {
 		if row, ok := m.history[old]; ok {
 			delete(m.history, old)
 			m.bus.MarkDirty(commandListKind(row.Mode), old)
+			if row.Machine != "" {
+				m.bus.MarkDirty(EventCommandMeta, row.Machine+"/"+old)
+			}
 		}
 	}
 }

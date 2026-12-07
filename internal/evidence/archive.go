@@ -6,6 +6,7 @@ import (
 	f "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidenceformat"
 	st "github.com/mohammadali-al/fleet-control-monitoring-platform/internal/evidencestore"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -68,11 +69,14 @@ type Archive struct {
 	opts ArchiveOptions
 	log  *slog.Logger
 
-	mu        sync.Mutex
-	manifests map[string]*ArchiveManifest
-	state     DiskState
-	sessionMu sync.Mutex // serializes immutable metadata check-and-store
-	change    func(machine, session string)
+	mu         sync.Mutex
+	manifests  map[string]*ArchiveManifest
+	state      DiskState
+	usedPct    float64
+	haveDisk   bool
+	sessionMu  sync.Mutex // serializes immutable metadata check-and-store
+	change     func(machine, session string)
+	diskChange func(state DiskState, usedPercent float64)
 }
 
 // OnChange installs an archive invalidation callback. An empty session means
@@ -81,6 +85,14 @@ func (a *Archive) OnChange(notify func(machine, session string)) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.change = notify
+}
+
+// OnDiskChange installs a callback invoked when archive disk guard state or
+// rounded usage percent changes.
+func (a *Archive) OnDiskChange(notify func(state DiskState, usedPercent float64)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.diskChange = notify
 }
 
 func (a *Archive) changed(machine, session string) {
@@ -163,7 +175,12 @@ func (a *Archive) Guard() (DiskState, float64) {
 	}
 	a.mu.Lock()
 	prev := a.state
+	prevUse := a.usedPct
+	prevHave := a.haveDisk
 	a.state = st
+	a.usedPct = use
+	a.haveDisk = true
+	diskNotify := a.diskChange
 	a.mu.Unlock()
 	if st != prev {
 		switch st {
@@ -172,6 +189,9 @@ func (a *Archive) Guard() (DiskState, float64) {
 		case DiskWarn:
 			a.log.Warn("evidence: archive disk usage high", "used_percent", use, "warn_at", a.opts.WarnPercent)
 		}
+	}
+	if diskNotify != nil && (st != prev || (prevHave && math.Round(use) != math.Round(prevUse))) {
+		diskNotify(st, use)
 	}
 	return st, use
 }

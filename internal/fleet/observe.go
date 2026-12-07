@@ -45,22 +45,32 @@ type Observe struct {
 	Profile *PolicyStore
 	// Log receives errors of background runs.
 	Log *slog.Logger
+	// DiskSampleInterval tunes how often archive disk pressure is sampled
+	// centrally (defaults to 30s when zero).
+	DiskSampleInterval time.Duration
 }
 
 // ObserveOptions tunes OpenObserveWithOptions.
 type ObserveOptions struct {
-	Logger       *slog.Logger
-	MonitorStore config.MonitorStoreConfig
+	Logger             *slog.Logger
+	MonitorStore       config.MonitorStoreConfig
+	DiskSampleInterval time.Duration
 }
 
 const (
-	EventMonitorSamples  = "monitor_samples"
-	EventMonitorJobs     = "monitor_jobs"
-	EventArchiveChanged  = "archive_changed"
-	EventWatchdogHost    = "watchdog_host"
-	EventWatchdogEvents  = "watchdog_events"
-	EventWatchdogPolicy  = "watchdog_policy"
-	EventWatchdogDay     = "watchdog_day"
+	EventMonitorSamples    = "monitor_samples"
+	EventMonitorJobs       = "monitor_jobs"
+	EventArchiveChanged    = "archive_changed"
+	EventArchiveDisk       = "archive_disk"
+	EventEvidenceSync      = "evidence_sync"
+	EventMachineConnection = "machine_connection"
+	EventCommandMeta       = "command_meta"
+	EventWatchdogHost      = "watchdog_host"
+	EventWatchdogEvents    = "watchdog_events"
+	EventWatchdogPolicy    = "watchdog_policy"
+	EventWatchdogDay       = "watchdog_day"
+
+	defaultDiskSampleInterval = 30 * time.Second
 )
 
 // OpenObserve opens every backend under dataDir (D-0006): the archive
@@ -102,7 +112,7 @@ func OpenObserveWithOptions(dataDir string, opt ObserveOptions) (*Observe, error
 		tsdb = vm
 		resources = vm
 	}
-	return &Observe{Archive: arch, Backup: bk, Jobs: jobs, Series: NewSeries(0), Store: tsdb, Resources: resources, Profile: NewPolicyStore(dataDir), Log: log}, nil
+	return &Observe{Archive: arch, Backup: bk, Jobs: jobs, Series: NewSeries(0), Store: tsdb, Resources: resources, Profile: NewPolicyStore(dataDir), Log: log, DiskSampleInterval: opt.DiskSampleInterval}, nil
 }
 
 // SetObserve binds the Observe backends: it routes evidence sync traffic,
@@ -133,6 +143,9 @@ func (m *Manager) SetObserve(o *Observe) {
 	if o.Archive != nil {
 		o.Archive.OnChange(func(machine, session string) {
 			m.bus.MarkDirty(EventArchiveChanged, machine+"\x00"+session)
+		})
+		o.Archive.OnDiskChange(func(_ evidence.DiskState, _ float64) {
+			m.bus.MarkDirty(EventArchiveDisk, "")
 		})
 	}
 	if o.Jobs != nil {
@@ -184,27 +197,52 @@ func (m *Manager) Observe() *Observe {
 	return m.obs
 }
 
-// startObserveLoops starts the backup Run loop once, when the manager is
-// running and a backup service is bound.
+// startObserveLoops starts the backup Run loop and central archive disk
+// sampler once, when the manager is running and the corresponding backend is
+// bound. Call it before Start, or after (loops start at once).
 func (m *Manager) startObserveLoops() {
 	m.mu.Lock()
 	ctx, closed := m.ctx, m.closed
 	m.mu.Unlock()
 	m.omx.Lock()
 	o := m.obs
-	start := ctx != nil && !closed && o != nil && o.Backup != nil && !m.loopsStarted
-	if start {
+	startBackup := ctx != nil && !closed && o != nil && o.Backup != nil && !m.loopsStarted
+	if startBackup {
 		m.loopsStarted = true
 	}
-	m.omx.Unlock()
-	if !start {
-		return
+	startDisk := ctx != nil && !closed && o != nil && o.Archive != nil && !m.diskLoopStarted
+	if startDisk {
+		m.diskLoopStarted = true
 	}
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		o.Backup.Run(ctx)
-	}()
+	m.omx.Unlock()
+	if startBackup {
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			o.Backup.Run(ctx)
+		}()
+	}
+	if startDisk {
+		interval := o.DiskSampleInterval
+		if interval <= 0 {
+			interval = defaultDiskSampleInterval
+		}
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			_, _ = o.Archive.Guard()
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					_, _ = o.Archive.Guard()
+				}
+			}
+		}()
+	}
 }
 
 // ---- evidence sync ----
@@ -242,9 +280,11 @@ func (m *Manager) syncerFor(n *node) *evidence.Syncer {
 	}
 	id := n.id
 	sy, err := evidence.NewSyncer(evidence.SyncerConfig{
-		Machine: id, Archive: o.Archive, Sender: senderFunc(func(ctx context.Context, env channel.Envelope) error { return n.link.Send(ctx, env) }),
-		OnPush: func(res evidence.Result, err error) { m.finishSync(id, "push", time.Now(), res, err) },
-		Log:    m.log,
+		Machine:      id,
+		Archive:      o.Archive,
+		Sender:       senderFunc(func(ctx context.Context, env channel.Envelope) error { return n.link.Send(ctx, env) }),
+		OnPushAccept: func() func(evidence.Result, error) { return m.startPushSync(id) },
+		Log:          m.log,
 	})
 	if err != nil {
 		m.log.Warn("evidence syncer", "component", "fleet", "machine", id, "err", err)
@@ -269,7 +309,37 @@ func (m *Manager) evidenceHandle(ctx context.Context, n *node, env channel.Envel
 	m.log.Debug("evidence message dropped: no archive configured", "component", "fleet", "machine", n.id, "type", env.Type)
 }
 
-func (m *Manager) finishSync(machine, trigger string, started time.Time, res evidence.Result, err error) {
+func (m *Manager) beginSyncLocked(machine, trigger string, started time.Time) uint64 {
+	m.syncSeq++
+	token := m.syncSeq
+	prev := m.sync[machine]
+	m.syncTokens[machine] = token
+	m.sync[machine] = SyncStatus{
+		Machine:  machine,
+		State:    "pulling",
+		Started:  started,
+		Trigger:  trigger,
+		Segments: prev.Segments,
+		Fetched:  prev.Fetched,
+		Resumed:  prev.Resumed,
+		Skipped:  prev.Skipped,
+		Rejected: prev.Rejected,
+	}
+	return token
+}
+
+func (m *Manager) startPushSync(machine string) func(evidence.Result, error) {
+	started := time.Now()
+	m.omx.Lock()
+	token := m.beginSyncLocked(machine, "push", started)
+	m.omx.Unlock()
+	m.bus.MarkDirty(EventEvidenceSync, machine)
+	return func(res evidence.Result, err error) {
+		m.finishSync(machine, token, "push", started, res, err)
+	}
+}
+
+func (m *Manager) finishSync(machine string, token uint64, trigger string, started time.Time, res evidence.Result, err error) {
 	st := SyncStatus{
 		Machine: machine, State: "done", Started: started, Finished: time.Now(), Trigger: trigger,
 		Segments: len(res.Fetched) + res.Skipped + len(res.Rejected), Fetched: len(res.Fetched), Resumed: len(res.Resumed),
@@ -279,8 +349,13 @@ func (m *Manager) finishSync(machine, trigger string, started time.Time, res evi
 		st.State, st.Error = "failed", err.Error()
 	}
 	m.omx.Lock()
+	if m.syncTokens[machine] != token {
+		m.omx.Unlock()
+		return
+	}
 	m.sync[machine] = st
 	m.omx.Unlock()
+	m.bus.MarkDirty(EventEvidenceSync, machine)
 	m.log.Info("evidence sync finished", "component", "fleet", "machine", machine, "trigger", trigger, "state", st.State,
 		"fetched", st.Fetched, "rejected", st.Rejected, "bytes", st.Bytes, "err", st.Error)
 }
@@ -313,10 +388,9 @@ func (m *Manager) PullEvidence(machine string) error {
 		m.omx.Unlock()
 		return ErrBusy
 	}
-	prev := m.sync[machine]
-	m.sync[machine] = SyncStatus{Machine: machine, State: "pulling", Started: started, Trigger: "pull",
-		Segments: prev.Segments, Fetched: prev.Fetched, Skipped: prev.Skipped, Rejected: prev.Rejected}
+	token := m.beginSyncLocked(machine, "pull", started)
 	m.omx.Unlock()
+	m.bus.MarkDirty(EventEvidenceSync, machine)
 
 	m.mu.Lock()
 	parent := m.ctx
@@ -330,7 +404,7 @@ func (m *Manager) PullEvidence(machine string) error {
 		ctx, cancel := context.WithTimeout(parent, pullTimeout)
 		defer cancel()
 		res, err := sy.Pull(ctx)
-		m.finishSync(machine, "pull", started, res, err)
+		m.finishSync(machine, token, "pull", started, res, err)
 	}()
 	return nil
 }
@@ -509,17 +583,25 @@ type reminderState struct {
 
 // observeState is the manager's Observe bookkeeping (guarded by omx).
 type observeState struct {
-	omx          sync.Mutex
-	obs          *Observe
-	loopsStarted bool
-	syncers      map[string]*nodeSyncer
-	sync         map[string]SyncStatus
-	bjob         *BackupJob
-	rem          reminderState
-	wdsubs       map[int]chan WatchdogEvent
-	wdnext       int
+	omx             sync.Mutex
+	obs             *Observe
+	loopsStarted    bool
+	diskLoopStarted bool
+	syncers         map[string]*nodeSyncer
+	sync            map[string]SyncStatus
+	syncTokens      map[string]uint64
+	syncSeq         uint64
+	bjob            *BackupJob
+	rem             reminderState
+	wdsubs          map[int]chan WatchdogEvent
+	wdnext          int
 }
 
 func newObserveState() observeState {
-	return observeState{syncers: map[string]*nodeSyncer{}, sync: map[string]SyncStatus{}, wdsubs: map[int]chan WatchdogEvent{}}
+	return observeState{
+		syncers:    map[string]*nodeSyncer{},
+		sync:       map[string]SyncStatus{},
+		syncTokens: map[string]uint64{},
+		wdsubs:     map[int]chan WatchdogEvent{},
+	}
 }

@@ -341,7 +341,11 @@ type SyncerConfig struct {
 	// OnPush, if set, receives the outcome of every sync started by an agent's
 	// idle push.
 	OnPush func(Result, error)
-	Log    *slog.Logger
+	// OnPushAccept, if set, is called synchronously when an idle-push offer is
+	// accepted; if it returns a completion callback, that callback receives the
+	// outcome of the accepted transfer across every execution path.
+	OnPushAccept func() func(Result, error)
+	Log          *slog.Logger
 }
 
 // Result summarizes one sync.
@@ -467,9 +471,16 @@ func (s *Syncer) Handle(ctx context.Context, env channel.Envelope) bool {
 	if env.Type == channel.TypeEvInventory {
 		if _, err := decodeInventory(env, s.cfg.Machine); err == nil {
 			if s.active.CompareAndSwap(false, true) {
+				var done func(Result, error)
+				if s.cfg.OnPushAccept != nil {
+					done = s.cfg.OnPushAccept()
+				}
 				go func() {
 					defer s.active.Store(false)
 					res, err := s.syncBinaryPages(ctx, env)
+					if done != nil {
+						done(res, err)
+					}
 					if s.cfg.OnPush != nil {
 						s.cfg.OnPush(res, err)
 					}
@@ -488,17 +499,28 @@ func (s *Syncer) Handle(ctx context.Context, env channel.Envelope) bool {
 		if !s.active.CompareAndSwap(false, true) {
 			return true
 		}
+		var done func(Result, error)
+		if s.cfg.OnPushAccept != nil {
+			done = s.cfg.OnPushAccept()
+		}
 		go func() {
 			defer s.active.Store(false)
 			var hint struct {
 				BinaryPending bool `json:"binary_pending"`
 			}
 			_ = json.Unmarshal(env.Payload, &hint)
+			var (
+				res Result
+				err error
+			)
 			if hint.BinaryPending {
-				_, _ = s.pull(ctx)
-				return
+				res, err = s.pull(ctx)
+			} else {
+				res, err = s.syncFrom(ctx, msg.Segments, msg.Sessions)
 			}
-			res, err := s.syncFrom(ctx, msg.Segments, msg.Sessions)
+			if done != nil {
+				done(res, err)
+			}
 			if s.cfg.OnPush != nil {
 				s.cfg.OnPush(res, err)
 			}
