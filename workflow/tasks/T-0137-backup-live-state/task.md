@@ -1,7 +1,7 @@
 ---
 id: T-0137
 title: backup-live-state
-state: draft
+state: merged
 touches: [internal/fleet/observe.go, internal/backup/backup.go, internal/backup/diff.go, internal/backup/restore.go, internal/panel/backup.go, internal/panel/observe.go, web/src/pages/BackupPage.jsx, web/assets/dist/app.js]
 tests: [server]
 after: [T-0136]
