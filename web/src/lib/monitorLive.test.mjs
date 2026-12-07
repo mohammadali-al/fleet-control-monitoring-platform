@@ -1121,3 +1121,211 @@ test('a reset after the older-band backfill completed does not flash healthy bef
   h.controller.destroy();
   h.store.stop();
 });
+
+test('a second reset while a prior gap ages out holds the warning until the new baseline recovers', async () => {
+  const h = createHarness();
+  const socket = h.connectSocket();
+  h.store.subscribe(h.samplesDesc, h.sync);
+  let head = socket.ready(1, EPOCH_A);
+  await h.flush();
+
+  const t0 = h.now;
+  const c1 = makeCursor(EPOCH_A, 1, t0);
+  h.resolveSnapshot(h.requests[0], {
+    revision: 1,
+    cursor: c1,
+    items: [{
+      key: c1,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 60_000).toISOString(),
+        to: new Date(t0).toISOString(),
+        covered_from: new Date(t0 - 60_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-b1', t0 - 10_000)],
+      },
+    }],
+  });
+  await h.flush();
+  h.resolveSnapshot(h.requests.find((r) => r.url.searchParams.get('scope') === `older:${c1}`), {
+    revision: 0,
+    cursor: c1,
+    items: [{
+      key: c1,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 600_000).toISOString(),
+        to: new Date(t0 - 60_000).toISOString(),
+        covered_from: new Date(t0 - 600_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-b1-old', t0 - 200_000)],
+      },
+    }],
+  });
+  await h.flush();
+  assert.equal(h.gap, false);
+  assert.equal(h.liveError(), '');
+
+  // Reset #1 (no durable store) -> Baseline 2 with a CONFIRMED reset gap that
+  // keeps historyLost set; the gap will not age out for ~600 s.
+  await h.advance(5_000);
+  const tReset1 = h.now;
+  socket.reset(head, 'history_expired');
+  await h.flush();
+  await h.advance(1_000);
+  head = socket.ready(1, EPOCH_B);
+  await h.flush();
+  h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && r.url.searchParams.get('after') === c1)
+    .resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
+  await h.flush();
+  const c2at = tReset1 + 1_000;
+  const c2 = makeCursor(EPOCH_B, 5, c2at);
+  h.resolveSnapshot(h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && !r.url.searchParams.has('after') && !r.url.searchParams.has('scope')), {
+    epoch: EPOCH_B,
+    revision: 1,
+    cursor: c2,
+    items: [{
+      key: c2,
+      value: {
+        now: new Date(c2at).toISOString(),
+        from: new Date(c2at - 60_000).toISOString(),
+        to: new Date(c2at).toISOString(),
+        covered_from: new Date(tReset1).toISOString(),
+        started: new Date(tReset1).toISOString(), // priorEnd (t0) < started -> confirmed reset gap
+        points: [makePoint('p-b2', tReset1 - 2_000)],
+      },
+    }],
+  });
+  await h.flush();
+  h.resolveSnapshot(h.requests.findLast((r) => r.url.searchParams.get('scope') === `older:${c2}`), {
+    epoch: EPOCH_B,
+    revision: 0,
+    cursor: c2,
+    items: [{
+      key: c2,
+      value: {
+        now: new Date(c2at).toISOString(),
+        from: new Date(c2at - 600_000).toISOString(),
+        to: new Date(c2at - 60_000).toISOString(),
+        covered_from: new Date(tReset1).toISOString(),
+        started: new Date(tReset1).toISOString(),
+        points: [],
+      },
+    }],
+  });
+  await h.flush();
+  assert.equal(h.gap, true);
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, 'history_expired');
+  assert.equal(h.controller.state().coveredBaseline, 2);
+
+  const subHead = (epoch) => ({ id: h.sent.findLast((m) => m.type === 'live_subscribe' && m.stream === 'monitor.samples').id, epoch, revision: 1 });
+  const age = async (ms, epoch) => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 30_000) {
+      await h.advance(Math.min(30_000, ms - elapsed));
+      socket.heartbeat([subHead(epoch)]);
+      for (const req of h.requests) {
+        if (!req.resolved) req.resolve({ ok: false, status: 304, session: 'op-1' });
+      }
+      await h.flush();
+    }
+  };
+
+  // Advance ~594 s: the reset-1 gap is near aging but NOT yet gone; the warning
+  // must persist throughout.
+  await age(t0 + 600_000 - h.now, EPOCH_B);
+  assert.equal(h.gap, true);
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, 'history_expired');
+
+  // Reset #2 arrives (expiredSignal already true -> no edge, resetPending stays
+  // false) and the replacement Baseline 3 snapshot fetch fails transiently.
+  socket.reset(head, 'history_expired');
+  await h.flush();
+  await h.advance(1_000);
+  head = socket.ready(1, EPOCH_C);
+  await h.flush();
+  h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && r.url.searchParams.get('after') === c2)
+    .resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
+  await h.flush();
+  const base3Req = () => h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && !r.url.searchParams.has('after') && !r.url.searchParams.has('scope') && !r.resolved);
+  const b3first = base3Req();
+  assert.ok(b3first, 'baseline 3 fetch issued');
+  b3first.resolve({ ok: false, status: 503, data: { error: 'source_unavailable' } });
+  await h.flush();
+
+  // The reset-1 gap ages out while Baseline 3 is still failing to load. The
+  // superseded baseline must NOT be resolved early (skipAfter still set): no
+  // false "healthy".
+  await h.advance(12_000);
+  socket.heartbeat([subHead(EPOCH_C)]);
+  h.controller.tick();
+  await h.flush();
+  // The gap aged out and the controller tried to resolve baseline 2, but the
+  // store must hold it (skipAfter) because baseline 3 has not landed: not healthy.
+  assert.equal(h.gap, false, 'reset-1 gap aged out');
+  assert.notEqual(h.liveError(), '');
+  assert.notEqual(h.store.getSnapshot(h.samplesDesc).status, 'ready');
+
+  // Baseline 3 finally lands (store-backed, unverified) and its older read
+  // establishes coverage -> only now does the warning clear.
+  const tReset2 = h.now;
+  const c3 = makeCursor(EPOCH_C, 2, tReset2);
+  let b3 = base3Req();
+  for (let i = 0; i < 30 && !b3; i++) { await h.advance(10_000); socket.heartbeat([subHead(EPOCH_C)]); await h.flush(); b3 = base3Req(); }
+  assert.ok(b3, 'baseline 3 retry fetch issued');
+  h.resolveSnapshot(b3, {
+    epoch: EPOCH_C,
+    revision: 1,
+    cursor: c3,
+    items: [{
+      key: c3,
+      value: {
+        now: new Date(tReset2).toISOString(),
+        from: new Date(tReset2 - 60_000).toISOString(),
+        to: new Date(tReset2).toISOString(),
+        covered_from: new Date(tReset2 - 30_000).toISOString(),
+        started: new Date(tReset2 - 30_000).toISOString(),
+        incomplete: true,
+        unverified: true,
+        loss: 'before_series_start',
+        points: [makePoint('p-b3', tReset2 - 1_000)],
+      },
+    }],
+  });
+  await h.flush();
+  // Baseline 3 landed but its older read has NOT run yet: because baseline 2 was
+  // never resolved early, historyLost is still set, so the store must not be
+  // falsely healthy here (this is exactly what regresses without the fix).
+  assert.ok(
+    !(h.store.getSnapshot(h.samplesDesc).status === 'ready' && h.store.getSnapshot(h.samplesDesc).error === null),
+    'no false healthy before baseline 3 older read establishes coverage',
+  );
+  const older3 = h.requests.findLast((r) => r.url.searchParams.get('scope') === `older:${c3}`);
+  assert.ok(older3, 'baseline 3 older read issued');
+  h.resolveSnapshot(older3, {
+    epoch: EPOCH_C,
+    revision: 0,
+    cursor: c3,
+    items: [{
+      key: c3,
+      value: {
+        now: new Date(tReset2).toISOString(),
+        from: new Date(tReset2 - 600_000).toISOString(),
+        to: new Date(tReset2 - 60_000).toISOString(),
+        covered_from: new Date(tReset2 - 30_000).toISOString(),
+        started: new Date(tReset2 - 30_000).toISOString(),
+        incomplete: true,
+        unverified: true,
+        loss: 'before_series_start',
+        points: [],
+      },
+    }],
+  });
+  await h.flush();
+  h.controller.tick();
+  assert.equal(h.gap, false);
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, null);
+  assert.equal(h.liveError(), '');
+  h.controller.destroy();
+  h.store.stop();
+});

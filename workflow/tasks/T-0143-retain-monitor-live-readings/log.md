@@ -64,3 +64,21 @@ Verification (sockets not blocked here):
 5. `node --test web/src/lib/*.test.mjs` — exit 0; 64 tests passed, 0 failed (9 `monitorLive.test.mjs` cases).
 
 <!-- wf: commits=HEAD tests=vet:pass,server:pass,panel-race:pass,web-tests:pass,web-build:pass left=none -->
+
+## 2026-12-07 — Fix 7th defect: no false "healthy" when a reset supersedes a baseline mid-recovery
+
+Independent reviewer re-checking the `resetPending` fix found a related hole (the 6th fix 5c12094 kept).
+
+- **Premature history-resolve while a replacement baseline's own fetch is still pending** (`web/src/lib/liveStore.js`, `web/src/lib/monitorLive.js`): once a baseline had an outstanding loss/gap, a *second* 410 could leave the controller's `resetPending` false — either because its `!expiredNow` clear fired on a transient error of the replacement fetch, or because `expiredSignal` was already true (a lingering gap) so the 2nd reset produced no edge at all. When the prior gap then aged out during that window, `resolveHistory(oldBaseline)` cleared `historyLost` on the baseline being torn down, flashing a false "healthy" when the replacement snapshot finally landed (before its older read ran).
+- **Fix (one line of intent):** gate `liveStore.resolveHistory` on `!entry.skipAfter` — a post-410 re-fetch is outstanding until the replacement baseline snapshot lands, so the warning is held until coverage is actually re-established (robust to both missing-edge and transient-failure paths; Monitor-scoped via the existing `reconcilesHistory` guard). Also tightened the controller's `resetPending` clear to only fire on a genuine healthy recovery (`status === 'ready' && !data.historyLost`), not on a transient failure of the replacement fetch.
+- **New regression** (`web/src/lib/monitorLive.test.mjs`): "a second reset while a prior gap ages out holds the warning until the new baseline recovers" — Baseline 2 carries a confirmed reset gap (historyLost set), the gap is advanced to near aging, a 2nd 410 arrives (no `expiredNow` edge, `resetPending` stays false), the Baseline 3 snapshot fetch fails transiently (503), and the reset-1 gap ages out in that window; asserts the UI is not falsely healthy (and specifically not `{status:'ready', error:null}`) until Baseline 3 + its older read establish coverage. Verified it FAILS without the `skipAfter` gate and PASSES with it.
+- Rebuilt and committed `web/assets/dist/app.js`.
+
+Verification (sockets not blocked here):
+1. `go vet ./...` — exit 0, clean.
+2. `scripts/test.sh server` — exit 0.
+3. `go test -count=1 -race ./internal/panel -run 'TestMonitorSample|TestLive'` — exit 0 (7.522s) with `-race`.
+4. `npm --prefix web run build` — exit 0; regenerated `assets/dist/app.js` (703.2kb) / `app.css` (48.2kb).
+5. `node --test web/src/lib/*.test.mjs` — exit 0; 65 tests passed, 0 failed (10 `monitorLive.test.mjs` cases).
+
+<!-- wf: commits=HEAD tests=vet:pass,server:pass,panel-race:pass,web-tests:pass,web-build:pass left=none -->

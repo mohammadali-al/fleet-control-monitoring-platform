@@ -577,7 +577,12 @@ export function createMonitorLiveController({
         // A reset is in flight: hold the warning until its replacement baseline
         // arrives, even if the prior baseline was already fully backfilled.
         resetPending = true;
-      } else if (!expiredNow) {
+      } else if (!expiredNow && samplesState?.status === 'ready' && !samplesState?.data?.historyLost) {
+        // Clear only for a genuine false alarm: the stream is healthy again with
+        // no outstanding loss. A transient failure of the replacement baseline's
+        // own fetch (status 'stale', a non-expiry error) must NOT clear it, or a
+        // gap aging out in that window would resolve the prior baseline early.
+        // A real replacement clears resetPending on its isNewBaseline branch.
         resetPending = false;
       }
       expiredSignal = expiredNow;

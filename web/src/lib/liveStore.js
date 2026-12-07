@@ -692,6 +692,11 @@ export function createLiveStore({
       const entry = entries.get(desc?.key);
       if (!entry || !entry.adapter?.reconcilesHistory || !entry.historyLost) return;
       if (baseline !== undefined && entry.baseline !== baseline) return;
+      // A post-410 re-fetch is still outstanding (skipAfter set until the
+      // replacement baseline snapshot lands): resolving now would clear the
+      // warning on a baseline that is already being torn down, flashing a false
+      // "healthy" before the replacement establishes coverage. Hold it.
+      if (entry.skipAfter) return;
       entry.historyLost = false;
       if (entry.view.status === 'stale' && entry.view.error === 'history_expired') {
         const healthy = entry.mode === 'live' && socket?.hello?.live &&
