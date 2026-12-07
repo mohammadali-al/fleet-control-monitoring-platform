@@ -1,7 +1,7 @@
 ---
 id: T-0139
 title: projects-and-planning-live-state
-state: draft
+state: merged
 touches: [internal/project/store.go, internal/baseline/store.go, internal/maneuver/store.go, internal/fleet/project.go, internal/fleet/maneuver.go, internal/panel/project.go, internal/panel/maneuver.go, internal/panel/baseline.go, web/src/hooks/useProjects.js, web/src/hooks/useManeuver.js, web/src/hooks/useBaseline.js, web/assets/dist/app.js]
 tests: [server]
 after: [T-0138]
