@@ -666,7 +666,7 @@ func TestEvidenceLiveLargeArchivePagingAndEquivalentScopes(t *testing.T) {
 			Session: sess, Sessions: []string{sess}, Path: sess + "/" + file,
 		})
 	}
-	amBytes, _ := json.MarshalIndent(am, "", "  ")
+	amBytes, _ := json.MarshalIndent(&am, "", "  ")
 	if err := os.WriteFile(filepath.Join(e.dataDir, "archive", "w1", evidence.ArchiveManifestName), amBytes, 0o640); err != nil {
 		t.Fatal(err)
 	}
