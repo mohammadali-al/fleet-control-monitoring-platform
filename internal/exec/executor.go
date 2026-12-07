@@ -78,7 +78,13 @@ type Executor struct {
 
 	mu       sync.Mutex
 	sessions map[string]*active
+	shutdown bool // guarded by mu; prevents admission before wg.Wait
 	wg       sync.WaitGroup
+
+	// Test synchronization points, configured before concurrent use. Both run
+	// outside mu: after admission/before registration, and after the stop scan.
+	beforeRun         func()
+	afterShutdownScan func()
 }
 
 // active is a running session plus what is needed to control it.
@@ -133,10 +139,14 @@ func New(cfg Config) (*Executor, error) {
 // Shutdown terminates every session and waits for them to finish.
 func (e *Executor) Shutdown() {
 	e.mu.Lock()
+	e.shutdown = true
 	for _, a := range e.sessions {
 		a.requestStop(ReasonTerminated)
 	}
 	e.mu.Unlock()
+	if e.afterShutdownScan != nil {
+		e.afterShutdownScan()
+	}
 	e.wg.Wait()
 	e.stop()
 }
@@ -169,7 +179,13 @@ func (e *Executor) MintForAuthorized(command string) (string, bool) {
 // RunSync executes p synchronously until the session exits and its cgroup and
 // capture hooks complete.
 func (e *Executor) RunSync(p RunPayload) {
+	e.mu.Lock()
+	if e.shutdown {
+		e.mu.Unlock()
+		return
+	}
 	e.wg.Add(1)
+	e.mu.Unlock()
 	defer e.wg.Done()
 	e.run(p)
 }
@@ -187,7 +203,13 @@ func (e *Executor) Handle(_ context.Context, env channel.Envelope) {
 		if p.SessionID == "" {
 			p.SessionID = env.ID
 		}
+		e.mu.Lock()
+		if e.shutdown {
+			e.mu.Unlock()
+			return
+		}
 		e.wg.Add(1)
+		e.mu.Unlock()
 		go func() {
 			defer e.wg.Done()
 			e.run(p)
@@ -234,6 +256,9 @@ func (e *Executor) get(id string) *active {
 
 // run executes one run request to completion and reports the exit.
 func (e *Executor) run(p RunPayload) {
+	if e.beforeRun != nil {
+		e.beforeRun()
+	}
 	if p.Mode == "" {
 		p.Mode = ModeOneShot
 	}
@@ -259,7 +284,11 @@ func (e *Executor) run(p RunPayload) {
 		return // do not disturb the original session's stream
 	}
 	e.sessions[p.SessionID] = a
+	shutdown := e.shutdown
 	e.mu.Unlock()
+	if shutdown {
+		a.requestStop(ReasonTerminated)
+	}
 	defer func() {
 		e.mu.Lock()
 		delete(e.sessions, p.SessionID)

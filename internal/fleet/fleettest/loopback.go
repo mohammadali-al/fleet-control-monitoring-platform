@@ -80,8 +80,9 @@ type link struct {
 	ex *exec.Executor
 	h  channel.Handler
 
-	mu sync.Mutex // guards up, and serialises delivery to h like a single read loop
-	up bool
+	mu           sync.Mutex // guards flags, and serialises delivery to h like a single read loop
+	up           bool
+	shuttingDown bool
 }
 
 func (k *link) Online() bool {
@@ -92,15 +93,21 @@ func (k *link) Online() bool {
 
 // Send is server -> agent.
 func (k *link) Send(ctx context.Context, env channel.Envelope) error {
-	if !k.Online() {
+	k.mu.Lock()
+	if k.shuttingDown || !k.up {
+		k.mu.Unlock()
 		return channel.ErrNotConnected
 	}
+	k.mu.Unlock()
 	k.ex.Handle(ctx, env)
 	return nil
 }
 
 func (k *link) Run(ctx context.Context) error {
 	<-ctx.Done()
+	k.mu.Lock()
+	k.shuttingDown = true
+	k.mu.Unlock()
 	k.ex.Shutdown()
 	return nil
 }

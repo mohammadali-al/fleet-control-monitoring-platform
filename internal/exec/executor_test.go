@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -193,6 +194,167 @@ func (te *testEnv) runShell(command string, timeoutSec int) (string, ExitPayload
 	te.t.Helper()
 	id := te.submit(RunPayload{Command: command, User: "op", TimeoutSec: timeoutSec})
 	return id, te.rec.waitExit(te.t, id)
+}
+
+// ---- executor shutdown admission and late registration ----
+
+const shutdownTestTimeout = 3 * time.Second
+
+func waitShutdownTest(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(shutdownTestTimeout):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func shutdownTestExecutor(t *testing.T, sender Sender) *Executor {
+	t.Helper()
+	e, err := New(Config{
+		MachineID: testMachine, Sender: sender, Gate: newTestGate(t, []string{`DANGER`}),
+		TermGrace: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func shutdownTestRun(e *Executor, entry string, p RunPayload) {
+	if entry == "RunSync" {
+		e.RunSync(p)
+		return
+	}
+	env, err := channel.NewEnvelope(channel.TypeRun, p.SessionID, p)
+	if err != nil {
+		panic(err)
+	}
+	e.Handle(context.Background(), env)
+}
+
+func TestExecutorShutdownBeforeRegistration(t *testing.T) {
+	for _, entry := range []string{"Handle", "RunSync"} {
+		t.Run(entry, func(t *testing.T) {
+			admitted, resume := make(chan struct{}), make(chan struct{})
+			scanned, started := make(chan struct{}), make(chan struct{})
+			callDone, shutdownDone := make(chan struct{}), make(chan struct{})
+			exits := make(chan ExitPayload, 1)
+			e := shutdownTestExecutor(t, &link{fn: func(env channel.Envelope) {
+				if env.Type == channel.TypeExit {
+					var x ExitPayload
+					if err := decode(env, &x); err == nil {
+						exits <- x
+					}
+				}
+			}})
+			// These hooks are immutable once the run goroutine starts. The run
+			// hook is after Add and unlocking mu, so Shutdown can scan freely.
+			e.beforeRun = func() { close(admitted); <-resume }
+			e.afterShutdownScan = func() { close(scanned) }
+			e.cfg.OnSessionStart = func(*Session) { close(started) }
+			p := RunPayload{SessionID: NewSessionID(), Mode: ModePTY, Command: "/bin/sh"}
+			var resumeOnce, shutdownOnce sync.Once
+			release := func() { resumeOnce.Do(func() { close(resume) }) }
+			shutdown := func() {
+				shutdownOnce.Do(func() { go func() { e.Shutdown(); close(shutdownDone) }() })
+			}
+			t.Cleanup(func() {
+				release()
+				shutdown()
+				// In the pre-fix lifecycle the scan missed this session. Wait
+				// for registration/start (or an early exit), then stop it
+				// explicitly before joining either goroutine. Never wait on
+				// the broken Shutdown as the sole means of failure cleanup.
+				select {
+				case <-started:
+					if a := e.get(p.SessionID); a != nil {
+						a.requestStop(ReasonTerminated)
+					}
+				case <-exits:
+				case <-shutdownDone:
+				case <-time.After(shutdownTestTimeout):
+					t.Error("cleanup: session did not start or exit")
+				}
+				waitShutdownTest(t, callDone, "entry point cleanup")
+				waitShutdownTest(t, shutdownDone, "shutdown cleanup")
+			})
+			go func() { shutdownTestRun(e, entry, p); close(callDone) }()
+			waitShutdownTest(t, admitted, "admission before registration")
+			shutdown()
+			waitShutdownTest(t, scanned, "shutdown session scan")
+			select {
+			case <-shutdownDone:
+				t.Fatal("Shutdown returned while an admitted run was paused")
+			default:
+			}
+			release()
+			waitShutdownTest(t, started, "PTY shell start")
+			waitShutdownTest(t, shutdownDone, "Shutdown to stop a late-registered PTY shell")
+			waitShutdownTest(t, callDone, "entry point return")
+			select {
+			case x := <-exits:
+				if x.Reason != ReasonTerminated {
+					t.Fatalf("exit = %+v, want terminated", x)
+				}
+			default:
+				t.Fatal("Shutdown returned without a session exit")
+			}
+		})
+	}
+}
+
+func TestExecutorRejectsRunsAfterShutdownBegins(t *testing.T) {
+	for _, entry := range []string{"Handle", "RunSync"} {
+		t.Run(entry, func(t *testing.T) {
+			var runs, deliveries atomic.Int32
+			e := shutdownTestExecutor(t, &link{fn: func(channel.Envelope) { deliveries.Add(1) }})
+			scanned, resume := make(chan struct{}), make(chan struct{})
+			shutdownDone := make(chan struct{})
+			e.beforeRun = func() { runs.Add(1) }
+			e.afterShutdownScan = func() { close(scanned); <-resume }
+			var resumeOnce sync.Once
+			release := func() { resumeOnce.Do(func() { close(resume) }) }
+			var calls []<-chan struct{}
+			t.Cleanup(func() {
+				release()
+				for _, done := range calls {
+					waitShutdownTest(t, done, "rejected entry point cleanup")
+				}
+				waitShutdownTest(t, shutdownDone, "shutdown cleanup")
+				joined := make(chan struct{})
+				go func() { e.wg.Wait(); close(joined) }()
+				waitShutdownTest(t, joined, "rejected run cleanup")
+			})
+			tryRun := func() {
+				done := make(chan struct{})
+				calls = append(calls, done)
+				go func() {
+					shutdownTestRun(e, entry, RunPayload{SessionID: NewSessionID(), Command: "true"})
+					close(done)
+				}()
+				waitShutdownTest(t, done, "rejected entry point return")
+			}
+			go func() { e.Shutdown(); close(shutdownDone) }()
+			waitShutdownTest(t, scanned, "shutdown scan with zero admitted runs")
+			// Shutdown has begun but has not reached Wait. Any wrongly
+			// admitted Handle goroutine must be joined by that Wait.
+			tryRun()
+			release()
+			waitShutdownTest(t, shutdownDone, "shutdown completion")
+			// The guard must also remain in force after Shutdown returns.
+			tryRun()
+			joined := make(chan struct{})
+			go func() { e.wg.Wait(); close(joined) }()
+			waitShutdownTest(t, joined, "all attempted runs")
+			if n := runs.Load(); n != 0 {
+				t.Errorf("executed %d runs after shutdown began", n)
+			}
+			if n := deliveries.Load(); n != 0 {
+				t.Errorf("delivered %d envelopes for rejected runs", n)
+			}
+		})
+	}
 }
 
 // ---- Mode A ----
