@@ -1,86 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import { useLiveState } from '../lib/liveState';
-import { liveAdapters, readLiveSnapshot, requestLive } from '../lib/liveWire';
+import { LiveStateContext, useLiveState } from '../lib/liveState';
+import { describeLiveKey, liveAdapters } from '../lib/liveWire';
 import { mergeMonitorArrivals, mergeTailSnapshot, serverNowFrom } from '../lib/monitorChart';
+import {
+  RETENTION_MS,
+  createMonitorLiveController,
+  emptyOverlay,
+  legacyOverlay,
+  legacyPoints,
+  registerMonitorAdapters,
+} from '../lib/monitorLive';
 
-const RETENTION_MS = 600_000;
-const LEGACY_TAIL_SEC = 70;
-const emptyOverlay = { commands: [], intervals: [] };
-
-Object.assign(liveAdapters, {
-  'monitor.samples': {
-    present(rows) {
-      return Array.from(rows);
-    },
-  },
-  'monitor.config': {
-    present(rows, meta) {
-      return rows.get('config') ?? meta;
-    },
-    legacy: {
-      url: () => '/api/monitor/config',
-      snapshot(data) {
-        return data?.settings && { rows: new Map(), meta: { ...data, legacy: true } };
-      },
-      event: () => null,
-    },
-  },
-  'monitor.overlays': {
-    present(rows) {
-      const commands = [];
-      const bins = [];
-      for (const [key, value] of rows) {
-        if (key.startsWith('cmd:')) commands.push(value);
-        else if (key.startsWith('bin:')) bins.push(value);
-      }
-      bins.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
-      return {
-        commands: commands.map((cmd) => ({
-          ...commandView(cmd),
-          interval_packets: bins.map((bin) => bin.sessions?.[cmd.session] ?? null),
-        })).sort((a, b) => a.startMs - b.startMs),
-        intervals: bins.map(intervalView),
-      };
-    },
-  },
-  // One legacy composite fetch serves whichever topics the server omitted.
-  'monitor.legacy': {
-    present: (_, meta) => meta,
-    legacy: {
-      url: () => `/api/monitor/live?window=${LEGACY_TAIL_SEC}`,
-      snapshot(data) {
-        return data?.now && { rows: new Map(), meta: data };
-      },
-      event: () => null,
-    },
-  },
-});
-
-function commandView(c) {
-  return {
-    ...c, shot: c.shot || '', startMs: Date.parse(c.start), endMs: c.end ? Date.parse(c.end) : null,
-    interval_packets: c.interval_packets ?? null,
-  };
-}
-
-function intervalView(bin) {
-  return {
-    startMs: Date.parse(bin.start), endMs: Date.parse(bin.end),
-    packets: bin.packets ?? 0, packetsKnown: bin.packets_known !== false,
-  };
-}
-
-function legacyOverlay(data) {
-  return {
-    snapNowMs: Date.parse(data.now), windowSec: data.window_sec,
-    commands: (data.commands || []).map(commandView), intervals: (data.intervals || []).map(intervalView),
-  };
-}
-
-function legacyPoints(data) {
-  return (data.series || []).flatMap(({ points, ...series }) => points.map((point) => ({ ...series, ...point })));
-}
+registerMonitorAdapters(liveAdapters);
 
 function configSummary(config) {
   const targets = {};
@@ -96,8 +28,12 @@ function configSummary(config) {
       origin: j.origin, agents: j.agents || [], probe_types: Array.from(types),
     };
   });
-  return { jobs, job: jobs.find((j) => j.id === config?.active_job_id) ?? jobs[0] ?? null, targets,
-    agents: config?.agents || [] };
+  return {
+    jobs,
+    job: jobs.find((j) => j.id === config?.active_job_id) ?? jobs[0] ?? null,
+    targets,
+    agents: config?.agents || [],
+  };
 }
 
 function useLegacyMonitorSocket(enabled, addPoints) {
@@ -141,12 +77,10 @@ export function useMonitor({ live = true } = {}) {
   const [oldOverlay, setOldOverlay] = useState(emptyOverlay);
   const seriesMapRef = useRef({});
   const clock = useRef(null);
-  const pieces = useRef(new Set());
-  const backfill = useRef(null);
-  const filled = useRef(false);
-  const gapChecked = useRef(false);
   const legacyView = useRef(null);
 
+  const store = useContext(LiveStateContext);
+  const samplesDesc = useMemo(() => describeLiveKey('monitor.samples'), []);
   const samples = useLiveState('monitor.samples', undefined, { enabled: live });
   const overlays = useLiveState('monitor.overlays', undefined, { enabled: live });
   const configView = useLiveState('monitor.config');
@@ -172,24 +106,45 @@ export function useMonitor({ live = true } = {}) {
     seriesMapRef.current = mergeMonitorArrivals(seriesMapRef.current, points, cutoff, backfilling);
   }, [serverNow]);
 
+  const callbacksRef = useRef({});
+  callbacksRef.current = {
+    resolveHistory: (baseline) => store?.resolveHistory?.(samplesDesc, baseline),
+    serverNow,
+    anchorClock,
+    addPoints,
+    onLegacyOverlay: (full) => {
+      const tail = legacyView.current;
+      const fullOverlay = legacyOverlay(full);
+      setOldOverlay(tail && Date.parse(tail.now) > Date.parse(full.now)
+        ? mergeTailSnapshot(fullOverlay, legacyOverlay(tail), RETENTION_MS)
+        : fullOverlay);
+    },
+    onFirstPaint: () => setRenderTick((t) => t + 1),
+    onGapChange: (gap) => setHistoryGap(gap),
+  };
+
+  const controllerRef = useRef(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createMonitorLiveController({
+      resolveHistory: (baseline) => callbacksRef.current.resolveHistory(baseline),
+      serverNow: () => callbacksRef.current.serverNow(),
+      anchorClock: (stamp) => callbacksRef.current.anchorClock(stamp),
+      onPoints: (points, backfilling) => callbacksRef.current.addPoints(points, backfilling),
+      onLegacyOverlay: (full) => callbacksRef.current.onLegacyOverlay(full),
+      onFirstPaint: () => callbacksRef.current.onFirstPaint(),
+      onGapChange: (gap) => callbacksRef.current.onGapChange(gap),
+    });
+  }
+
+  useEffect(() => () => controllerRef.current?.destroy(), []);
+
   useEffect(() => {
-    if (!live || !samples.data) return;
-    const next = new Set();
-    const arrivals = [];
-    let incomplete = false;
-    for (const [key, piece] of samples.data) {
-      next.add(key);
-      if (pieces.current.has(key)) continue;
-      anchorClock(piece.now);
-      arrivals.push(...(piece.points || []));
-      incomplete ||= !!piece.incomplete;
-    }
-    const first = pieces.current.size === 0;
-    pieces.current = next;
-    addPoints(arrivals);
-    if (incomplete) setHistoryGap(true);
-    if (first) setRenderTick((t) => t + 1);
-  }, [live, samples.data, anchorClock, addPoints]);
+    controllerRef.current?.setLive(live);
+  }, [live]);
+
+  useEffect(() => {
+    controllerRef.current?.ingestSamples(samples, live);
+  }, [live, samples.data, samples.status, samples.error]);
 
   useEffect(() => {
     if (!legacy.data) return;
@@ -204,93 +159,22 @@ export function useMonitor({ live = true } = {}) {
       setOldOverlay((previous) => mergeTailSnapshot(previous, tail, RETENTION_MS));
     }
     if (!hadClock) setRenderTick((t) => t + 1);
-  }, [legacy.data, legacySamples, legacyOverlays, anchorClock, addPoints]);
+    controllerRef.current?.ingestLegacy({
+      live,
+      legacySamples,
+      legacyOverlays,
+      legacyData: legacy.data,
+    });
+  }, [live, legacy.data, legacySamples, legacyOverlays, anchorClock, addPoints]);
 
   useLegacyMonitorSocket(legacySamples && legacy.data !== undefined, addPoints);
-
-  useEffect(() => {
-    if (!live) return;
-    return () => {
-      backfill.current?.abort();
-      backfill.current = null;
-    };
-  }, [live]);
-
-  // The range's cursor is fixed at the first paint. Pushes may continue while
-  // its pages arrive. Shared live state owns reconnect and tail recovery.
-  useEffect(() => {
-    if (!live || backfill.current) return;
-    const last = samples.data?.[samples.data.length - 1];
-    const recovering = samples.error === 'history_expired' && last && !gapChecked.current &&
-      filled.current && last[0] !== filled.current;
-    if (filled.current && !recovering) return;
-    if (!last && !legacy.data) return;
-    if (last && samples.status !== 'ready' && !recovering) return;
-
-    const controller = new AbortController();
-    backfill.current = controller;
-    const startLegacy = legacy.data;
-    const useLegacy = !last || legacyOverlays && legacy.data;
-    const timeout = window.setTimeout(() => controller.abort('timeout'), 20_000);
-    async function readBand() {
-      if (last) {
-        const [cursor] = last;
-        const reply = await readLiveSnapshot(requestLive, {
-          stream: 'monitor.samples', kind: 'append', scope: `older:${cursor}`,
-        }, { after: '', controller });
-        if (controller.signal.aborted) return;
-        if (!reply?.items || reply.cursor !== cursor) {
-          setHistoryGap(true);
-        } else {
-          const older = [];
-          for (const piece of reply.items.values()) {
-            older.push(...(piece.points || []));
-            if (piece.incomplete) setHistoryGap(true);
-          }
-          addPoints(older, true);
-        }
-      }
-      if (useLegacy) {
-        const reply = await api('GET', '/api/monitor/live?window=600', undefined, {
-          signal: controller.signal, maxBytes: 16 * 1024 * 1024,
-        });
-        if (controller.signal.aborted) return;
-        if (reply.ok) {
-          const full = reply.data;
-          if (legacySamples) {
-            const boundary = Date.parse(startLegacy.now) - LEGACY_TAIL_SEC * 1000;
-            addPoints(legacyPoints(full).filter((p) => Date.parse(p.t) < boundary), true);
-          }
-          if (legacyOverlays) {
-            const tail = legacyView.current;
-            const fullOverlay = legacyOverlay(full);
-            setOldOverlay(tail && Date.parse(tail.now) > Date.parse(full.now)
-              ? mergeTailSnapshot(fullOverlay, legacyOverlay(tail), RETENTION_MS)
-              : fullOverlay);
-          }
-        } else if (legacySamples) {
-          setHistoryGap(true);
-        }
-      }
-    }
-    readBand().catch(() => {
-      if (!controller.signal.aborted) setHistoryGap(true);
-    }).finally(() => {
-      window.clearTimeout(timeout);
-      if (backfill.current !== controller) return;
-      backfill.current = null;
-      if (controller.signal.aborted && controller.signal.reason !== 'timeout') return;
-      if (controller.signal.aborted) setHistoryGap(true);
-      filled.current = last?.[0] ?? 'legacy';
-      if (recovering) gapChecked.current = true;
-    });
-  }, [live, samples.data, samples.status, samples.error, legacy.data, legacySamples, legacyOverlays, addPoints]);
 
   useEffect(() => {
     if (!live) return;
     const timer = window.setInterval(() => {
       if (!document.hidden) {
         addPoints([]);
+        controllerRef.current?.tick();
         if (!paused) setRenderTick((t) => t + 1);
       }
     }, 1000);

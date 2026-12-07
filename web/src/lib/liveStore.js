@@ -50,7 +50,12 @@ export function createLiveStore({
 
   function present(entry, status, error = null) {
     const data = entry.adapter?.present
-      ? entry.adapter.present(entry.rows, entry.meta)
+      ? entry.adapter.present(entry.rows, entry.meta, {
+        baseline: entry.baseline,
+        baselineCursor: entry.baselineCursor,
+        cursor: entry.cursor,
+        historyLost: entry.historyLost,
+      })
       : { ...entry.meta, items: Array.from(entry.rows, ([key, value]) => ({ key, value })), cursor: entry.cursor };
     publish(entry, entry.historyLost && status === 'ready' ? 'stale' : status,
       error ?? (entry.historyLost ? 'history_expired' : null), data);
@@ -143,6 +148,8 @@ export function createLiveStore({
     entry.rowBytes = 0;
     entry.meta = undefined;
     entry.cursor = '';
+    entry.baseline = (entry.baseline ?? 0) + 1;
+    entry.baselineCursor = '';
     entry.epoch = null;
     entry.revision = null;
     entry.etag = null;
@@ -250,6 +257,10 @@ export function createLiveStore({
     if (entry.kind === 'append' && task.after) {
       changeRows(entry, reply.items, true);
     } else {
+      if (entry.kind === 'append') {
+        entry.baseline = (entry.baseline ?? 0) + 1;
+        entry.baselineCursor = reply.cursor ?? '';
+      }
       replaceRows(entry, reply.items, entry.kind === 'append');
     }
     entry.meta = reply.meta;
@@ -646,7 +657,8 @@ export function createLiveStore({
       if (!entry) {
         entry = {
           ...desc, listeners: new Set(), view: initialLiveState, rows: new Map(), rowBytes: 0, cursor: '',
-          epoch: null, revision: null, etag: null, mode: 'pending', generation: 0, replay: true,
+          baseline: 0, baselineCursor: '', epoch: null, revision: null, etag: null,
+          mode: 'pending', generation: 0, replay: true,
         };
         entries.set(desc.key, entry);
       }
@@ -676,6 +688,19 @@ export function createLiveStore({
 
   return {
     subscribe, refresh, connect, disconnect, onMessage,
+    resolveHistory(desc, baseline) {
+      const entry = entries.get(desc?.key);
+      if (!entry || !entry.adapter?.reconcilesHistory || !entry.historyLost) return;
+      if (baseline !== undefined && entry.baseline !== baseline) return;
+      entry.historyLost = false;
+      if (entry.view.status === 'stale' && entry.view.error === 'history_expired') {
+        const healthy = entry.mode === 'live' && socket?.hello?.live &&
+          entry.sub?.bootstrapped && entry.sub.replayTarget === null && entry.failures === 0;
+        present(entry, healthy ? 'ready' : 'stale');
+      } else {
+        present(entry, entry.view.status, entry.view.error);
+      }
+    },
     getSnapshot(desc) {
       if (!desc) return unsupportedLiveState;
       const entry = entries.get(desc.key);

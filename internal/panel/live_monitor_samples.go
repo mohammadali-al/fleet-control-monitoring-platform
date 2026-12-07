@@ -50,18 +50,86 @@ func parseMonitorCursor(key string) (monitorCursor, bool) {
 }
 
 type monitorSamplePiece struct {
-	Now        time.Time         `json:"now"`
-	Points     []fleet.LivePoint `json:"points"`
-	Incomplete bool              `json:"incomplete,omitempty"`
+	Now         time.Time         `json:"now"`
+	ServerNow   *time.Time        `json:"server_now,omitempty"`
+	From        *time.Time        `json:"from,omitempty"`
+	To          *time.Time        `json:"to,omitempty"`
+	CoveredFrom *time.Time        `json:"covered_from,omitempty"`
+	Points      []fleet.LivePoint `json:"points"`
+	Incomplete  bool              `json:"incomplete,omitempty"`
+	Loss        string            `json:"loss,omitempty"`
+}
+
+type monitorSampleCoverage struct {
+	serverNow   time.Time
+	from        time.Time
+	to          time.Time
+	coveredFrom *time.Time
+	incomplete  bool
+	loss        string
 }
 
 // Each piece fits an item. T-0133 publishes the whole cut in one patch or
 // issues snapshot_required when that patch exceeds its frame budget. The
 // same cursor is the final item of the paged recovery response.
-func monitorSampleItems(c monitorCursor, cut fleet.SeriesCut) ([]liveItem, error) {
+func monitorSampleItems(c monitorCursor, cov monitorSampleCoverage, cut fleet.SeriesCut) ([]liveItem, error) {
 	items := make([]liveItem, 0)
-	piece := monitorSamplePiece{Now: c.at, Points: []fleet.LivePoint{}, Incomplete: cut.Incomplete}
-	size := 256
+	piece := monitorSamplePiece{
+		Now:        c.at,
+		Points:     []fleet.LivePoint{},
+		Incomplete: cov.incomplete || cut.Incomplete,
+		Loss:       cov.loss,
+	}
+	if !cov.serverNow.IsZero() {
+		t := cov.serverNow
+		piece.ServerNow = &t
+	}
+	if !cov.from.IsZero() {
+		t := cov.from
+		piece.From = &t
+	}
+	if !cov.to.IsZero() {
+		t := cov.to
+		piece.To = &t
+	}
+	if !piece.Incomplete && cov.coveredFrom != nil {
+		t := *cov.coveredFrom
+		piece.CoveredFrom = &t
+	} else if cov.incomplete && !cut.Incomplete && cov.coveredFrom != nil {
+		t := *cov.coveredFrom
+		piece.CoveredFrom = &t
+	}
+	if cut.Incomplete && piece.Loss == "" {
+		piece.Loss = "capacity"
+	}
+
+	type encodedArrival struct {
+		point  fleet.LivePoint
+		cursor uint64
+		raw    []byte
+	}
+	encoded := make([]encodedArrival, 0, len(cut.Arrivals))
+	for _, row := range cut.Arrivals {
+		b, err := json.Marshal(row.LivePoint)
+		if err != nil {
+			return nil, err
+		}
+		if len(b)+512 > monitorChunkBytes {
+			piece.Incomplete = true
+			piece.CoveredFrom = nil
+			if piece.Loss == "" {
+				piece.Loss = "oversized_point"
+			}
+			continue
+		}
+		encoded = append(encoded, encodedArrival{point: row.LivePoint, cursor: row.Cursor, raw: b})
+	}
+	baseRaw, err := json.Marshal(piece)
+	if err != nil {
+		return nil, err
+	}
+	baseSize := len(baseRaw) + 2
+	size := baseSize
 	var last uint64
 	flush := func(seq uint64) error {
 		raw, err := json.Marshal(piece)
@@ -70,26 +138,18 @@ func monitorSampleItems(c monitorCursor, cut fleet.SeriesCut) ([]liveItem, error
 		}
 		items = append(items, liveItem{Key: (monitorCursor{c.epoch, seq, c.at}).String(), Value: raw})
 		piece.Points = nil
-		size = 256
+		size = baseSize
 		return nil
 	}
-	for _, row := range cut.Arrivals {
-		b, err := json.Marshal(row.LivePoint)
-		if err != nil {
-			return nil, err
-		}
-		if len(b)+256 > monitorChunkBytes {
-			piece.Incomplete = true
-			continue
-		}
-		if len(piece.Points) != 0 && size+len(b)+1 > monitorChunkBytes {
+	for _, row := range encoded {
+		if len(piece.Points) != 0 && size+len(row.raw)+1 > monitorChunkBytes {
 			if err := flush(last); err != nil {
 				return nil, err
 			}
 		}
-		piece.Points = append(piece.Points, row.LivePoint)
-		last = row.Cursor
-		size += len(b) + 1
+		piece.Points = append(piece.Points, row.point)
+		last = row.cursor
+		size += len(row.raw) + 1
 	}
 	if err := flush(c.seq); err != nil {
 		return nil, err
@@ -129,13 +189,20 @@ func monitorSampleStream(s *server) liveStream {
 						return nil, false, nil
 					}
 					published = now
-					items, err := monitorSampleItems(monitorCursor{cut.Epoch, cut.Cursor, cut.Now}, cut)
+					from := cursor.at
+					if from.After(cut.Now) {
+						from = cut.Now
+					}
+					cov := monitorSampleCoverage{serverNow: cut.Now, from: from, to: cut.Now, coveredFrom: &from}
+					items, err := monitorSampleItems(monitorCursor{cut.Epoch, cut.Cursor, cut.Now}, cov, cut)
 					return items, false, err
 				}
 			}
-			cut := o.Series.ReadLive("", nil, nil, now.Add(-defaultWindowSec*time.Second), time.Time{})
+			from := now.Add(-defaultWindowSec * time.Second)
+			cut := o.Series.ReadLive("", nil, nil, from, time.Time{})
 			published = now
-			items, err := monitorSampleItems(monitorCursor{cut.Epoch, cut.Cursor, cut.Now}, cut)
+			cov := monitorSampleBandCoverage(o, from, cut.Now, cut)
+			items, err := monitorSampleItems(monitorCursor{cut.Epoch, cut.Cursor, cut.Now}, cov, cut)
 			return items, haveCursor, err
 		},
 		appendRange: func(_, after, through string) ([]liveItem, error) {
@@ -149,7 +216,12 @@ func monitorSampleStream(s *server) liveStream {
 			if cut.Incomplete {
 				return nil, errLiveHistory
 			}
-			return monitorSampleItems(to, cut)
+			covFrom := from.at
+			if covFrom.After(to.at) {
+				covFrom = to.at
+			}
+			cov := monitorSampleCoverage{serverNow: cut.Now, from: covFrom, to: to.at, coveredFrom: &covFrom}
+			return monitorSampleItems(to, cov, cut)
 		},
 	}
 }
@@ -271,18 +343,68 @@ func (s *server) monitorSampleBand(c monitorCursor, older bool) ([]liveItem, err
 	if o == nil || o.Series == nil {
 		return nil, fleet.ErrUnavailable
 	}
-	from, to := c.at.Add(-defaultWindowSec*time.Second), time.Time{}
+	from, toArg := c.at.Add(-defaultWindowSec*time.Second), time.Time{}
+	reqTo := c.at
 	if older {
-		to, from = from, c.at.Add(-maxWindowSec*time.Second)
+		toArg = from
+		reqTo = from
+		from = c.at.Add(-maxWindowSec * time.Second)
 	}
-	cut := o.Series.ReadLive(c.epoch, nil, &c.seq, from, to)
+	cut := o.Series.ReadLive(c.epoch, nil, &c.seq, from, toArg)
 	if cut.Epoch != c.epoch || c.at.After(cut.Now) || cut.Now.Sub(c.at) >= fleet.DefaultSeriesRetention {
 		return nil, errLiveHistory
 	}
+	retentionFrom := cut.Now.Add(-fleet.DefaultSeriesRetention)
+	if older && !reqTo.After(retentionFrom) {
+		return nil, errLiveHistory
+	}
+	if c.seq > 0 && cut.Incomplete && len(cut.Arrivals) == 0 {
+		head := o.Series.ReadLive(c.epoch, nil, nil, cut.Now.Add(24*time.Hour), time.Time{})
+		if head.Epoch != c.epoch || c.seq > head.Cursor {
+			return nil, errLiveHistory
+		}
+	}
+	cov := monitorSampleBandCoverage(o, from, reqTo, cut)
+	return monitorSampleItems(c, cov, cut)
+}
+
+func monitorSampleBandCoverage(o *fleet.Observe, from, to time.Time, cut fleet.SeriesCut) monitorSampleCoverage {
+	retentionFrom := cut.Now.Add(-fleet.DefaultSeriesRetention)
+	hasCapacityDrop := cut.Incomplete
 	// Historical metrics do not carry the ingest cursor (or exact point
 	// identity), so they cannot fill a cut from before this Series started.
-	if o.Store != nil && from.Before(cut.Started) {
-		cut.Incomplete = true
+	hasStoreGap := o.Store != nil && from.Before(cut.Started)
+	hasRetentionGap := from.Before(retentionFrom) && (o.Store != nil || cut.Started.Before(retentionFrom))
+	cov := monitorSampleCoverage{
+		serverNow: cut.Now,
+		from:      from,
+		to:        to,
 	}
-	return monitorSampleItems(c, cut)
+	switch {
+	case hasCapacityDrop:
+		cov.incomplete = true
+		cov.loss = "capacity"
+	case hasStoreGap || hasRetentionGap:
+		cov.incomplete = true
+		cf := from
+		if hasRetentionGap && cf.Before(retentionFrom) {
+			cf = retentionFrom
+		}
+		if hasStoreGap && cf.Before(cut.Started) {
+			cf = cut.Started
+		}
+		if cf.After(to) {
+			cf = to
+		}
+		cov.coveredFrom = &cf
+		if hasStoreGap && (!hasRetentionGap || cut.Started.After(retentionFrom)) {
+			cov.loss = "before_series_start"
+		} else {
+			cov.loss = "retention"
+		}
+	default:
+		cf := from
+		cov.coveredFrom = &cf
+	}
+	return cov
 }

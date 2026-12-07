@@ -1,0 +1,829 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createLiveStore } from './liveStore.js';
+import { describeLiveKey, readLiveSnapshot } from './liveWire.js';
+import { mergeMonitorArrivals, retainedExtent, liveViewport, freezeLiveView, panLiveViewport } from './monitorChart.js';
+import {
+  RETENTION_MS,
+  addUnresolvedGap,
+  coverInterval,
+  createMonitorLiveController,
+  parseMonitorCursorAt,
+  pruneExpiredGaps,
+  registerMonitorAdapters,
+} from './monitorLive.js';
+
+const EPOCH_A = 'a'.repeat(32);
+const EPOCH_B = 'b'.repeat(32);
+const EPOCH_C = 'c'.repeat(32);
+
+function makeCursor(epoch, seq, atMs) {
+  return `${epoch}-${seq}-${BigInt(Math.trunc(atMs)) * 1_000_000n}`;
+}
+
+function makePoint(id, atMs, ms = 12, historyKey = '198.51.100.1|') {
+  return {
+    agent: 'mon1',
+    target: 't1',
+    history_key: historyKey,
+    type: 'icmp',
+    id,
+    t: new Date(atMs).toISOString(),
+    ms,
+    ok: true,
+  };
+}
+
+function createHarness() {
+  let nowMs = 1_700_000_000_000;
+  let id = 0;
+  const timers = new Map();
+  const requests = [];
+  const sent = [];
+  const adapters = {};
+  registerMonitorAdapters(adapters);
+  const samplesDesc = describeLiveKey('monitor.samples', undefined, adapters);
+  const resultsDesc = describeLiveKey('results', { scope: 'report' }, adapters);
+
+  function enqueueRequest(url, options) {
+    return new Promise((resolve) => {
+      const entry = {
+        url: new URL(url, 'http://fixture'),
+        options,
+        resolved: false,
+        resolve(val) {
+          if (entry.resolved) return;
+          entry.resolved = true;
+          resolve(val);
+        },
+      };
+      requests.push(entry);
+      options?.signal?.addEventListener('abort', () => {
+        entry.resolve({ ok: false, status: 0, data: { error: 'aborted' } });
+      }, { once: true });
+    });
+  }
+
+  const store = createLiveStore({
+    request: enqueueRequest,
+    now: () => nowMs,
+    random: () => 0.5,
+    setTimer(fn, delay) {
+      const key = ++id;
+      timers.set(key, { fn, due: nowMs + delay });
+      return key;
+    },
+    clearTimer: (key) => timers.delete(key),
+    isVisible: () => true,
+  });
+  store.start();
+
+  let seriesMap = {};
+  let gap = false;
+  let firstPaints = 0;
+  let legacyOverlays = [];
+
+  const controller = createMonitorLiveController({
+    readOlder(cursor, signal) {
+      return readLiveSnapshot(
+        enqueueRequest,
+        { stream: 'monitor.samples', kind: 'append', scope: `older:${cursor}` },
+        { after: '', controller: { signal } }
+      );
+    },
+    readLegacyFull(signal) {
+      return enqueueRequest('/api/monitor/live?window=600', { signal });
+    },
+    resolveHistory: (baseline) => store.resolveHistory(samplesDesc, baseline),
+    serverNow: () => nowMs,
+    anchorClock: () => {},
+    onPoints(points, backfilling) {
+      seriesMap = mergeMonitorArrivals(seriesMap, points, nowMs - RETENTION_MS, backfilling);
+    },
+    onLegacyOverlay(full) {
+      legacyOverlays.push(full);
+    },
+    onFirstPaint: () => { firstPaints++; },
+    onGapChange: (next) => { gap = next; },
+    setTimer(fn, delay) {
+      const key = ++id;
+      timers.set(key, { fn, due: nowMs + delay });
+      return key;
+    },
+    clearTimer: (key) => timers.delete(key),
+  });
+
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  async function advance(ms) {
+    const end = nowMs + ms;
+    for (let count = 0; ; count++) {
+      const [key, timer] = [...timers.entries()].sort((a, b) => a[1].due - b[1].due)[0] ?? [];
+      if (!timer || timer.due > end) break;
+      assert.ok(count < 500, 'timer loop guard');
+      nowMs = timer.due;
+      timers.delete(key);
+      timer.fn();
+      await flush();
+    }
+    nowMs = end;
+  }
+
+  function connectSocket(streams = { 'monitor.samples': 'append', results: 'append' }) {
+    const connID = ++id;
+    store.connect(connID, (msg) => { sent.push(msg); return true; }, () => {});
+    store.onMessage(connID, streams === null
+      ? { type: 'hello' }
+      : { type: 'hello', live: { version: 1, streams, session: 'op-1', heartbeat_ms: 30_000 } });
+    return {
+      ready(revision, epoch = EPOCH_A, extras = {}, stream) {
+        const sub = stream
+          ? sent.findLast((m) => m.type === 'live_subscribe' && m.stream === stream)
+          : sent.findLast((m) => m.type === 'live_subscribe');
+        const head = { id: sub.id, epoch, revision };
+        store.onMessage(connID, { type: 'live_ready', ...head, ...extras });
+        return head;
+      },
+      heartbeat(heads) {
+        store.onMessage(connID, { type: 'live_heartbeat', heads });
+      },
+      patch(head, base, items, cursor) {
+        store.onMessage(connID, {
+          type: 'live_patch', ...head, base_revision: base, revision: base + 1,
+          append: items, cursor,
+        });
+      },
+      reset(head, reason) {
+        store.onMessage(connID, { type: 'live_reset', id: head.id, reason });
+      },
+    };
+  }
+
+  function resolveSnapshot(req, { epoch = EPOCH_A, revision = 1, items, cursor, after = '', page, next, etag }) {
+    req.resolve({
+      ok: true,
+      status: 200,
+      session: 'op-1',
+      etag: etag ?? `"${epoch}-${revision}"`,
+      data: {
+        epoch, revision, items, cursor, after,
+        ...(page ? { page } : {}),
+        ...(next !== undefined ? { next } : {}),
+      },
+    });
+  }
+
+  function sync() {
+    controller.ingestSamples(store.getSnapshot(samplesDesc), true);
+  }
+
+  function liveError() {
+    const sampleState = store.getSnapshot(samplesDesc);
+    if (gap || sampleState.error === 'history_expired') {
+      return 'Some older readings are unavailable. The chart retains the readings it recovered.';
+    }
+    if (sampleState.status === 'stale') {
+      return 'Live data is reconnecting. Showing the last received data.';
+    }
+    return '';
+  }
+
+  return {
+    store, controller, samplesDesc, resultsDesc, requests, sent, flush, advance,
+    connectSocket, resolveSnapshot, sync, liveError,
+    get now() { return nowMs; },
+    set now(v) { nowMs = v; },
+    get seriesMap() { return seriesMap; },
+    get points() { return seriesMap['mon1\u0000t1']?.points ?? []; },
+    get gap() { return gap; },
+    get firstPaints() { return firstPaints; },
+    get legacyOverlays() { return legacyOverlays; },
+  };
+}
+
+test('interval gap helpers cover, merge, and prune accurately', () => {
+  let gaps = addUnresolvedGap([], 100, 200);
+  gaps = addUnresolvedGap(gaps, 150, 300);
+  assert.deepEqual(gaps, [{ from: 100, to: 300 }]);
+  gaps = coverInterval(gaps, 120, 220);
+  assert.deepEqual(gaps, [{ from: 100, to: 120 }, { from: 220, to: 300 }]);
+  gaps = pruneExpiredGaps(gaps, 150);
+  assert.deepEqual(gaps, [{ from: 220, to: 300 }]);
+  assert.equal(parseMonitorCursorAt(makeCursor(EPOCH_A, 5, 1_700_000_000_123)), 1_700_000_000_123);
+});
+
+test('healthy 600 s fixture paints 60 s, backfills 540 s, supports 60 s/10 min windows, and avoids repeat reads', async () => {
+  const h = createHarness();
+  const socket = h.connectSocket();
+  h.store.subscribe(h.samplesDesc, h.sync);
+  const head = socket.ready(1);
+  await h.flush();
+
+  const t0 = h.now;
+  const bootCursor = makeCursor(EPOCH_A, 10, t0);
+  const bootPoints = [makePoint('p-59', t0 - 59_000), makePoint('p-1', t0 - 1_000)];
+  assert.equal(h.requests[0].url.pathname, '/api/live/monitor.samples');
+  h.resolveSnapshot(h.requests[0], {
+    revision: 1,
+    cursor: bootCursor,
+    items: [{
+      key: bootCursor,
+      value: {
+        now: new Date(t0).toISOString(),
+        server_now: new Date(t0).toISOString(),
+        from: new Date(t0 - 60_000).toISOString(),
+        to: new Date(t0).toISOString(),
+        covered_from: new Date(t0 - 60_000).toISOString(),
+        points: bootPoints,
+      },
+    }],
+  });
+  await h.flush();
+
+  assert.equal(h.firstPaints, 1);
+  assert.equal(h.points.length, 2);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].url.searchParams.get('scope'), `older:${bootCursor}`);
+
+  // Push advances cursor while older backfill is in flight; same display ms distinct IDs preserved.
+  await h.advance(1_000);
+  const t1 = h.now;
+  const pushCursor = makeCursor(EPOCH_A, 12, t1);
+  socket.patch(head, 1, [{
+    key: pushCursor,
+    value: {
+      now: new Date(t1).toISOString(),
+      points: [makePoint('p-live-a', t1, 10), makePoint('p-live-b', t1, 15)],
+    },
+  }], pushCursor);
+  await h.flush();
+  assert.equal(h.points.length, 4);
+
+  // Older backfill resolves with 540 s points + duplicate overlap at seam -> deduped by ID.
+  h.resolveSnapshot(h.requests[1], {
+    revision: 0,
+    cursor: bootCursor,
+    items: [{
+      key: bootCursor,
+      value: {
+        now: new Date(t0).toISOString(),
+        server_now: new Date(t1).toISOString(),
+        from: new Date(t0 - 600_000).toISOString(),
+        to: new Date(t0 - 60_000).toISOString(),
+        covered_from: new Date(t0 - 600_000).toISOString(),
+        points: [
+          makePoint('p-500', t0 - 500_000, 11, 'older-stale-key'),
+          makePoint('p-100', t0 - 100_000, 12),
+          makePoint('p-59', t0 - 59_000, 999), // duplicate ID must keep existing
+        ],
+      },
+    }],
+  });
+  await h.flush();
+
+  assert.equal(h.points.length, 6);
+  assert.equal(h.seriesMap['mon1\u0000t1'].history_key, '198.51.100.1|');
+  assert.equal(h.points.find((p) => p.id === 'p-59').ms, 12);
+  assert.equal(h.liveError(), '');
+
+  // Check 60 s and 10 min viewport/extent counts agree; pause/pan continue working.
+  const extent = retainedExtent(h.seriesMap, '198.51.100.1|', t1 - 600_000);
+  assert.equal(extent.earliest, t0 - 500_000);
+  const v60 = liveViewport({ now: t1, earliest: extent.earliest, windowSec: 60, following: true, viewMax: null });
+  const v600 = liveViewport({ now: t1, earliest: extent.earliest, windowSec: 600, following: true, viewMax: null });
+  assert.equal(h.points.filter((p) => p.t >= v60.xMin && p.t <= v60.xMax).length, 4);
+  assert.equal(h.points.filter((p) => p.t >= v600.xMin && p.t <= v600.xMax).length, 6);
+  const frozen = freezeLiveView(h.seriesMap, { commands: [], intervals: [] }, t1);
+  assert.equal(frozen.series['mon1\u0000t1'].points.length, 6);
+  assert.equal(panLiveViewport({ now: t1, earliest: extent.earliest, windowSec: 60, following: true, viewMax: null }, -30_000, 600).following, false);
+
+  // Steady-state safety refresh makes no repeated older: requests.
+  await h.advance(35_000);
+  assert.equal(h.requests.filter((r) => r.url.searchParams.get('scope')?.startsWith('older:')).length, 1);
+  h.controller.destroy();
+  h.store.stop();
+});
+
+test('cold start empty band raises no warning and progressive arrivals fill window', async () => {
+  const h = createHarness();
+  const socket = h.connectSocket();
+  h.store.subscribe(h.samplesDesc, h.sync);
+  const head = socket.ready(1);
+  await h.flush();
+
+  const t0 = h.now;
+  const c0 = makeCursor(EPOCH_A, 0, t0);
+  h.resolveSnapshot(h.requests[0], {
+    cursor: c0,
+    items: [{
+      key: c0,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 60_000).toISOString(),
+        to: new Date(t0).toISOString(),
+        covered_from: new Date(t0 - 60_000).toISOString(),
+        points: [],
+      },
+    }],
+  });
+  await h.flush();
+  h.resolveSnapshot(h.requests[1], {
+    revision: 0,
+    cursor: c0,
+    items: [{
+      key: c0,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 600_000).toISOString(),
+        to: new Date(t0 - 60_000).toISOString(),
+        covered_from: new Date(t0 - 600_000).toISOString(),
+        points: [],
+      },
+    }],
+  });
+  await h.flush();
+
+  assert.equal(h.points.length, 0);
+  assert.equal(h.gap, false);
+  assert.equal(h.liveError(), '');
+
+  const t1 = t0 + 2_000;
+  await h.advance(2_000);
+  const c1 = makeCursor(EPOCH_A, 1, t1);
+  socket.patch(head, 1, [{
+    key: c1,
+    value: { now: new Date(t1).toISOString(), points: [makePoint('p-1', t1)] },
+  }], c1);
+  await h.flush();
+  assert.equal(h.points.length, 1);
+  assert.equal(h.liveError(), '');
+  h.controller.destroy();
+  h.store.stop();
+});
+
+test('transient failure, timeout, and failed multi-page cut retry and recover while pushes advance', async () => {
+  const h = createHarness();
+  const socket = h.connectSocket();
+  h.store.subscribe(h.samplesDesc, h.sync);
+  const head = socket.ready(1);
+  await h.flush();
+
+  const t0 = h.now;
+  const c0 = makeCursor(EPOCH_A, 1, t0);
+  h.resolveSnapshot(h.requests[0], {
+    cursor: c0,
+    items: [{
+      key: c0,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 60_000).toISOString(),
+        to: new Date(t0).toISOString(),
+        covered_from: new Date(t0 - 60_000).toISOString(),
+        points: [makePoint('p-0', t0 - 10_000)],
+      },
+    }],
+  });
+  await h.flush();
+
+  // Attempt 1 (requests[1]) fails transiently with 503.
+  h.requests[1].resolve({ ok: false, status: 503, data: { error: 'source_unavailable' } });
+  await h.flush();
+  assert.equal(h.liveError(), ''); // still within retry budget, no premature warning flicker
+
+  // Push advances cursor while retry backoff runs.
+  await h.advance(500);
+  const c1 = makeCursor(EPOCH_A, 2, h.now);
+  socket.patch(head, 1, [{
+    key: c1,
+    value: { now: new Date(h.now).toISOString(), points: [makePoint('p-push', h.now)] },
+  }], c1);
+  await h.advance(500);
+
+  // Attempt 2 (requests[2]) times out at 20 s.
+  assert.equal(h.requests.length, 3);
+  await h.advance(20_000);
+  assert.equal(h.requests[2].options.signal.aborted, true);
+
+  // Advance 2 s backoff -> Attempt 3 (requests[3]) starts multi-page response; page 2 fails 409!
+  await h.advance(2_000);
+  const olderReqs = () => h.requests.filter((r) => r.url.searchParams.get('scope') === `older:${c0}`);
+  assert.equal(olderReqs().length, 3);
+  h.resolveSnapshot(olderReqs()[2], {
+    revision: 0,
+    cursor: c0,
+    page: 'pg1',
+    next: 1,
+    items: [{
+      key: makeCursor(EPOCH_A, 0, t0),
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 600_000).toISOString(),
+        to: new Date(t0 - 60_000).toISOString(),
+        covered_from: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-old-1', t0 - 400_000)],
+      },
+    }],
+  });
+  await h.flush();
+  assert.equal(olderReqs().length, 4);
+  assert.equal(olderReqs()[3].url.searchParams.get('page'), 'pg1');
+  olderReqs()[3].resolve({ ok: false, status: 409, data: { error: 'snapshot_expired' } });
+  await h.flush();
+
+  // Advance 4 s backoff -> Attempt 4 succeeds across 2 pages!
+  await h.advance(4_000);
+  assert.equal(olderReqs().length, 5);
+  h.resolveSnapshot(olderReqs()[4], {
+    revision: 0,
+    cursor: c0,
+    page: 'pg2',
+    next: 1,
+    items: [{
+      key: makeCursor(EPOCH_A, 0, t0),
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 600_000).toISOString(),
+        to: new Date(t0 - 60_000).toISOString(),
+        covered_from: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-old-1', t0 - 400_000)],
+      },
+    }],
+  });
+  await h.flush();
+  assert.equal(olderReqs().length, 6);
+  h.resolveSnapshot(olderReqs()[5], {
+    revision: 0,
+    cursor: c0,
+    items: [{
+      key: c0,
+      value: {
+        now: new Date(t0).toISOString(),
+        server_now: new Date(h.now).toISOString(),
+        from: new Date(t0 - 600_000).toISOString(),
+        to: new Date(t0 - 60_000).toISOString(),
+        covered_from: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-old-2', t0 - 200_000)],
+      },
+    }],
+  });
+  await h.flush();
+
+  assert.equal(h.points.length, 4);
+  assert.equal(h.gap, false);
+  assert.equal(h.liveError(), '');
+  h.controller.destroy();
+  h.store.stop();
+});
+
+test('two separate history-expiration events, in-flight reset fencing, partial cut, replay, and aging out', async () => {
+  const h = createHarness();
+  const socket = h.connectSocket();
+  h.store.subscribe(h.samplesDesc, h.sync);
+  h.store.subscribe(h.resultsDesc, () => {});
+  const head1 = socket.ready(1, EPOCH_A, {}, 'monitor.samples');
+  const headRes1 = socket.ready(1, EPOCH_A, {}, 'results');
+  await h.flush();
+
+  // Baseline 1 on samples & baseline on unrelated append stream 'results'.
+  const t0 = h.now;
+  const c1 = makeCursor(EPOCH_A, 1, t0);
+  const reqSamples1 = h.requests.find((r) => r.url.pathname === '/api/live/monitor.samples');
+  const reqResults1 = h.requests.find((r) => r.url.pathname === '/api/live/results');
+  h.resolveSnapshot(reqSamples1, {
+    epoch: EPOCH_A,
+    revision: 1,
+    cursor: c1,
+    items: [{
+      key: c1,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 60_000).toISOString(),
+        to: new Date(t0).toISOString(),
+        covered_from: new Date(t0 - 60_000).toISOString(),
+        points: [makePoint('p-b1', t0 - 10_000)],
+      },
+    }],
+  });
+  h.resolveSnapshot(reqResults1, { epoch: EPOCH_A, revision: 1, cursor: 'r1', items: [{ key: 'r1', value: { ok: true } }] });
+  await h.flush();
+
+  // older:c1 is in flight when Reset #1 arrives 5 s later!
+  const olderReq1 = h.requests.find((r) => r.url.searchParams.get('scope') === `older:${c1}`);
+  assert.ok(olderReq1);
+  assert.equal(olderReq1.options.signal.aborted, false);
+
+  await h.advance(5_000);
+  const tReset1 = h.now;
+  socket.reset(head1, 'history_expired');
+  socket.reset(headRes1, 'history_expired');
+  await h.advance(1_000);
+  const head2 = socket.ready(1, EPOCH_B, {}, 'monitor.samples');
+  const headRes2 = socket.ready(1, EPOCH_B, {}, 'results');
+  await h.flush();
+
+  // Both monitor.samples and results ask ?after=... and receive 410 history_expired.
+  const afterSamples1 = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && r.url.searchParams.get('after') === c1);
+  const afterResults1 = h.requests.findLast((r) => r.url.pathname === '/api/live/results' && r.url.searchParams.get('after') === 'r1');
+  afterSamples1.resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
+  afterResults1.resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
+  await h.flush();
+
+  const c2 = makeCursor(EPOCH_B, 5, tReset1 + 1_000);
+  const baseSamples2 = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && !r.url.searchParams.has('after') && !r.url.searchParams.has('scope'));
+  const baseResults2 = h.requests.findLast((r) => r.url.pathname === '/api/live/results' && !r.url.searchParams.has('after'));
+  h.resolveSnapshot(baseSamples2, {
+    epoch: EPOCH_B,
+    revision: 1,
+    cursor: c2,
+    items: [{
+      key: c2,
+      value: {
+        now: new Date(tReset1 + 1_000).toISOString(),
+        from: new Date(tReset1 - 59_000).toISOString(),
+        to: new Date(tReset1 + 1_000).toISOString(),
+        covered_from: new Date(tReset1 - 59_000).toISOString(),
+        points: [makePoint('p-b2', tReset1 - 5_000)],
+      },
+    }],
+  });
+  h.resolveSnapshot(baseResults2, { epoch: EPOCH_B, revision: 1, cursor: 'r2', items: [{ key: 'r2', value: { ok: true } }] });
+  await h.flush();
+
+  // olderReq1 was aborted and fenced; even if resolved late, it cannot clear Baseline 2.
+  assert.equal(olderReq1.options.signal.aborted, true);
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'stale');
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, 'history_expired');
+
+  const olderReq2 = h.requests.findLast((r) => r.url.searchParams.get('scope') === `older:${c2}`);
+  assert.ok(olderReq2);
+  h.resolveSnapshot(olderReq2, {
+    epoch: EPOCH_B,
+    revision: 0,
+    cursor: c2,
+    items: [{
+      key: c2,
+      value: {
+        now: new Date(tReset1 + 1_000).toISOString(),
+        from: new Date(tReset1 + 1_000 - 600_000).toISOString(),
+        to: new Date(tReset1 - 59_000).toISOString(),
+        covered_from: new Date(tReset1 + 1_000 - 600_000).toISOString(),
+        points: [makePoint('p-gap-repaired', t0 + 30_000)],
+      },
+    }],
+  });
+  await h.flush();
+
+  // Monitor status & error clear cleanly, while unrelated 'results' keeps its stale/history_expired contract!
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, null);
+  assert.equal(h.liveError(), '');
+  assert.equal(h.points.length, 3);
+  assert.equal(h.store.getSnapshot(h.resultsDesc).status, 'stale');
+  assert.equal(h.store.getSnapshot(h.resultsDesc).error, 'history_expired');
+  h.store.resolveHistory(h.resultsDesc, 1);
+  assert.equal(h.store.getSnapshot(h.resultsDesc).error, 'history_expired');
+
+  // Reconnect with WS replay_from + late arrival preserves points without duplicating.
+  const connReplay = h.connectSocket();
+  const head2b = connReplay.ready(1, EPOCH_B, { replay_from: 1 }, 'monitor.samples');
+  connReplay.ready(1, EPOCH_B, { replay_from: 1 }, 'results');
+  const tLate = h.now + 2_000;
+  await h.advance(2_000);
+  const c2b = makeCursor(EPOCH_B, 6, tLate);
+  connReplay.patch(head2b, 1, [{
+    key: c2b,
+    value: {
+      now: new Date(tLate).toISOString(),
+      points: [
+        makePoint('p-b2', tReset1 - 5_000), // overlap
+        makePoint('p-late', t0 - 150_000),   // late arrival
+      ],
+    },
+  }], c2b);
+  await h.flush();
+  assert.equal(h.points.length, 4);
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
+
+  // Reset #2 -> 410 -> Baseline 3 returns a partial cut inside recent 60 s + partial older band,
+  // keeping existing recovered points and reporting unresolved loss until it ages out after 600 s!
+  await h.advance(10_000);
+  const tReset2 = h.now;
+  connReplay.reset(head2b, 'history_expired');
+  await h.advance(1_000);
+  connReplay.ready(1, EPOCH_C, {}, 'monitor.samples');
+  await h.flush();
+  const afterSamples2 = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && r.url.searchParams.get('after') === c2b);
+  afterSamples2.resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
+  await h.flush();
+
+  const c3 = makeCursor(EPOCH_C, 2, tReset2 + 1_000);
+  const seriesStartedMs = tReset2 - 20_000; // hole inside recent 60 s: [tReset2-59s, tReset2-20s)
+  const baseSamples3 = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && !r.url.searchParams.has('after') && !r.url.searchParams.has('scope'));
+  h.resolveSnapshot(baseSamples3, {
+    epoch: EPOCH_C,
+    revision: 1,
+    cursor: c3,
+    items: [{
+      key: c3,
+      value: {
+        now: new Date(tReset2 + 1_000).toISOString(),
+        from: new Date(tReset2 - 59_000).toISOString(),
+        to: new Date(tReset2 + 1_000).toISOString(),
+        covered_from: new Date(seriesStartedMs).toISOString(),
+        incomplete: true,
+        loss: 'before_series_start',
+        points: [makePoint('p-b3', tReset2 - 5_000)],
+      },
+    }],
+  });
+  await h.flush();
+  const olderReq3 = h.requests.findLast((r) => r.url.searchParams.get('scope') === `older:${c3}`);
+  h.resolveSnapshot(olderReq3, {
+    epoch: EPOCH_C,
+    revision: 0,
+    cursor: c3,
+    items: [{
+      key: c3,
+      value: {
+        now: new Date(tReset2 + 1_000).toISOString(),
+        from: new Date(tReset2 + 1_000 - 600_000).toISOString(),
+        to: new Date(tReset2 - 59_000).toISOString(),
+        covered_from: new Date(tReset2 - 59_000).toISOString(),
+        incomplete: true,
+        loss: 'before_series_start',
+        points: [],
+      },
+    }],
+  });
+  await h.flush();
+
+  assert.equal(h.gap, true);
+  assert.ok(h.liveError().includes('Some older readings are unavailable'));
+  assert.ok(h.points.some((p) => p.id === 'p-gap-repaired'));
+  assert.ok(h.points.some((p) => p.id === 'p-b3'));
+
+  // Advance until seriesStartedMs ages out past 600 s retention -> gap & liveStore historyLost clear!
+  const head3 = { id: h.sent.findLast((m) => m.type === 'live_subscribe' && m.stream === 'monitor.samples').id, epoch: EPOCH_C, revision: 1 };
+  const headRes3 = { id: h.sent.findLast((m) => m.type === 'live_subscribe' && m.stream === 'results').id, epoch: EPOCH_B, revision: 1 };
+  const remainingMs = seriesStartedMs + RETENTION_MS - h.now;
+  for (let elapsed = 0; elapsed < remainingMs; elapsed += 10_000) {
+    const chunk = Math.min(10_000, remainingMs - elapsed);
+    await h.advance(chunk);
+    connReplay.heartbeat([head3, headRes3]);
+    for (const req of h.requests) {
+      if (!req.resolved) {
+        req.resolve({ ok: false, status: 304, session: 'op-1' });
+      }
+    }
+    await h.flush();
+  }
+  h.controller.tick();
+  assert.equal(h.gap, false);
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, null);
+  assert.equal(h.liveError(), '');
+
+  h.controller.destroy();
+  h.store.stop();
+});
+
+test('older-band 410 re-anchors to pushed cursor and retries remain bounded on persistent failure', async () => {
+  const h = createHarness();
+  const socket = h.connectSocket();
+  h.store.subscribe(h.samplesDesc, h.sync);
+  const head = socket.ready(1);
+  await h.flush();
+
+  const t0 = h.now;
+  const c0 = makeCursor(EPOCH_A, 1, t0);
+  h.resolveSnapshot(h.requests[0], {
+    cursor: c0,
+    items: [{
+      key: c0,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 60_000).toISOString(),
+        to: new Date(t0).toISOString(),
+        covered_from: new Date(t0 - 60_000).toISOString(),
+        points: [makePoint('p-0', t0 - 5_000)],
+      },
+    }],
+  });
+  await h.flush();
+
+  // Push advances latestCursor to c1 before older:c0 gets 410.
+  await h.advance(10_000);
+  const t1 = h.now;
+  const c1 = makeCursor(EPOCH_A, 2, t1);
+  socket.patch(head, 1, [{
+    key: c1,
+    value: { now: new Date(t1).toISOString(), points: [makePoint('p-1', t1)] },
+  }], c1);
+  await h.flush();
+
+  h.requests[1].resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
+  await h.flush();
+
+  // Re-anchored automatically to c1!
+  assert.equal(h.requests.length, 3);
+  assert.equal(h.requests[2].url.searchParams.get('scope'), `older:${c1}`);
+  h.resolveSnapshot(h.requests[2], {
+    revision: 0,
+    cursor: c1,
+    items: [{
+      key: c1,
+      value: {
+        now: new Date(t1).toISOString(),
+        from: new Date(t1 - 600_000).toISOString(),
+        to: new Date(t1 - 60_000).toISOString(),
+        covered_from: new Date(t1 - 600_000).toISOString(),
+        points: [makePoint('p-old', t0 - 200_000)],
+      },
+    }],
+  });
+  await h.flush();
+  assert.equal(h.gap, false);
+  assert.equal(h.points.length, 3);
+  h.controller.destroy();
+  h.store.stop();
+
+  // Bounded retry exhaustion on persistent 503.
+  const h2 = createHarness();
+  h2.connectSocket();
+  h2.store.subscribe(h2.samplesDesc, h2.sync);
+  h2.store.onMessage(1, { type: 'live_ready', id: h2.sent.findLast((m) => m.type === 'live_subscribe').id, epoch: EPOCH_A, revision: 1 });
+  await h2.flush();
+  const cStart = makeCursor(EPOCH_A, 1, h2.now);
+  h2.resolveSnapshot(h2.requests[0], {
+    cursor: cStart,
+    items: [{
+      key: cStart,
+      value: {
+        now: new Date(h2.now).toISOString(),
+        from: new Date(h2.now - 60_000).toISOString(),
+        to: new Date(h2.now).toISOString(),
+        covered_from: new Date(h2.now - 60_000).toISOString(),
+        points: [],
+      },
+    }],
+  });
+  await h2.flush();
+  for (let i = 1; i <= 4; i++) {
+    const req = h2.requests[i];
+    assert.ok(req, `expected attempt ${i}`);
+    req.resolve({ ok: false, status: 503, data: { error: 'source_unavailable' } });
+    await h2.flush();
+    await h2.advance(5_000);
+  }
+  assert.equal(h2.requests.filter((r) => r.url.searchParams.get('scope') === `older:${cStart}`).length, 4); // bounded 1 initial + 3 retries, no runaway loop
+  assert.equal(h2.gap, true);
+  h2.controller.destroy();
+  h2.store.stop();
+});
+
+test('per-topic old-server fallback recovers legacy overlays and legacy samples without duplication', async () => {
+  const h = createHarness();
+  const t0 = h.now;
+  h.controller.ingestSamples({ data: undefined, status: 'unavailable', error: 'unsupported_stream' }, true);
+  h.controller.ingestLegacy({
+    live: true,
+    legacySamples: true,
+    legacyOverlays: true,
+    legacyData: {
+      now: new Date(t0).toISOString(),
+      window_sec: 70,
+      series: [{ agent: 'mon1', target: 't1', type: 'icmp', points: [makePoint('l-1', t0 - 10_000)] }],
+      commands: [],
+      intervals: [],
+    },
+  });
+  await h.flush();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].url.pathname, '/api/monitor/live');
+  h.requests[0].resolve({
+    ok: true,
+    status: 200,
+    data: {
+      now: new Date(t0).toISOString(),
+      window_sec: 600,
+      series: [{
+        agent: 'mon1',
+        target: 't1',
+        type: 'icmp',
+        points: [
+          makePoint('l-old', t0 - 300_000),
+          makePoint('l-dup-tail', t0 - 50_000), // >= boundary (t0 - 70s), filtered out
+        ],
+      }],
+      commands: [{ session: 's1', machine: 'w1', command: 'echo', start: new Date(t0 - 200_000).toISOString() }],
+      intervals: [],
+    },
+  });
+  await h.flush();
+  assert.equal(h.legacyOverlays.length, 1);
+  assert.equal(h.gap, false);
+  // Only l-old (< boundary) was added via onPoints from legacy full read.
+  assert.deepEqual(h.points.map((p) => p.id), ['l-old']);
+  h.controller.destroy();
+  h.store.stop();
+});
