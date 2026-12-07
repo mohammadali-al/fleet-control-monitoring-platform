@@ -102,6 +102,7 @@ _none_
 - **T-0140** command-and-terminal-live-state  `after: [T-0139]`
 - **T-0141** allow-namespaced-live-stream-names  `after: [T-0133]`
 - **T-0142** fix-executor-shutdown-inflight-session-race  `after: []`
+- **T-0143** retain-monitor-live-readings  `after: [T-0134]`
 
 ## Blocked
 _none_

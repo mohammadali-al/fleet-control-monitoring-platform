@@ -1,7 +1,7 @@
 ---
 id: T-0143
 title: retain-monitor-live-readings
-state: draft
+state: merged
 touches: [internal/panel/live_monitor_samples.go, web/src/hooks/useMonitor.js, web/src/lib/liveStore.js, web/assets/dist/app.js]
 tests: [server]
 after: [T-0134]
