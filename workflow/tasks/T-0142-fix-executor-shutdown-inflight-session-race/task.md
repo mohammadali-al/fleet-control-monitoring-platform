@@ -1,7 +1,7 @@
 ---
 id: T-0142
 title: fix-executor-shutdown-inflight-session-race
-state: draft
+state: merged
 touches: [internal/exec/executor.go, internal/fleet/fleettest/loopback.go, internal/exec/executor_test.go]
 tests: [server]
 after: []
