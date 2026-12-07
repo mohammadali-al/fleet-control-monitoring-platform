@@ -62,10 +62,15 @@ export const requestLive = (url, options) => api('GET', url, undefined, { ...opt
 
 export async function readLiveSnapshot(request, entry, task) {
   const query = new URLSearchParams();
-  if (entry.scope) query.set('scope', entry.scope);
+  const headers = {};
+  if (entry.scope) {
+    if (entry.adapter?.scopeHeader) headers[entry.adapter.scopeHeader] = entry.scope;
+    else query.set('scope', entry.scope);
+  }
   if (task.after) query.set('after', task.after);
   const url = `/api/live/${encodeURIComponent(entry.stream)}`;
   const options = { signal: task.controller.signal, etag: task.etag, maxBytes: MAX_PAGE_BYTES };
+  if (Object.keys(headers).length) options.headers = headers;
   let first = null;
   let pageToken;
   let itemBytes = 0;
@@ -73,7 +78,8 @@ export async function readLiveSnapshot(request, entry, task) {
   const items = new Map();
 
   for (let pageNum = 0; pageNum < MAX_PAGES; pageNum++) {
-    const reply = await request(`${url}?${query}`, options);
+    const qs = query.toString();
+    const reply = await request(qs ? `${url}?${qs}` : url, options);
     if (options.signal.aborted) return null;
     if (task.session && reply.session && reply.session !== task.session) return { error: 'session_changed' };
     if (!reply.ok) {

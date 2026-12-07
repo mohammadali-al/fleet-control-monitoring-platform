@@ -339,6 +339,8 @@ type Manager struct {
 	historyLines int
 	regStore     *registry.Store
 	regSaveMu    sync.Mutex
+	enrollMu     sync.RWMutex
+	enrollSvc    any
 	wg           sync.WaitGroup
 }
 
@@ -515,6 +517,12 @@ func (m *Manager) Close() {
 		<-n.done
 	}
 	m.wg.Wait()
+	m.enrollMu.RLock()
+	esvc := m.enrollSvc
+	m.enrollMu.RUnlock()
+	if c, ok := esvc.(interface{ Close() }); ok {
+		c.Close()
+	}
 }
 
 // keyAgentDial is the node key of an agent_dial machine (it needs no address).
@@ -954,6 +962,22 @@ func (m *Manager) poll() {
 	}
 }
 
+// SetEnroll attaches the optional token-enrollment service to the manager so
+// panel live streams can project enrollment state without importing enroll.
+func (m *Manager) SetEnroll(svc any) {
+	m.enrollMu.Lock()
+	m.enrollSvc = svc
+	m.enrollMu.Unlock()
+	m.bus.MarkDirty(EventMachineConnection, "*")
+}
+
+// EnrollService returns the attached token-enrollment service, if any.
+func (m *Manager) EnrollService() any {
+	m.enrollMu.RLock()
+	defer m.enrollMu.RUnlock()
+	return m.enrollSvc
+}
+
 // PublishMachine broadcasts the current machine snapshot, if the machine exists.
 func (m *Manager) PublishMachine(id string) {
 	m.publishMachine(id)
@@ -1196,6 +1220,7 @@ func (m *Manager) Delete(_ context.Context, id string) error {
 	m.reconcile() // drops any in-memory node/link for the id (none is expected)
 	m.persistRegistry()
 	m.bus.MarkDirty(EventWatchdogHost, id)
+	m.bus.MarkDirty(EventMachineConnection, id)
 	m.bus.publish(Event{Kind: EventMachineRemoved, Machine: id})
 	return nil
 }
@@ -2084,9 +2109,11 @@ func (m *Manager) ServiceControl(ctx context.Context, machine, action string) (c
 		case channel.ServiceActionStop:
 			_ = m.cfg.Registry.Update(machine, func(mc *registry.Machine) { mc.Stopped = true })
 			m.publishMachine(machine)
+			m.bus.MarkDirty(EventMachineConnection, machine)
 		case channel.ServiceActionStart:
 			_ = m.cfg.Registry.Update(machine, func(mc *registry.Machine) { mc.Stopped = false })
 			m.publishMachine(machine)
+			m.bus.MarkDirty(EventMachineConnection, machine)
 		}
 		m.log.Info("service-control completed", "component", "fleet", "machine", machine, "action", action, "state", res.State)
 		return res, nil

@@ -59,7 +59,7 @@ const (
 
 func (s *server) routesAPI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/machines", s.live(s.listMachines))
-	mux.HandleFunc("GET /api/live/{stream}", s.live(s.snapshotLiveTopic))
+	mux.HandleFunc("GET /api/live/{stream}", s.live(s.snapshotLive))
 	mux.HandleFunc("POST /api/machines", s.live(s.onboardMachine))
 	mux.HandleFunc("GET /api/machines/{id}", s.live(s.getMachine))
 	mux.HandleFunc("POST /api/machines/{id}/groups", s.live(s.setMachineGroups))
@@ -83,6 +83,18 @@ func (s *server) routesAPI(mux *http.ServeMux) {
 	s.routesProject(mux)
 	s.routesReport(mux)
 	s.routesObserve(mux)
+}
+
+func (s *server) snapshotLive(w http.ResponseWriter, r *http.Request) {
+	if r.PathValue("stream") == "enroll.token" {
+		s.liveEnrollTokenSnapshot(w, r)
+		return
+	}
+	if r.Header.Get(enrollScopeHeader) != "" {
+		writeLiveError(w, http.StatusBadRequest, "invalid_query")
+		return
+	}
+	s.snapshotLiveTopic(w, r)
 }
 
 // live wraps an API handler: no backend is a 503, and a state-changing request

@@ -94,9 +94,13 @@ type Config struct {
 	ServerID      string
 
 	TokenTTL     time.Duration // default 10 minutes
+	TokenGrace   time.Duration // default 5 minutes after terminal state
 	CertValidity time.Duration // default one year
 	Logger       *slog.Logger
 	Now          func() time.Time
+	// OnTokenEvent is called (outside tokenStore locks) when a token expires,
+	// is redeemed, or has its observation handle released after the grace period.
+	OnTokenEvent func(handle string, released bool)
 }
 
 // Service is token enrollment: the token store, the CSR exchange, the machine
@@ -113,7 +117,9 @@ type Service struct {
 	pin     string
 	caFP    string
 
-	mu sync.Mutex // serialises registry changes made here
+	mu            sync.Mutex // serialises registry changes made here
+	releaseHookMu sync.Mutex
+	releaseHooks  []func(handle string)
 }
 
 // New builds a Service and issues the enrollment endpoint's TLS certificate.
@@ -136,7 +142,8 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	s := &Service{cfg: cfg, log: cfg.Logger, tokens: newTokenStore(cfg.Now, cfg.TokenTTL), lim: newLimiter(cfg.Now)}
+	s := &Service{cfg: cfg, log: cfg.Logger, lim: newLimiter(cfg.Now)}
+	s.tokens = newTokenStore(cfg.Now, cfg.TokenTTL, cfg.TokenGrace, s.handleTokenEvent)
 
 	id, ips := "fleet-enroll", []net.IP(nil)
 	if ip := net.ParseIP(cfg.PublicHost); ip != nil {
@@ -242,6 +249,31 @@ type Result struct {
 	Role        string
 }
 
+func (s *Service) handleTokenEvent(handle string, released bool) {
+	if released {
+		s.releaseHookMu.Lock()
+		hooks := append([]func(string){}, s.releaseHooks...)
+		s.releaseHookMu.Unlock()
+		for _, fn := range hooks {
+			fn(handle)
+		}
+	}
+	if s.cfg.OnTokenEvent != nil {
+		s.cfg.OnTokenEvent(handle, released)
+	}
+}
+
+// OnTokenRelease registers a callback invoked when a terminal token's
+// observation handle is released after its grace period.
+func (s *Service) OnTokenRelease(fn func(handle string)) {
+	if fn == nil {
+		return
+	}
+	s.releaseHookMu.Lock()
+	s.releaseHooks = append(s.releaseHooks, fn)
+	s.releaseHookMu.Unlock()
+}
+
 // Enroll redeems the token with a machine's request: it signs the machine's
 // public key (bound to the id the server assigns; the request's own subject is
 // ignored), records the machine and its specs in the registry, and consumes
@@ -249,7 +281,7 @@ type Result struct {
 // issues nothing and registers nothing.
 func (s *Service) Enroll(req Request) (Result, error) {
 	var res Result
-	err := s.tokens.redeem(req.Token, func(t Token) (string, error) {
+	handle, err := s.tokens.redeem(req.Token, func(t Token) (string, error) {
 		os := strings.ToLower(strings.TrimSpace(req.OS))
 		if os != OSLinux && os != OSDarwin {
 			return "", fmt.Errorf("%w: unsupported operating system %q (linux and macOS only)", ErrBadRequest, clipText(req.OS, 20))
@@ -301,6 +333,7 @@ func (s *Service) Enroll(req Request) (Result, error) {
 	if s.cfg.Publish != nil {
 		s.cfg.Publish(res.MachineID)
 	}
+	s.handleTokenEvent(handle, false)
 	s.log.Info("machine enrolled", "component", "enroll", "machine", res.MachineID, "role", res.Role)
 	return res, nil
 }
@@ -395,6 +428,17 @@ func (s *Service) Machines() []Machine {
 		out = append(out, Machine{Machine: m, Online: m.Online, Stopped: stopped})
 	}
 	return out
+}
+
+// Machine returns one attached token-enrolled machine with explicit online and
+// stopped state.
+func (s *Service) Machine(id string) (Machine, bool) {
+	m, ok := s.cfg.Registry.Get(id)
+	if !ok || m.EnrolledVia != registry.EnrolledToken || m.Removed {
+		return Machine{}, false
+	}
+	stopped := m.Stopped && !m.Online
+	return Machine{Machine: m, Online: m.Online, Stopped: stopped}, true
 }
 
 // Stop disables the machine's service so it stays down across a reboot (the

@@ -88,7 +88,15 @@ func newEnroll(s config.ServerConfig, dataDir string, h enrollHost, log *slog.Lo
 	if sch, ok := h.(serviceControlHost); ok {
 		sc = fleetServiceControl{sch}.Control
 	}
-	return enroll.New(enroll.Config{
+	var onTokenEvent func(string, bool)
+	if bp, ok := h.(interface{ Bus() *fleet.Bus }); ok {
+		if bus := bp.Bus(); bus != nil {
+			onTokenEvent = func(handle string, _ bool) {
+				bus.MarkDirty("enroll_token", handle)
+			}
+		}
+	}
+	svc, err := enroll.New(enroll.Config{
 		CA: ca, Registry: reg,
 		Persist:        func() error { return store.Save(reg) },
 		Reconcile:      h.Reconcile,
@@ -98,7 +106,15 @@ func newEnroll(s config.ServerConfig, dataDir string, h enrollHost, log *slog.Lo
 		Binary:         enroll.BinaryDir(s.AgentBinaryDir, s.AgentBinaryPath, runtime.GOOS, runtime.GOARCH),
 		PublicHost:     s.EnrollHost, EnrollPort: enrollPort, AgentDialPort: dialPort,
 		ServerID: s.ServerIDOrDefault(), Logger: log,
+		OnTokenEvent: onTokenEvent,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if eb, ok := h.(interface{ SetEnroll(any) }); ok {
+		eb.SetEnroll(svc)
+	}
+	return svc, nil
 }
 
 func portOf(addr string) (int, error) {
@@ -141,6 +157,7 @@ func enableEnroll(ctx context.Context, s config.ServerConfig, dataDir string, mg
 	}
 	ln, err := svc.Listen(s.EnrollAddr)
 	if err != nil {
+		svc.Close()
 		return nil, fmt.Errorf("enrollment listener %s: %w", s.EnrollAddr, err)
 	}
 	go func() {

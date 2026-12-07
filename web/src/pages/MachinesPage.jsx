@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { MachineLabel } from '../components/MachineLabel';
 import { Link } from 'react-router-dom';
+import { useEnrollToken } from '../hooks/useEnrollToken';
 import { useMachineDetails } from '../hooks/useMachineDetails';
 import { useMachines } from '../hooks/useMachines';
 import { api } from '../lib/api';
+import { reconcileLiveTopic } from '../lib/enrollLive';
 import { useEvents } from '../lib/events';
-import { useLiveState } from '../lib/liveState';
+import { LiveStateContext, useLiveState } from '../lib/liveState';
 import { diskView, fmtAgo, fmtBytes, fmtDateTime } from '../lib/fmt';
 import { useToast } from '../lib/toast';
 import { usePageTitle } from '../lib/title';
 import { isRoutePorted, routeHref } from '../routes';
+
+const EMPTY_ENROLLED = Object.freeze([]);
 
 function RoleChip({ role }) {
   return role === 'worker' ? (
@@ -1230,9 +1234,16 @@ export function MachinesPage() {
   const [onboardBusy, setOnboardBusy] = useState(false);
   const [onboardStatus, setOnboardStatus] = useState(null);
 
-  // Token enrollment state
-  const [enrollEnabled, setEnrollEnabled] = useState(null); // null until checked
-  const [enrolledMachines, setEnrolledMachines] = useState([]);
+  // Token enrollment state (driven by enroll.machines and private enroll.token live streams)
+  const liveStore = useContext(LiveStateContext);
+  const enrolledLive = useLiveState('enroll.machines');
+  const isLegacyEnrolled = Boolean(enrolledLive.data?.legacy);
+  const enrolledMachines = enrolledLive.data?.machines ?? EMPTY_ENROLLED;
+  const enrollEnabled = enrolledLive.data
+    ? Boolean(enrolledLive.data.enabled)
+    : enrolledLive.status === 'unavailable'
+      ? false
+      : null;
   const [enrollRole, setEnrollRole] = useState('worker');
   const [enrollBusy, setEnrollBusy] = useState(false);
   const [enrollStatus, setEnrollStatus] = useState(null);
@@ -1241,6 +1252,7 @@ export function MachinesPage() {
   // Outcome of the issued token: null (still pending) | { state: 'used', machineId } | { state: 'expired' }
   const [enrollOutcome, setEnrollOutcome] = useState(null);
   const enrollBusyRef = useRef(false);
+  const enrollMintSeqRef = useRef(0);
 
   // Row menu state
   const [openMenu, setOpenMenu] = useState(null); // { id, anchor, top, left }
@@ -1300,62 +1312,51 @@ export function MachinesPage() {
     setRefreshPaused(Boolean(openMenu));
   }, [openMenu, setRefreshPaused]);
 
-  // Enrolled machines: polling + removal invalidation; token consumption is checked separately.
-  const refreshEnrolled = useCallback(async () => {
+  // Common recovery path for enrolled machines (no second subscription).
+  const enrolledRefresh = enrolledLive.refresh;
+  const refreshEnrolled = useCallback(async (isApplied) => {
     if (enrollBusyRef.current) return;
-    const r = await api('GET', '/api/enroll/machines');
-    if (!r.ok) {
-      setEnrollEnabled(false);
-      return;
-    }
-    setEnrollEnabled(true);
-    setEnrolledMachines(Array.isArray(r.data.machines) ? r.data.machines : []);
-  }, []);
+    await reconcileLiveTopic(liveStore, 'enroll.machines', undefined, enrolledRefresh, isApplied);
+  }, [liveStore, enrolledRefresh]);
 
   const enrollDebounceRef = useRef(0);
   const refreshEnrolledSoon = useCallback(() => {
+    if (!isLegacyEnrolled) return;
     if (enrollDebounceRef.current) window.clearTimeout(enrollDebounceRef.current);
     enrollDebounceRef.current = window.setTimeout(() => {
       enrollDebounceRef.current = 0;
-      refreshEnrolled();
+      if (!enrollBusyRef.current) enrolledRefresh();
     }, 300);
-  }, [refreshEnrolled]);
+  }, [isLegacyEnrolled, enrolledRefresh]);
 
-  useEffect(() => {
-    refreshEnrolled();
-    const iv = window.setInterval(refreshEnrolled, 15000);
-    return () => {
-      window.clearInterval(iv);
-      if (enrollDebounceRef.current) window.clearTimeout(enrollDebounceRef.current);
-    };
-  }, [refreshEnrolled]);
+  useEffect(() => () => {
+    if (enrollDebounceRef.current) window.clearTimeout(enrollDebounceRef.current);
+  }, []);
 
-  // Watch the issued token (T-0071): GET /api/enroll/tokens/{code} says pending|used|expired
-  // and, once used, which machine it enrolled.
+  // Watch only the current pending token via private enroll.token (or sole legacy fallback).
   const enrollCode = enrollResult?.code || '';
-  const checkEnrollToken = useCallback(async () => {
-    if (!enrollCode) return;
-    const r = await api('GET', `/api/enroll/tokens/${encodeURIComponent(enrollCode)}`);
-    if (!r.ok) return;
-    if (r.data.state === 'used') {
-      setEnrollOutcome((cur) =>
-        cur && cur.state === 'used' ? cur : { state: 'used', machineId: r.data.machine_id }
-      );
-      refreshEnrolled();
-    } else if (r.data.state === 'expired') {
-      setEnrollOutcome((cur) => cur || { state: 'expired' });
+  const enrollHandle = enrollResult?.handle || '';
+  const handleTokenOutcome = useCallback((outcome, { legacy } = {}) => {
+    setEnrollOutcome((cur) => {
+      if (cur && cur.state === outcome.state) return cur;
+      return outcome;
+    });
+    if (outcome.state === 'used' && legacy) {
+      refreshEnrolled((data) => Boolean(data?.machines?.some((m) => m.id === outcome.machineId)));
     }
-  }, [enrollCode, refreshEnrolled]);
+  }, [refreshEnrolled]);
 
-  useEffect(() => {
-    if (!enrollCode || enrollOutcome) return undefined;
-    checkEnrollToken();
-    const iv = window.setInterval(checkEnrollToken, 3000);
-    return () => window.clearInterval(iv);
-  }, [enrollCode, enrollOutcome, checkEnrollToken]);
+  useEnrollToken({
+    code: enrollCode,
+    handle: enrollHandle,
+    active: Boolean(enrollCode && !enrollOutcome),
+    onOutcome: handleTokenOutcome,
+  });
 
+  // Legacy-only /ws/events table resync for older servers without enroll.machines.
   useEvents(
     (msg) => {
+      if (!isLegacyEnrolled) return;
       if (
         msg?.type === 'machine_removed' ||
         (msg?.type === 'machine' &&
@@ -1365,7 +1366,9 @@ export function MachinesPage() {
         refreshEnrolledSoon();
       }
     },
-    refreshEnrolled
+    () => {
+      if (isLegacyEnrolled && !enrollBusyRef.current) enrolledRefresh();
+    }
   );
 
   // Token expiry countdown
@@ -1731,9 +1734,11 @@ export function MachinesPage() {
 
   async function handleEnrollSubmit(e) {
     e.preventDefault();
+    const seq = ++enrollMintSeqRef.current;
     setEnrollBusy(true);
     setEnrollStatus({ kind: 'info', msg: 'Generating...' });
     const r = await api('POST', '/api/enroll/tokens', { role: enrollRole });
+    if (seq !== enrollMintSeqRef.current) return;
     setEnrollBusy(false);
     setEnrollOutcome(null);
     if (!r.ok) {
@@ -1753,6 +1758,8 @@ export function MachinesPage() {
 
   // "Add another": retire the finished token and return to the generate form.
   function resetEnroll() {
+    enrollMintSeqRef.current += 1;
+    setEnrollBusy(false);
     setEnrollResult(null);
     setEnrollOutcome(null);
     setEnrollStatus(null);
@@ -1804,13 +1811,22 @@ export function MachinesPage() {
       setCredStatus({ kind: 'danger', msg: r.data.error || `Failed (${r.status})` });
       return;
     }
+    const actKind = credAction.kind;
+    const actMachine = credAction.machine;
     const doneMsg =
-      credAction.kind === 'remove'
-        ? `${credAction.machine} was removed.`
-        : `${credAction.machine} was re-provisioned.`;
+      actKind === 'remove'
+        ? `${actMachine} was removed.`
+        : `${actMachine} was re-provisioned.`;
     setCredAction(null);
     pushToast(doneMsg);
-    refresh();
+    reconcileLiveTopic(liveStore, 'machines', undefined, refresh, (data) => {
+      const row = data?.machines?.find((m) => m.id === actMachine);
+      if (actKind === 'remove') return Boolean(row?.removed);
+      return Boolean(row);
+    });
+    if (actKind === 'remove') {
+      refreshEnrolled((data) => Boolean(data?.machines && !data.machines.some((m) => m.id === actMachine)));
+    }
   }
 
   function openDeleteDialog(machine) {
@@ -1833,7 +1849,9 @@ export function MachinesPage() {
     }
     setDeleteId(null);
     pushToast(`${id} was deleted from the registry.`);
-    refresh();
+    reconcileLiveTopic(liveStore, 'machines', undefined, refresh, (data) =>
+      Boolean(data?.machines && !data.machines.some((m) => m.id === id))
+    );
   }
 
   function openEnrollActDialog(kind, machine) {
@@ -1855,14 +1873,24 @@ export function MachinesPage() {
       setEnrollActStatus({ kind: 'danger', msg: r.data.error || `Failed (${r.status})` });
       return;
     }
+    const actKind = enrollAct.kind;
+    const actMachine = enrollAct.machine;
     const doneMsg =
-      enrollAct.kind === 'stop'
-        ? `${enrollAct.machine} was stopped.`
-        : `${enrollAct.machine} was detached and its certificate revoked.`;
+      actKind === 'stop'
+        ? `${actMachine} was stopped.`
+        : `${actMachine} was detached and its certificate revoked.`;
     setEnrollAct(null);
     pushToast(doneMsg);
-    refreshEnrolled();
-    refresh();
+    refreshEnrolled((data) => {
+      const row = data?.machines?.find((m) => m.id === actMachine);
+      if (actKind === 'detach') return !row;
+      return Boolean(row && (row.stopped || !row.online));
+    });
+    reconcileLiveTopic(liveStore, 'machines', undefined, refresh, (data) => {
+      const row = data?.machines?.find((m) => m.id === actMachine);
+      if (actKind === 'detach') return Boolean(row?.removed);
+      return Boolean(row && (row.stopped || row.state !== 'online'));
+    });
   }
 
   function toggleRowMenu(id, btnEl) {

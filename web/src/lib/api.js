@@ -3,8 +3,8 @@
  * Returns `{ ok, status, data }` without throwing on HTTP/network errors.
  */
 export async function api(method, url, body, options = {}) {
-  const { signal, etag, live = false, maxBytes } = options;
-  const headers = { Accept: 'application/json' };
+  const { signal, etag, live = false, maxBytes, headers: extraHeaders } = options;
+  const headers = { ...(extraHeaders || {}), Accept: 'application/json' };
   const opts = { method, headers, credentials: 'same-origin', signal };
   if (etag) headers['If-None-Match'] = etag;
   if (live) opts.cache = 'no-store';

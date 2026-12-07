@@ -87,6 +87,7 @@ type mintRequest struct {
 
 type mintResponse struct {
 	Code       string    `json:"code"`
+	Handle     string    `json:"handle"`
 	Role       string    `json:"role"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	TTLSeconds int       `json:"ttl_seconds"`
@@ -109,7 +110,7 @@ func (s *Service) apiMint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, mintResponse{
-		Code: m.Token.Code, Role: m.Token.Role, ExpiresAt: m.Token.ExpiresAt,
+		Code: m.Token.Code, Handle: m.Token.Handle, Role: m.Token.Role, ExpiresAt: m.Token.ExpiresAt,
 		TTLSeconds: int(m.Token.ExpiresAt.Sub(m.Token.CreatedAt).Seconds()),
 		Linux:      m.Linux, MacOS: m.MacOS, URL: s.BaseURL(),
 	})
