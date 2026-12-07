@@ -46,3 +46,21 @@ Verification commands and exact results (sockets are not blocked in this sandbox
 Note: `internal/panel/live_snapshot.go` is outside the brief's `touches`; the change there is the minimal shared `putCut` signature update required by defect 4 (the generic snapshot path shares the same bug), with both callers updated.
 
 <!-- wf: commits=HEAD tests=vet:pass,server:pass,panel-race:pass,web-tests:pass,web-build:pass left=none -->
+
+## 2026-12-07 — Fix 6th defect: no false "healthy" on a reset after backfill
+
+Independent reviewer found one more defect (the earlier 5 confirmed correct and kept).
+
+- **Premature history-resolve when a reset arrives after the older-band backfill already completed** (`web/src/lib/monitorLive.js`): once Baseline 1 was fully backfilled (`coveredBaseline>=activeBaseline`, `gaps=[]`), a 410/`history_expired` reset made `updateGapState` fire `resolveHistory(oldBaseline)` immediately — clearing the old baseline's `historyLost` before the replacement baseline established coverage, so the UI flashed falsely healthy across the whole `older:c2` fetch (and any transient 503 retries) until the loss finally re-surfaced.
+- **Fix (one line of intent):** added a `resetPending` flag — set on the observed `history_expired` edge, cleared when the replacement baseline (new epoch/cursor identity) arrives — and gated `resolveHistory` on `!resetPending`, so the prior baseline's warning is held until the new baseline + its older read actually re-establish coverage. Scoped to Monitor exactly as before.
+- **New regression** (`web/src/lib/monitorLive.test.mjs`): "a reset after the older-band backfill completed does not flash healthy before the replacement baseline recovers" — fully backfills Baseline 1 (`coveredBaseline=1`, `gaps=[]`), then drives a 410 reset and asserts `samplesDesc.error` stays `history_expired` / `liveError` stays non-empty through the 410, a `tick()`, Baseline 2's boot, and a transient 503 on `older:c2`, going healthy only once `older:c2` resolves cleanly. Verified it fails without the guard and passes with it.
+- Rebuilt and committed `web/assets/dist/app.js`.
+
+Verification (sockets not blocked here):
+1. `go vet ./...` — exit 0, clean.
+2. `scripts/test.sh server` — exit 0 (panel + all server/shared packages ok).
+3. `go test -count=1 -race ./internal/panel -run 'TestMonitorSample|TestLive'` — exit 0 (5.135s) with `-race`.
+4. `npm --prefix web run build` — exit 0; regenerated `assets/dist/app.js` (703.1kb) / `app.css` (48.2kb).
+5. `node --test web/src/lib/*.test.mjs` — exit 0; 64 tests passed, 0 failed (9 `monitorLive.test.mjs` cases).
+
+<!-- wf: commits=HEAD tests=vet:pass,server:pass,panel-race:pass,web-tests:pass,web-build:pass left=none -->

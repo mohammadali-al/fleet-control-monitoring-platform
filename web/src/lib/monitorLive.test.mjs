@@ -992,3 +992,132 @@ test('returning to Live after cache eviction re-anchors a lower-numbered baselin
   h.controller.destroy();
   h.store.stop();
 });
+
+test('a reset after the older-band backfill completed does not flash healthy before the replacement baseline recovers', async () => {
+  const h = createHarness();
+  const socket = h.connectSocket();
+  h.store.subscribe(h.samplesDesc, h.sync);
+  const head = socket.ready(1);
+  await h.flush();
+
+  const t0 = h.now;
+  const c1 = makeCursor(EPOCH_A, 1, t0);
+  h.resolveSnapshot(h.requests[0], {
+    revision: 1,
+    cursor: c1,
+    items: [{
+      key: c1,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 60_000).toISOString(),
+        to: new Date(t0).toISOString(),
+        covered_from: new Date(t0 - 60_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-b1', t0 - 10_000)],
+      },
+    }],
+  });
+  await h.flush();
+  // Baseline 1's older-band backfill completes cleanly first: coveredBaseline=1, gaps=[].
+  const older1 = h.requests.find((r) => r.url.searchParams.get('scope') === `older:${c1}`);
+  h.resolveSnapshot(older1, {
+    revision: 0,
+    cursor: c1,
+    items: [{
+      key: c1,
+      value: {
+        now: new Date(t0).toISOString(),
+        from: new Date(t0 - 600_000).toISOString(),
+        to: new Date(t0 - 60_000).toISOString(),
+        covered_from: new Date(t0 - 600_000).toISOString(),
+        started: new Date(t0 - 600_000).toISOString(),
+        points: [makePoint('p-b1-old', t0 - 200_000)],
+      },
+    }],
+  });
+  await h.flush();
+  assert.equal(h.gap, false);
+  assert.equal(h.liveError(), '');
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
+  assert.equal(h.controller.state().coveredBaseline, 1);
+
+  // A reset now arrives AFTER backfill: WS live_reset + HTTP 410 on ?after=c1.
+  await h.advance(3_000);
+  socket.reset(head, 'history_expired');
+  await h.flush();
+  await h.advance(1_000);
+  socket.ready(1, EPOCH_B);
+  await h.flush();
+  const afterReq = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && r.url.searchParams.get('after') === c1);
+  afterReq.resolve({ ok: false, status: 410, data: { error: 'history_expired' } });
+  await h.flush();
+
+  // The prior baseline (coveredBaseline=1, gaps=[]) must NOT be resolved while
+  // the replacement baseline is pending: no false "healthy".
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, 'history_expired');
+  assert.notEqual(h.liveError(), '');
+  // A tick in the pending window must also not flash healthy.
+  h.controller.tick();
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, 'history_expired');
+  assert.notEqual(h.liveError(), '');
+
+  // Baseline 2 (same Series; recent 60 s intact, eviction older) arrives.
+  const tReset = h.now;
+  const c2 = makeCursor(EPOCH_B, 5, tReset);
+  const baseSamples2 = h.requests.findLast((r) => r.url.pathname === '/api/live/monitor.samples' && !r.url.searchParams.has('after') && !r.url.searchParams.has('scope'));
+  h.resolveSnapshot(baseSamples2, {
+    epoch: EPOCH_B,
+    revision: 1,
+    cursor: c2,
+    items: [{
+      key: c2,
+      value: {
+        now: new Date(tReset).toISOString(),
+        from: new Date(tReset - 60_000).toISOString(),
+        to: new Date(tReset).toISOString(),
+        covered_from: new Date(tReset - 60_000).toISOString(),
+        started: new Date(t0 - 120_000).toISOString(), // continuous: baseStarted < priorEnd
+        points: [makePoint('p-b2', tReset - 5_000)],
+      },
+    }],
+  });
+  await h.flush();
+  // Still not healthy: the replacement baseline's older read has not covered yet.
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, 'history_expired');
+  assert.notEqual(h.liveError(), '');
+
+  // older:c2 fails transiently (503) once, then succeeds cleanly. The warning
+  // must persist across the whole fetch, including the transient retry.
+  const olderC2 = () => h.requests.filter((r) => r.url.searchParams.get('scope') === `older:${c2}`);
+  olderC2()[0].resolve({ ok: false, status: 503, data: { error: 'source_unavailable' } });
+  await h.flush();
+  assert.notEqual(h.liveError(), '');
+  await h.advance(1_000); // first retry backoff
+  assert.equal(olderC2().length, 2);
+  h.resolveSnapshot(olderC2()[1], {
+    epoch: EPOCH_B,
+    revision: 0,
+    cursor: c2,
+    items: [{
+      key: c2,
+      value: {
+        now: new Date(tReset).toISOString(),
+        from: new Date(tReset - 600_000).toISOString(),
+        to: new Date(tReset - 60_000).toISOString(),
+        covered_from: new Date(tReset - 600_000).toISOString(),
+        started: new Date(t0 - 120_000).toISOString(),
+        points: [makePoint('p-b2-old', tReset - 300_000)],
+      },
+    }],
+  });
+  await h.flush();
+
+  // Only now — once the replacement baseline actually established coverage —
+  // does the warning clear.
+  assert.equal(h.store.getSnapshot(h.samplesDesc).status, 'ready');
+  assert.equal(h.store.getSnapshot(h.samplesDesc).error, null);
+  assert.equal(h.liveError(), '');
+  assert.equal(h.gap, false);
+  h.controller.destroy();
+  h.store.stop();
+});

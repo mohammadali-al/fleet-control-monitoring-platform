@@ -202,6 +202,10 @@ export function createMonitorLiveController({
   let latestCursor = '';
   let latestHistoryLost = false;
   let expiredSignal = false;
+  // True from an observed reset until its replacement baseline arrives. While
+  // set, the prior baseline's history-lost state must not be resolved: doing so
+  // would flash a false "healthy" before the new baseline establishes coverage.
+  let resetPending = false;
   // Incremented on every observed history reset. Each older read captures the
   // value live at its start; a completion whose captured fence no longer
   // matches is a pre-reset read and must not touch the new baseline's coverage.
@@ -239,7 +243,8 @@ export function createMonitorLiveController({
       hasGap = nextGap;
       onGapChange(nextGap);
     }
-    if (!nextGap && latestHistoryLost && coveredBaseline >= baselineForResolve && baselineForResolve > 0) {
+    if (!nextGap && latestHistoryLost && !resetPending &&
+        coveredBaseline >= baselineForResolve && baselineForResolve > 0) {
       resolveHistory(baselineForResolve);
     }
   }
@@ -569,6 +574,11 @@ export function createMonitorLiveController({
         fence++;
         clearSampleTasks('reset');
         pendingReanchor = null;
+        // A reset is in flight: hold the warning until its replacement baseline
+        // arrives, even if the prior baseline was already fully backfilled.
+        resetPending = true;
+      } else if (!expiredNow) {
+        resetPending = false;
       }
       expiredSignal = expiredNow;
 
@@ -618,6 +628,9 @@ export function createMonitorLiveController({
       if (isNewBaseline) {
         fence++;
         clearSampleTasks('reset');
+        // The replacement baseline has arrived: recovery is now gated on its
+        // own older read rather than held by the pending-reset guard.
+        resetPending = false;
         activeBaseline = data.baseline;
         coveredBaseline = 0;
         baselineCursor = dataBaselineCursor;
