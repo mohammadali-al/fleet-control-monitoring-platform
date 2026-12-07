@@ -37,25 +37,53 @@ type dataDirProvider interface {
 	DataDir() string
 }
 
+const eventBaselineItem = "baseline_item"
+
 var (
 	baselineStoreMu sync.Mutex
 	baselineStores  = map[*server]*baseline.Store{}
+	baselineWired   = map[*server]*baseline.Store{}
 )
 
 var errBaselineUnconfigured = errors.New("the baseline library is not configured on this server")
 
+func (s *server) wireBaselineStore(st *baseline.Store) {
+	if st == nil || s.be == nil {
+		return
+	}
+	bus := s.be.Bus()
+	if bus == nil {
+		return
+	}
+	baselineStoreMu.Lock()
+	already := baselineWired[s] == st
+	if !already {
+		baselineWired[s] = st
+	}
+	baselineStoreMu.Unlock()
+	if already {
+		return
+	}
+	st.OnCommit(func(id string) {
+		bus.MarkDirty(eventBaselineItem, id)
+	})
+}
+
 func (s *server) baselineStore() (*baseline.Store, error) {
 	if bp, ok := s.be.(baselineProvider); ok {
 		if st := bp.Baseline(); st != nil {
+			s.wireBaselineStore(st)
 			return st, nil
 		}
 	}
 
 	baselineStoreMu.Lock()
-	defer baselineStoreMu.Unlock()
 	if st, ok := baselineStores[s]; ok {
+		baselineStoreMu.Unlock()
+		s.wireBaselineStore(st)
 		return st, nil
 	}
+	baselineStoreMu.Unlock()
 
 	dataDir := ""
 	if dp, ok := s.be.(dataDirProvider); ok {
@@ -80,7 +108,14 @@ func (s *server) baselineStore() (*baseline.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	baselineStores[s] = st
+	baselineStoreMu.Lock()
+	if existing, ok := baselineStores[s]; ok {
+		st = existing
+	} else {
+		baselineStores[s] = st
+	}
+	baselineStoreMu.Unlock()
+	s.wireBaselineStore(st)
 	return st, nil
 }
 

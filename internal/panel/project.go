@@ -58,22 +58,50 @@ type projectRunner interface {
 var (
 	projectStoreMu sync.Mutex
 	projectStores  = map[*server]*project.Store{}
+	projectWired   = map[*server]*project.Store{}
 )
 
 var errProjectUnconfigured = errors.New("the project store is not configured on this server")
 
+func (s *server) wireProjectStore(st *project.Store) {
+	if st == nil || s.be == nil {
+		return
+	}
+	bus := s.be.Bus()
+	if bus == nil {
+		return
+	}
+	projectStoreMu.Lock()
+	already := projectWired[s] == st
+	if !already {
+		projectWired[s] = st
+	}
+	projectStoreMu.Unlock()
+	if already {
+		return
+	}
+	st.OnCommit(func(keys []string) {
+		for _, k := range keys {
+			bus.MarkDirty(fleet.EventProject, k)
+		}
+	})
+}
+
 func (s *server) projectStore() (*project.Store, error) {
 	if pp, ok := s.be.(projectStoreProvider); ok {
 		if st := pp.ProjectStore(); st != nil {
+			s.wireProjectStore(st)
 			return st, nil
 		}
 	}
 
 	projectStoreMu.Lock()
-	defer projectStoreMu.Unlock()
 	if st, ok := projectStores[s]; ok {
+		projectStoreMu.Unlock()
+		s.wireProjectStore(st)
 		return st, nil
 	}
+	projectStoreMu.Unlock()
 
 	dataDir := s.registryDataDir()
 	if dataDir == "" {
@@ -83,7 +111,14 @@ func (s *server) projectStore() (*project.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	projectStores[s] = st
+	projectStoreMu.Lock()
+	if existing, ok := projectStores[s]; ok {
+		st = existing
+	} else {
+		projectStores[s] = st
+	}
+	projectStoreMu.Unlock()
+	s.wireProjectStore(st)
 	return st, nil
 }
 

@@ -16,6 +16,9 @@ import (
 	"github.com/mohammadali-al/fleet-control-monitoring-platform/internal/registry"
 )
 
+// EventProject is the Bus dirty kind for committed project/test/lock changes.
+const EventProject = "project"
+
 // Errors returned by project test orchestration.
 var (
 	ErrMonitorRequired    = errors.New("fleet: a test needs a monitor (specify monitor_job_id or create_monitor)")

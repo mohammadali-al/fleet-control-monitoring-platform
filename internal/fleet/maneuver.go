@@ -213,7 +213,7 @@ func (m *Manager) StartManeuver(ctx context.Context, req StartManeuverRequest) (
 	}
 
 	entry := &maneuverRunEntry{
-		run:         run,
+		run:         cloneManeuverRun(run),
 		abortSent:   map[string]bool{},
 		handshakeCh: make(chan struct{}),
 		cancelCoord: cancelCoord,
@@ -222,14 +222,19 @@ func (m *Manager) StartManeuver(ctx context.Context, req StartManeuverRequest) (
 	m.maneuverState.mu.Lock()
 	m.maneuverState.runs[runID] = entry
 	m.maneuverState.order = append(m.maneuverState.order, runID)
+	var droppedRunID string
 	if len(m.maneuverState.order) > maxRememberedRuns {
 		drop := m.maneuverState.order[0]
 		m.maneuverState.order = m.maneuverState.order[1:]
 		if old := m.maneuverState.runs[drop]; old != nil && isTerminalRunState(old.run.State) {
 			delete(m.maneuverState.runs, drop)
+			droppedRunID = drop
 		}
 	}
 	m.maneuverState.mu.Unlock()
+	if droppedRunID != "" {
+		m.bus.MarkDirty(EventManeuverRun, droppedRunID)
+	}
 
 	m.publishManeuver(run)
 
@@ -286,7 +291,7 @@ func (m *Manager) StartManeuver(ctx context.Context, req StartManeuverRequest) (
 	}()
 
 	_ = ctx
-	return cloneManeuverRun(run), nil
+	return run, nil
 }
 
 func (m *Manager) resolveManeuverPlan(req StartManeuverRequest) (maneuver.MaterializedPlan, error) {
@@ -713,9 +718,13 @@ func (m *Manager) sendManeuverEnvelope(ctx context.Context, machineID, typ, id s
 	}
 }
 
+// EventManeuverRun is the Bus dirty kind for Maneuver run changes and removals.
+const EventManeuverRun = "maneuver_run"
+
 func (m *Manager) publishManeuver(r ManeuverRun) {
 	cp := cloneManeuverRun(r)
 	m.syncProjectTestFromRun(cp)
+	m.bus.MarkDirty(EventManeuverRun, cp.RunID)
 	m.bus.publish(Event{Kind: EventManeuver, Maneuver: &cp})
 }
 

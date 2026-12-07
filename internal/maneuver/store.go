@@ -25,13 +25,22 @@ type fileFormat struct {
 // Store persists Maneuver definitions under <dataDir>/projects/maneuvers.json.
 // All methods are safe for concurrent use; writes are atomic (temp + fsync + rename).
 type Store struct {
-	dir    string
-	now    func() time.Time
-	rename func(oldpath, newpath string) error
+	dir      string
+	now      func() time.Time
+	rename   func(oldpath, newpath string) error
+	onCommit func(id string)
 
 	mu    sync.RWMutex
 	byID  map[string]Maneuver
 	order []string
+}
+
+// OnCommit installs a callback invoked after a store mutation commits to disk.
+// The callback runs after the store lock is released.
+func (s *Store) OnCommit(fn func(id string)) {
+	s.mu.Lock()
+	s.onCommit = fn
+	s.mu.Unlock()
 }
 
 // Open opens the Maneuver store under dataDir, reloading any persisted plans.
@@ -136,6 +145,13 @@ func (s *Store) Get(id string) (Maneuver, bool) {
 
 // Create validates spec, assigns an ID if omitted, persists, and returns it.
 func (s *Store) Create(spec Spec, actor string) (Maneuver, error) {
+	var cb func(string)
+	var dirtyID string
+	defer func() {
+		if cb != nil && dirtyID != "" {
+			cb(dirtyID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -168,11 +184,19 @@ func (s *Store) Create(spec Spec, actor string) (Maneuver, error) {
 	if err := s.saveWithMutationLocked(func() { s.byID[id] = m }); err != nil {
 		return Maneuver{}, err
 	}
+	cb, dirtyID = s.onCommit, id
 	return cloneManeuver(m), nil
 }
 
 // Update replaces the mutable fields of the Maneuver identified by id.
 func (s *Store) Update(id string, spec Spec, actor string) (Maneuver, error) {
+	var cb func(string)
+	var dirtyID string
+	defer func() {
+		if cb != nil && dirtyID != "" {
+			cb(dirtyID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -204,11 +228,19 @@ func (s *Store) Update(id string, spec Spec, actor string) (Maneuver, error) {
 	if err := s.saveWithMutationLocked(func() { s.byID[id] = updated }); err != nil {
 		return Maneuver{}, err
 	}
+	cb, dirtyID = s.onCommit, id
 	return cloneManeuver(updated), nil
 }
 
 // Duplicate clones an existing Maneuver under a new unique ID and name.
 func (s *Store) Duplicate(id, newName, actor string) (Maneuver, error) {
+	var cb func(string)
+	var dirtyID string
+	defer func() {
+		if cb != nil && dirtyID != "" {
+			cb(dirtyID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -237,17 +269,29 @@ func (s *Store) Duplicate(id, newName, actor string) (Maneuver, error) {
 	if err := s.saveWithMutationLocked(func() { s.byID[newID] = cp }); err != nil {
 		return Maneuver{}, err
 	}
+	cb, dirtyID = s.onCommit, newID
 	return cloneManeuver(cp), nil
 }
 
 // Delete removes the Maneuver identified by id.
 func (s *Store) Delete(id string) error {
+	var cb func(string)
+	var dirtyID string
+	defer func() {
+		if cb != nil && dirtyID != "" {
+			cb(dirtyID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.byID[id]; !ok {
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
-	return s.saveWithMutationLocked(func() { delete(s.byID, id) })
+	if err := s.saveWithMutationLocked(func() { delete(s.byID, id) }); err != nil {
+		return err
+	}
+	cb, dirtyID = s.onCommit, id
+	return nil
 }
 
 func (s *Store) saveWithMutationLocked(mutate func()) error {

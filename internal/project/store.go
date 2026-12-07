@@ -38,14 +38,74 @@ type StartParams struct {
 // under <dataDir>/projects/projects.json. All methods are safe for concurrent
 // use; writes are atomic (temp file + fsync + rename).
 type Store struct {
-	dir    string
-	now    func() time.Time
-	rename func(oldpath, newpath string) error
+	dir      string
+	now      func() time.Time
+	rename   func(oldpath, newpath string) error
+	onCommit func(keys []string)
 
 	mu     sync.RWMutex
 	byID   map[string]Project
 	order  []string
 	active *ActiveTestLock
+}
+
+// Cut holds a consistent read snapshot of projects, tests, and the active lock.
+type Cut struct {
+	Projects []Project
+	Tests    []Test
+	Active   *ActiveTestLock
+}
+
+// OnCommit installs a callback invoked after a store mutation commits to disk.
+// The callback runs after the store lock is released.
+func (s *Store) OnCommit(fn func(keys []string)) {
+	s.mu.Lock()
+	s.onCommit = fn
+	s.mu.Unlock()
+}
+
+// SnapshotCut reads either the full store (when keys == nil) or the specific
+// "p:<projectID>" and "t:<projectID>:<testID>" items under a single RLock.
+func (s *Store) SnapshotCut(keys []string) Cut {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var cut Cut
+	if s.active != nil {
+		cp := *s.active
+		cut.Active = &cp
+	}
+	if keys == nil {
+		cut.Projects = make([]Project, 0, len(s.order))
+		for _, id := range s.order {
+			cut.Projects = append(cut.Projects, cloneProject(s.byID[id]))
+		}
+		return cut
+	}
+	seenProj := make(map[string]bool)
+	seenTest := make(map[string]bool)
+	for _, k := range keys {
+		if pid, ok := strings.CutPrefix(k, "p:"); ok {
+			if !seenProj[pid] {
+				seenProj[pid] = true
+				if p, exists := s.byID[pid]; exists {
+					cp := p
+					cp.Metadata = cloneStringMap(p.Metadata)
+					cp.Tests = nil
+					cut.Projects = append(cut.Projects, cp)
+				}
+			}
+		} else if rest, ok := strings.CutPrefix(k, "t:"); ok {
+			if pid, tid, ok := strings.Cut(rest, ":"); ok && !seenTest[k] {
+				seenTest[k] = true
+				if p, exists := s.byID[pid]; exists {
+					if idx := findTestIndex(p.Tests, tid); idx >= 0 {
+						cut.Tests = append(cut.Tests, cloneTest(p.Tests[idx]))
+					}
+				}
+			}
+		}
+	}
+	return cut
 }
 
 // Open opens the project store under dataDir, reloading persisted projects and
@@ -237,6 +297,13 @@ func (s *Store) ActiveTest() (*ActiveTestLock, Project, Test, bool) {
 
 // CreateProject validates spec, persists a new empty Project, and returns it.
 func (s *Store) CreateProject(spec ProjectSpec, actor string) (Project, error) {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -266,11 +333,19 @@ func (s *Store) CreateProject(spec ProjectSpec, actor string) (Project, error) {
 	if err := s.saveWithMutationLocked(func() { s.byID[id] = p }); err != nil {
 		return Project{}, err
 	}
+	cb, dirtyKeys = s.onCommit, []string{"p:" + id}
 	return cloneProject(p), nil
 }
 
 // UpdateProject updates the mutable metadata of Project id while preserving its tests.
 func (s *Store) UpdateProject(id string, spec ProjectSpec, actor string) (Project, error) {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -300,25 +375,50 @@ func (s *Store) UpdateProject(id string, spec ProjectSpec, actor string) (Projec
 	}); err != nil {
 		return Project{}, err
 	}
+	cb, dirtyKeys = s.onCommit, []string{"p:" + id}
 	return cloneProject(updated), nil
 }
 
 // DeleteProject removes Project id unless its test holds the active-test lock.
 func (s *Store) DeleteProject(id string) error {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, ok := s.byID[id]; !ok {
+	prev, ok := s.byID[id]
+	if !ok {
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	if s.active != nil && s.active.ProjectID == id {
 		return &ActiveTestError{Active: *s.active}
 	}
-	return s.saveWithMutationLocked(func() { delete(s.byID, id) })
+	keys := make([]string, 0, 1+len(prev.Tests))
+	keys = append(keys, "p:"+id)
+	for _, t := range prev.Tests {
+		keys = append(keys, "t:"+id+":"+t.ID)
+	}
+	if err := s.saveWithMutationLocked(func() { delete(s.byID, id) }); err != nil {
+		return err
+	}
+	cb, dirtyKeys = s.onCommit, keys
+	return nil
 }
 
 // CreateTest adds a new planned Test inside projectID.
 func (s *Store) CreateTest(projectID string, spec TestSpec, actor string) (Project, Test, error) {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -372,6 +472,7 @@ func (s *Store) CreateTest(projectID string, spec TestSpec, actor string) (Proje
 	if err := s.saveWithMutationLocked(func() { s.byID[projectID] = updated }); err != nil {
 		return Project{}, Test{}, err
 	}
+	cb, dirtyKeys = s.onCommit, []string{"p:" + projectID, "t:" + projectID + ":" + t.ID}
 	return cloneProject(updated), cloneTest(t), nil
 }
 
@@ -392,6 +493,13 @@ func (s *Store) GetTest(projectID, testID string) (Test, bool) {
 
 // DeleteTest removes testID from projectID unless it is currently active/running.
 func (s *Store) DeleteTest(projectID, testID string) error {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -413,13 +521,24 @@ func (s *Store) DeleteTest(projectID, testID string) error {
 	updated := cloneProject(p)
 	updated.Tests = append(updated.Tests[:idx], updated.Tests[idx+1:]...)
 	updated.UpdatedAt = s.now().UTC()
-	return s.saveWithMutationLocked(func() { s.byID[projectID] = updated })
+	if err := s.saveWithMutationLocked(func() { s.byID[projectID] = updated }); err != nil {
+		return err
+	}
+	cb, dirtyKeys = s.onCommit, []string{"p:" + projectID, "t:" + projectID + ":" + testID}
+	return nil
 }
 
 // BeginStart atomically acquires the global single-active-test lock and
 // transitions a planned test to running. If any test is already active anywhere
 // in the system, *ActiveTestError (wrapping ErrActiveTestConflict) is returned.
 func (s *Store) BeginStart(projectID, testID string, params StartParams) (Project, Test, error) {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -500,11 +619,19 @@ func (s *Store) BeginStart(projectID, testID string, params StartParams) (Projec
 	}); err != nil {
 		return Project{}, Test{}, err
 	}
+	cb, dirtyKeys = s.onCommit, []string{"p:" + projectID, "t:" + projectID + ":" + testID}
 	return cloneProject(updated), cloneTest(t), nil
 }
 
 // AttachRun records the started Maneuver run ID on the currently running test.
 func (s *Store) AttachRun(projectID, testID, runID string, agents []string) (Project, Test, error) {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -543,12 +670,20 @@ func (s *Store) AttachRun(projectID, testID, runID string, agents []string) (Pro
 	}); err != nil {
 		return Project{}, Test{}, err
 	}
+	cb, dirtyKeys = s.onCommit, []string{"p:" + projectID, "t:" + projectID + ":" + testID}
 	return cloneProject(updated), cloneTest(t), nil
 }
 
 // AttachMonitor updates the monitor reference and monitor result pointer on a
 // running test after a monitor job has been attached or created.
 func (s *Store) AttachMonitor(projectID, testID string, mon MonitorRef) (Project, Test, error) {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -587,12 +722,20 @@ func (s *Store) AttachMonitor(projectID, testID string, mon MonitorRef) (Project
 	}); err != nil {
 		return Project{}, Test{}, err
 	}
+	cb, dirtyKeys = s.onCommit, []string{"p:" + projectID, "t:" + projectID + ":" + testID}
 	return cloneProject(updated), cloneTest(t), nil
 }
 
 // RollbackStart reverts a test back to planned and releases the active-test lock
 // if Maneuver startup fails before execution begins.
 func (s *Store) RollbackStart(projectID, testID string, prevMonitor MonitorRef) error {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -622,21 +765,36 @@ func (s *Store) RollbackStart(projectID, testID string, prevMonitor MonitorRef) 
 	updated := cloneProject(p)
 	updated.Tests[idx] = t
 
-	return s.saveWithMutationLocked(func() {
+	if err := s.saveWithMutationLocked(func() {
 		s.byID[projectID] = updated
 		if s.active != nil && s.active.ProjectID == projectID && s.active.TestID == testID {
 			s.active = nil
 		}
-	})
+	}); err != nil {
+		return err
+	}
+	cb, dirtyKeys = s.onCommit, []string{"p:" + projectID, "t:" + projectID + ":" + testID}
+	return nil
 }
 
 // FinishTest records completion or failure for a running test and releases the
 // global active-test lock. Calling FinishTest on an already-finished test is
 // idempotent (preserving timestamps and updating StoppedBy if newly supplied).
 func (s *Store) FinishTest(projectID, testID, status, outcome, errMsg, actor string, endedAt time.Time) (Project, Test, error) {
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.finishTestLocked(projectID, testID, status, outcome, errMsg, actor, endedAt)
+	p, t, keys, err := s.finishTestLocked(projectID, testID, status, outcome, errMsg, actor, endedAt)
+	if err == nil && len(keys) > 0 {
+		cb, dirtyKeys = s.onCommit, keys
+	}
+	return p, t, err
 }
 
 // FinishTestByRunID finalizes whichever running test is associated with runID.
@@ -646,6 +804,13 @@ func (s *Store) FinishTestByRunID(runID, status, outcome, errMsg string, endedAt
 	if runID == "" {
 		return Project{}, Test{}, false, nil
 	}
+	var cb func([]string)
+	var dirtyKeys []string
+	defer func() {
+		if cb != nil && len(dirtyKeys) > 0 {
+			cb(dirtyKeys)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -668,42 +833,45 @@ func (s *Store) FinishTestByRunID(runID, status, outcome, errMsg string, endedAt
 	if targetProj == "" {
 		return Project{}, Test{}, false, nil
 	}
-	p, t, err := s.finishTestLocked(targetProj, targetTest, status, outcome, errMsg, "", endedAt)
+	p, t, keys, err := s.finishTestLocked(targetProj, targetTest, status, outcome, errMsg, "", endedAt)
 	if err != nil {
 		return Project{}, Test{}, false, err
+	}
+	if len(keys) > 0 {
+		cb, dirtyKeys = s.onCommit, keys
 	}
 	return p, t, true, nil
 }
 
-func (s *Store) finishTestLocked(projectID, testID, status, outcome, errMsg, actor string, endedAt time.Time) (Project, Test, error) {
+func (s *Store) finishTestLocked(projectID, testID, status, outcome, errMsg, actor string, endedAt time.Time) (Project, Test, []string, error) {
 	p, ok := s.byID[projectID]
 	if !ok {
-		return Project{}, Test{}, fmt.Errorf("%w: %s", ErrNotFound, projectID)
+		return Project{}, Test{}, nil, fmt.Errorf("%w: %s", ErrNotFound, projectID)
 	}
 	idx := findTestIndex(p.Tests, testID)
 	if idx < 0 {
-		return Project{}, Test{}, fmt.Errorf("%w: %s", ErrTestNotFound, testID)
+		return Project{}, Test{}, nil, fmt.Errorf("%w: %s", ErrTestNotFound, testID)
 	}
 	if status != StatusCompleted && status != StatusFailed {
-		return Project{}, Test{}, fmt.Errorf("%w: finish status must be completed or failed, got %q", ErrInvalidTransition, status)
+		return Project{}, Test{}, nil, fmt.Errorf("%w: finish status must be completed or failed, got %q", ErrInvalidTransition, status)
 	}
 
 	t := cloneTest(p.Tests[idx])
 	actor = strings.TrimSpace(actor)
 	if t.Status != StatusRunning {
 		if !IsFinishedStatus(t.Status) {
-			return Project{}, Test{}, fmt.Errorf("%w: test %s is %s (cannot finish)", ErrInvalidTransition, testID, t.Status)
+			return Project{}, Test{}, nil, fmt.Errorf("%w: test %s is %s (cannot finish)", ErrInvalidTransition, testID, t.Status)
 		}
 		if actor != "" && t.StoppedBy == "" {
 			t.StoppedBy = actor
 			updated := cloneProject(p)
 			updated.Tests[idx] = t
 			if err := s.saveWithMutationLocked(func() { s.byID[projectID] = updated }); err != nil {
-				return Project{}, Test{}, err
+				return Project{}, Test{}, nil, err
 			}
-			return cloneProject(updated), cloneTest(t), nil
+			return cloneProject(updated), cloneTest(t), []string{"t:" + projectID + ":" + testID}, nil
 		}
-		return cloneProject(p), t, nil
+		return cloneProject(p), t, nil, nil
 	}
 
 	end := endedAt.UTC()
@@ -741,9 +909,9 @@ func (s *Store) finishTestLocked(projectID, testID, status, outcome, errMsg, act
 			s.active = nil
 		}
 	}); err != nil {
-		return Project{}, Test{}, err
+		return Project{}, Test{}, nil, err
 	}
-	return cloneProject(updated), cloneTest(t), nil
+	return cloneProject(updated), cloneTest(t), []string{"p:" + projectID, "t:" + projectID + ":" + testID}, nil
 }
 
 // CompletedByDate groups finished tests (completed or failed) of a project by

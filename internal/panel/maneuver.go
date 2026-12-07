@@ -49,25 +49,53 @@ type maneuverStoreProvider interface {
 	ManeuverStore() *maneuver.Store
 }
 
+const eventManeuverDef = "maneuver_def"
+
 var (
 	maneuverStoreMu sync.Mutex
 	maneuverStores  = map[*server]*maneuver.Store{}
+	maneuverWired   = map[*server]*maneuver.Store{}
 )
 
 var errManeuverUnconfigured = errors.New("the maneuver store is not configured on this server")
 
+func (s *server) wireManeuverStore(st *maneuver.Store) {
+	if st == nil || s.be == nil {
+		return
+	}
+	bus := s.be.Bus()
+	if bus == nil {
+		return
+	}
+	maneuverStoreMu.Lock()
+	already := maneuverWired[s] == st
+	if !already {
+		maneuverWired[s] = st
+	}
+	maneuverStoreMu.Unlock()
+	if already {
+		return
+	}
+	st.OnCommit(func(id string) {
+		bus.MarkDirty(eventManeuverDef, id)
+	})
+}
+
 func (s *server) maneuverStore() (*maneuver.Store, error) {
 	if mp, ok := s.be.(maneuverStoreProvider); ok {
 		if st := mp.ManeuverStore(); st != nil {
+			s.wireManeuverStore(st)
 			return st, nil
 		}
 	}
 
 	maneuverStoreMu.Lock()
-	defer maneuverStoreMu.Unlock()
 	if st, ok := maneuverStores[s]; ok {
+		maneuverStoreMu.Unlock()
+		s.wireManeuverStore(st)
 		return st, nil
 	}
+	maneuverStoreMu.Unlock()
 
 	dataDir := s.registryDataDir()
 	if dataDir == "" {
@@ -77,7 +105,14 @@ func (s *server) maneuverStore() (*maneuver.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	maneuverStores[s] = st
+	maneuverStoreMu.Lock()
+	if existing, ok := maneuverStores[s]; ok {
+		st = existing
+	} else {
+		maneuverStores[s] = st
+	}
+	maneuverStoreMu.Unlock()
+	s.wireManeuverStore(st)
 	return st, nil
 }
 

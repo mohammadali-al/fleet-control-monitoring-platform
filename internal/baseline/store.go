@@ -61,13 +61,22 @@ type fileFormat struct {
 // <DataDir>/baseline/items.json (D-0006). All methods are safe for concurrent
 // use; writes are atomic (temp file + fsync + rename).
 type Store struct {
-	dir    string
-	now    func() time.Time
-	rename func(oldpath, newpath string) error
+	dir      string
+	now      func() time.Time
+	rename   func(oldpath, newpath string) error
+	onCommit func(id string)
 
 	mu    sync.RWMutex
 	byID  map[string]Item
 	order []string // IDs sorted by Name (case-insensitive), then ID
+}
+
+// OnCommit installs a callback invoked after a store mutation commits to disk.
+// The callback runs after the store lock is released.
+func (s *Store) OnCommit(fn func(id string)) {
+	s.mu.Lock()
+	s.onCommit = fn
+	s.mu.Unlock()
 }
 
 // Open opens the baseline library under dataDir, reloading any persisted items
@@ -153,6 +162,13 @@ func (s *Store) Get(id string) (Item, bool) {
 // Create validates spec, assigns an ID if omitted, persists the new item, and
 // returns it.
 func (s *Store) Create(spec ItemSpec, actor string) (Item, error) {
+	var cb func(string)
+	var dirtyID string
+	defer func() {
+		if cb != nil && dirtyID != "" {
+			cb(dirtyID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -189,12 +205,20 @@ func (s *Store) Create(spec ItemSpec, actor string) (Item, error) {
 	}); err != nil {
 		return Item{}, err
 	}
+	cb, dirtyID = s.onCommit, id
 	return cloneItem(item), nil
 }
 
 // Update replaces the mutable fields of the item identified by id and persists
 // the updated library.
 func (s *Store) Update(id string, spec ItemSpec, actor string) (Item, error) {
+	var cb func(string)
+	var dirtyID string
+	defer func() {
+		if cb != nil && dirtyID != "" {
+			cb(dirtyID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -230,12 +254,20 @@ func (s *Store) Update(id string, spec ItemSpec, actor string) (Item, error) {
 	}); err != nil {
 		return Item{}, err
 	}
+	cb, dirtyID = s.onCommit, id
 	return cloneItem(updated), nil
 }
 
 // Duplicate clones an existing baseline item under a new unique ID and name
 // (defaulting to "<name> (copy)" when newName is empty) and persists it.
 func (s *Store) Duplicate(id, newName, actor string) (Item, error) {
+	var cb func(string)
+	var dirtyID string
+	defer func() {
+		if cb != nil && dirtyID != "" {
+			cb(dirtyID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -267,20 +299,32 @@ func (s *Store) Duplicate(id, newName, actor string) (Item, error) {
 	}); err != nil {
 		return Item{}, err
 	}
+	cb, dirtyID = s.onCommit, newID
 	return cloneItem(copyItem), nil
 }
 
 // Delete removes the item with the given ID and persists the updated library.
 func (s *Store) Delete(id string) error {
+	var cb func(string)
+	var dirtyID string
+	defer func() {
+		if cb != nil && dirtyID != "" {
+			cb(dirtyID)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if _, ok := s.byID[id]; !ok {
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
-	return s.saveWithMutationLocked(func() {
+	if err := s.saveWithMutationLocked(func() {
 		delete(s.byID, id)
-	})
+	}); err != nil {
+		return err
+	}
+	cb, dirtyID = s.onCommit, id
+	return nil
 }
 
 func (s *Store) saveWithMutationLocked(mutate func()) error {

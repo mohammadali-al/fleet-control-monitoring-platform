@@ -1,96 +1,79 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useMemo } from 'react';
 import { api } from '../lib/api';
-import { useEvents } from '../lib/events';
+import { LiveStateContext, useLiveState } from '../lib/liveState';
+import { deriveViewStatus, reconcileTopic, registerPlanningAdapters } from '../lib/livePlanning';
+
+registerPlanningAdapters();
+
+const EMPTY_LIST = [];
+const selectManeuvers = (d) => d.maneuvers;
+const selectRuns = (d) => d.runs;
 
 /**
  * Live-data hook for Maneuver definitions and synchronized execution runs.
- * Loads /api/maneuvers and /api/maneuvers/runs, and subscribes to live
- * "maneuver" events over /ws/events (ready ACKs, missed, running, stopped, completed).
+ * Reuses the shared maneuver.definitions and maneuver.runs live-state entries
+ * (with automatic legacy fallback on older servers).
  */
 export function useManeuver() {
-  const [maneuvers, setManeuvers] = useState([]);
-  const [runs, setRuns] = useState([]);
-  const [noBackend, setNoBackend] = useState(false);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
-  const mountedRef = useRef(true);
+  const store = useContext(LiveStateContext);
+  const maneuversView = useLiveState('maneuver.definitions', undefined, { select: selectManeuvers });
+  const runsView = useLiveState('maneuver.runs', undefined, { select: selectRuns });
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const maneuvers = maneuversView.data ?? EMPTY_LIST;
+  const runs = runsView.data ?? EMPTY_LIST;
 
-  const refresh = useCallback(async () => {
-    const [mRes, rRes] = await Promise.all([
-      api('GET', '/api/maneuvers'),
-      api('GET', '/api/maneuvers/runs'),
-    ]);
-    if (!mountedRef.current) return;
-    setLoading(false);
-    if (mRes.status === 503) {
-      setNoBackend(true);
-      setError('');
-      setManeuvers([]);
-      setRuns([]);
-      return;
-    }
-    if (!mRes.ok) {
-      setError(mRes.data.error || `Could not load maneuvers (${mRes.status})`);
-      return;
-    }
-    setNoBackend(false);
-    setError('');
-    setManeuvers(Array.isArray(mRes.data.maneuvers) ? mRes.data.maneuvers : []);
-    if (rRes.ok && Array.isArray(rRes.data.runs)) {
-      setRuns(rRes.data.runs);
-    }
-  }, []);
+  const { noBackend, error, loading } = useMemo(
+    () => deriveViewStatus(maneuversView, 'maneuvers'),
+    [maneuversView]
+  );
 
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  const handleEvent = useCallback((msg) => {
-    if (!msg || msg.type !== 'maneuver' || !msg.maneuver) return;
-    const incoming = msg.maneuver;
-    setRuns((prev) => {
-      const idx = prev.findIndex((r) => r.run_id === incoming.run_id);
-      if (idx === -1) {
-        return [incoming, ...prev].slice(0, 30);
-      }
-      const next = [...prev];
-      next[idx] = incoming;
-      return next;
-    });
-  }, []);
-
-  useEvents(handleEvent, refresh);
+  const refresh = useCallback(
+    () => Promise.all([maneuversView.refresh(), runsView.refresh()]),
+    [maneuversView.refresh, runsView.refresh]
+  );
 
   const createManeuver = useCallback(async (payload) => {
     const r = await api('POST', '/api/maneuvers', payload);
-    if (r.ok) await refresh();
+    if (r.ok) {
+      const saved = r.data?.maneuver;
+      await reconcileTopic(store, 'maneuver.definitions', maneuversView.refresh, (data) =>
+        Boolean(saved?.id && data?.maneuvers?.some((m) => m.id === saved.id && m.updated_at === saved.updated_at))
+      );
+    }
     return r;
-  }, [refresh]);
+  }, [store, maneuversView.refresh]);
 
   const updateManeuver = useCallback(async (id, payload) => {
     const r = await api('PUT', `/api/maneuvers/${encodeURIComponent(id)}`, payload);
-    if (r.ok) await refresh();
+    if (r.ok) {
+      const saved = r.data?.maneuver;
+      await reconcileTopic(store, 'maneuver.definitions', maneuversView.refresh, (data) =>
+        Boolean(saved?.id && data?.maneuvers?.some((m) => m.id === saved.id && m.updated_at === saved.updated_at))
+      );
+    }
     return r;
-  }, [refresh]);
+  }, [store, maneuversView.refresh]);
 
   const duplicateManeuver = useCallback(async (id, name) => {
     const r = await api('POST', `/api/maneuvers/${encodeURIComponent(id)}/duplicate`, name ? { name } : {});
-    if (r.ok) await refresh();
+    if (r.ok) {
+      const saved = r.data?.maneuver;
+      await reconcileTopic(store, 'maneuver.definitions', maneuversView.refresh, (data) =>
+        Boolean(saved?.id && data?.maneuvers?.some((m) => m.id === saved.id))
+      );
+    }
     return r;
-  }, [refresh]);
+  }, [store, maneuversView.refresh]);
 
   const deleteManeuver = useCallback(async (id) => {
     const r = await api('DELETE', `/api/maneuvers/${encodeURIComponent(id)}`, {});
-    if (r.ok) await refresh();
+    if (r.ok) {
+      await reconcileTopic(store, 'maneuver.definitions', maneuversView.refresh, (data) =>
+        Boolean(data?.maneuvers && !data.maneuvers.some((m) => m.id === id))
+      );
+    }
     return r;
-  }, [refresh]);
+  }, [store, maneuversView.refresh]);
 
   const previewManeuver = useCallback(async (payload) => {
     return api('POST', '/api/maneuvers/preview', payload);
@@ -98,19 +81,25 @@ export function useManeuver() {
 
   const startManeuver = useCallback(async (id, opts = {}) => {
     const r = await api('POST', `/api/maneuvers/${encodeURIComponent(id)}/start`, opts);
-    if (r.ok && r.data.run) {
-      handleEvent({ type: 'maneuver', maneuver: r.data.run });
+    if (r.ok && r.data?.run?.run_id) {
+      const run = r.data.run;
+      await reconcileTopic(store, 'maneuver.runs', runsView.refresh, (data) =>
+        Boolean(data?.runs?.some((item) => item.run_id === run.run_id))
+      );
     }
     return r;
-  }, [handleEvent]);
+  }, [store, runsView.refresh]);
 
   const stopManeuver = useCallback(async (runId) => {
     const r = await api('POST', `/api/maneuvers/runs/${encodeURIComponent(runId)}/stop`, {});
-    if (r.ok && r.data.run) {
-      handleEvent({ type: 'maneuver', maneuver: r.data.run });
+    if (r.ok && r.data?.run?.run_id) {
+      const run = r.data.run;
+      await reconcileTopic(store, 'maneuver.runs', runsView.refresh, (data) =>
+        Boolean(data?.runs?.some((item) => item.run_id === run.run_id && item.updated_at === run.updated_at))
+      );
     }
     return r;
-  }, [handleEvent]);
+  }, [store, runsView.refresh]);
 
   return {
     maneuvers,
